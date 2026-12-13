@@ -96,8 +96,8 @@ impl AuthChain {
 
     async fn to_context(&self, claims: &Claims) -> AuthContext {
         let uid = field(&claims.extra, self.mapping.uid_field.as_deref())
-            .map(|v| format!("{}:{v}", claims.provider))
-            .unwrap_or_else(|| claims.namespaced());
+            .map(|v| ensure_namespaced(claims.provider, &v))
+            .unwrap_or_else(|| ensure_namespaced(claims.provider, &claims.uid));
         let email = field(&claims.extra, self.mapping.email_field.as_deref()).or_else(|| claims.email.clone());
         // JWT-minted attrs ride through; reserved markers win on collision.
         let mut extra = claims.extra.clone();
@@ -110,6 +110,24 @@ impl AuthChain {
         }
         AuthContext { uid, extra }
     }
+}
+
+/// Namespace a uid idempotently (#119). Local tokens minted by
+/// `login_external` for OAuth-provisioned users carry `sub` = the
+/// already-namespaced user-doc id (`github:7`); re-prefixing on every
+/// later request would flip the identity to `local:github:7` while the
+/// callback/refresh contexts use `github:7`. A uid already carrying its
+/// own provider prefix — or, for local tokens, any built-in provider
+/// prefix (our issuer only ever stores such subs for external-provisioned
+/// docs) — is kept verbatim.
+fn ensure_namespaced(provider: &str, uid: &str) -> String {
+    if uid.starts_with(&format!("{provider}:")) {
+        return uid.to_string();
+    }
+    if provider == "local" && ["firebase", "github", "oidc"].iter().any(|p| uid.starts_with(&format!("{p}:"))) {
+        return uid.to_string();
+    }
+    format!("{provider}:{uid}")
 }
 
 fn field(extra: &HashMap<String, serde_json::Value>, name: Option<&str>) -> Option<String> {
@@ -219,6 +237,30 @@ mod tests {
         assert_eq!(b.uid, "github:123");
         // Token unknown to all → anonymous.
         assert!(c.resolve(&identity(), None, "bukan-token").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn external_provisioned_local_uid_not_renamespaced() {
+        // #119: a local token minted by login_external carries
+        // sub = "github:7" (namespaced doc id). Chain resolution must
+        // keep that identity, not flip it to "local:github:7" — the
+        // callback/refresh contexts already use "github:7".
+        let c = AuthChain {
+            providers: vec![Arc::new(Fake {
+                name: "local",
+                expect: "ext-tok",
+                uid: "github:7",
+                groups: vec![],
+                fail: false,
+            })],
+            mapping: ClaimMapping::default(),
+        };
+        let ctx = c.resolve(&identity(), None, "ext-tok").await.unwrap();
+        assert_eq!(ctx.uid, "github:7");
+        // Plain local uids still namespace normally.
+        assert_eq!(ensure_namespaced("local", "abc"), "local:abc");
+        assert_eq!(ensure_namespaced("local", "local:abc"), "local:abc");
+        assert_eq!(ensure_namespaced("firebase", "abc123"), "firebase:abc123");
     }
 
     #[test]
