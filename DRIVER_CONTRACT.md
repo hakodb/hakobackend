@@ -65,10 +65,11 @@ registrable.**
 Honest status (2026-12-13, #115): `hakobackend-db-hako` marks its test
 `#[ignore]` because it needs a full HakoDB build — run on release builds, not
 on every edit. The sqlite suite runs in-process (`:memory:`) under `cargo test`.
-The postgres/mysql/rethinkdb suites need live servers and are `#[ignore]`d
-locally; Tier 2 support for postgres/mysql is contingent on those suites
-running in CI against service containers (tracked in #115) — until then they
-are supported-but-not-continuously-verified.
+The postgres/mysql suites need live servers: they are env-gated
+(`UB_PG_DSN`/`UB_MYSQL_DSN`, skip when unset) and run in `ci-quick`
+against service containers as part of the required gate (#115). The
+rethinkdb suite stays `#[ignore]`d — Tier 3 deprecated drivers are
+excluded from the live-CI precondition.
 
 ## 5. Standard query semantics (single source of truth)
 
@@ -121,8 +122,7 @@ flags) and reject Tier-1-only surface explicitly (501/400), never silently.
   transactions, native count, composite/unique/named indexes). Vector
   search is the capped exact-scan emulation (≤50k docs), `match` is the
   capped RAM-scan emulation (#120) — no ANN/graph/hybrid investment.
-  postgres/mysql Tier 2 status is contingent on live-DB conformance running
-  in CI (#115); without it they are best-effort.
+  postgres/mysql run their suites in `ci-quick` service containers (#115).
 - **Tier 3 — deprecated:** `rethinkdb`. No composite/unique/FTS indexes,
   emulated non-atomic transactions, separate ReQL implementation to
   maintain. Marked deprecated here; removal at the next breaking release

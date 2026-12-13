@@ -1063,9 +1063,13 @@ mod tests {
 
     /// Full conformance needs live MySQL/MariaDB — via env UB_MYSQL_DSN, ignored by default.
     #[tokio::test]
-    #[ignore = "needs live MySQL (UB_MYSQL_DSN)"]
     async fn conformance_mysql() {
-        let dsn = std::env::var("UB_MYSQL_DSN").expect("UB_MYSQL_DSN");
+        // Live-server suite (#115): runs wherever UB_MYSQL_DSN is set (ci-quick
+        // service containers); plain `cargo test` without a DSN skips.
+        let Ok(dsn) = std::env::var("UB_MYSQL_DSN") else {
+            eprintln!("skipping conformance_mysql: UB_MYSQL_DSN not set");
+            return;
+        };
         let db = MysqlDb::open(&dsn).await.unwrap();
         hakobackend_core::conformance::run_conformance_suite(&db).await;
         hakobackend_core::conformance::run_index_suite(&db).await;
