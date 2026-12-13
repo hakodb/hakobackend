@@ -2722,6 +2722,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Engine knobs (#33): mapping onto HakoConfig (enum strings parsed
+    /// loudly, unknown = error), and open_with serves traffic.
+    #[tokio::test]
+    async fn engine_knobs_mapping_and_open() {
+        use hakobackend_core::Database as _;
+        let knobs = EngineKnobs {
+            durability_mode: Some("always".into()),
+            query_workers: Some(2),
+            background_maintenance: Some(false),
+            lazy_collections: Some(vec!["arch-*".into()]),
+            ..Default::default()
+        };
+        let cfg = knobs.to_hako_config().unwrap();
+        assert!(matches!(cfg.durability_mode, hakodb::config::DurabilityMode::Always));
+        assert_eq!(cfg.query_workers, 2);
+        assert!(!cfg.background_maintenance);
+        assert_eq!(cfg.lazy_collections, vec!["arch-*".to_string()]);
+        let bad = EngineKnobs { durability_mode: Some("turbo".into()), ..Default::default() };
+        assert!(bad.to_hako_config().is_err());
+        let dir = std::env::temp_dir().join(format!("hakobackend_knobs_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = HakoDb::open_with(dir.to_string_lossy().as_ref(), Some(&knobs)).unwrap();
+        db.set("t", "a", hakobackend_core::Doc { id: "a".into(), data: Default::default() }, false).await.unwrap();
+        assert!(db.get("t", "a").await.unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// TtlDb over native aggregation stays EXACT: well-formed expired docs
     /// are subtracted; malformed stamps (float/string/bool/<=0) are immortal
     /// and remain in the totals — exactly the convention.
