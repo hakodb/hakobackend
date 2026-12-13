@@ -47,7 +47,7 @@ use std::time::SystemTime;
 use hakobackend_auth_core::{AuthChain, AuthSpec, CustomAuth, open_chain};
 use hakobackend_auth_github::GithubOAuth;
 use hakobackend_auth_local::{ACCESS_COOKIE, DpopMode, DpopRequest, LocalAuth, REFRESH_COOKIE};
-use hakobackend_core::{AuthContext, AuthProvider, Change, ChangeKind, Database, Doc, Method, PathKind, QueryOptions, parse_collection_path};
+use hakobackend_core::{AggOp, AuthContext, AuthProvider, Change, ChangeKind, Database, Doc, Method, PathKind, QueryOptions, parse_collection_path};
 use hakobackend_db_hako::HakoDb;
 use hakobackend_db_hakocluster::ClusterDb;
 use hakobackend_db_postgres::PgDb;
@@ -4586,14 +4586,19 @@ async fn collection_group(
 
 // --- Aggregates (legacy POST /api/aggregate/* parity) ---
 //
-// Body `{options?, aggregations: [{type: count|sum|avg, field?, alias?}]}`.
-// Key = alias, else `{type}_{field|'count'}`. Gateway-side reduce (uniform
-// across drivers; pushdown is a driver optimization for later).
+// Body `{options?, group_by?, aggregations: [{type: count|sum|avg|min|max, field?, alias?}]}`.
+// Key = alias, else `{type}_{field|'count'}`.sum/avg/min/max push down to
+// native driver aggregation where available; the 50k reduce guard only
+// applies to gateway list-reduce paths (#86). With `group_by`, the
+// response is an array of `{key, <aggkey>: value…}` rows instead of the
+// flat object.
 
 #[derive(Debug, serde::Deserialize)]
 struct AggBody {
     #[serde(default)]
     options: QueryOptions,
+    #[serde(default)]
+    group_by: Option<String>,
     #[serde(default)]
     aggregations: Vec<AggSpec>,
 }
@@ -4641,6 +4646,62 @@ async fn aggregate(
     let mut opts = body.options.clone();
     opts.limit = None;
     opts.offset = None;
+    // Grouped form (#86): rows of {key, <aggkey>: value}. The grouped
+    // path is a gateway list-reduce on every driver today (no native
+    // grouped aggregation in the pinned engine — arrives with #85), so
+    // the 50k reduce guard applies here unconditionally.
+    if let Some(group_field) = body.group_by.as_deref().filter(|f| !f.is_empty()) {
+        if body.aggregations.is_empty() {
+            return err(StatusCode::BAD_REQUEST, "group_by needs at least one aggregation");
+        }
+        let mut ops: Vec<AggOp> = Vec::new();
+        let mut keys: Vec<String> = Vec::new();
+        for agg in &body.aggregations {
+            let t = agg.agg_type.to_ascii_lowercase();
+            let op = match t.as_str() {
+                "count" => AggOp::Count,
+                "sum" | "avg" | "min" | "max" => {
+                    let f = match agg.field.as_deref().filter(|f| !f.is_empty()) {
+                        Some(f) => f.to_string(),
+                        None => return err(StatusCode::BAD_REQUEST, format!("{t} needs a field")),
+                    };
+                    match t.as_str() {
+                        "sum" => AggOp::Sum(f),
+                        "avg" => AggOp::Avg(f),
+                        "min" => AggOp::Min(f),
+                        _ => AggOp::Max(f),
+                    }
+                }
+                _ => return err(StatusCode::BAD_REQUEST, format!("unknown aggregation: {}", agg.agg_type)),
+            };
+            keys.push(agg.alias.clone().unwrap_or_else(|| op.key()));
+            ops.push(op);
+        }
+        match dbh.count(&stored, &opts).await {
+            Ok(n) if n > realtime::MAX_AGG_SCAN_DOCS => {
+                return err(StatusCode::BAD_REQUEST, "collection too large to reduce: narrow with filters");
+            }
+            Err(e) => return err(StatusCode::from_u16(e.status_code()).unwrap(), e.to_string()),
+            _ => {}
+        }
+        return match dbh.group_aggregation(&stored, group_field, &ops, &opts).await {
+            Ok(rows) => {
+                let arr: Vec<serde_json::Value> = rows
+                    .into_iter()
+                    .map(|r| {
+                        let mut m = serde_json::Map::new();
+                        m.insert("key".to_string(), r.key);
+                        for (k, v) in keys.iter().zip(r.values.iter()) {
+                            m.insert(k.clone(), serde_json::json!(v));
+                        }
+                        serde_json::Value::Object(m)
+                    })
+                    .collect();
+                Json(serde_json::Value::Array(arr)).into_response()
+            }
+            Err(e) => err(StatusCode::from_u16(e.status_code()).unwrap(), e.to_string()),
+        };
+    }
     let mut result = serde_json::Map::new();
     for agg in body.aggregations {
         let t = agg.agg_type.to_ascii_lowercase();
@@ -4653,28 +4714,32 @@ async fn aggregate(
                 Ok(n) => serde_json::json!(n),
                 Err(e) => return err(StatusCode::from_u16(e.status_code()).unwrap(), e.to_string()),
             },
-            "sum" | "avg" => {
+            "sum" | "avg" | "min" | "max" => {
                 let field = match agg.field.as_deref().filter(|f| !f.is_empty()) {
                     Some(f) => f,
                     None => return err(StatusCode::BAD_REQUEST, format!("{t} needs a field")),
                 };
-                // Reduce guard: legacy drivers list into RAM — refuse past the cap.
-                // (Drivers with native aggregation never fetch; the guard is
-                // still correct — it bounds the legacy path only.)
-                match dbh.count(&stored, &opts).await {
-                    Ok(n) if n > realtime::MAX_AGG_SCAN_DOCS => {
-                        return err(
-                            StatusCode::BAD_REQUEST,
-                            "collection too large to reduce: narrow with filters",
-                        )
+                // Reduce guard (#86): only gateway list-reduce paths list
+                // into RAM — refuse past the cap there. Native-aggregation
+                // drivers (hako) aggregate engine-side and never fetch,
+                // so the guard must not refuse them.
+                if !dbh.capabilities().supports_native_aggregation {
+                    match dbh.count(&stored, &opts).await {
+                        Ok(n) if n > realtime::MAX_AGG_SCAN_DOCS => {
+                            return err(
+                                StatusCode::BAD_REQUEST,
+                                "collection too large to reduce: narrow with filters",
+                            )
+                        }
+                        Err(e) => return err(StatusCode::from_u16(e.status_code()).unwrap(), e.to_string()),
+                        _ => {}
                     }
-                    Err(e) => return err(StatusCode::from_u16(e.status_code()).unwrap(), e.to_string()),
-                    _ => {}
                 }
-                let r = if t == "sum" {
-                    dbh.sum(&stored, field, &opts).await
-                } else {
-                    dbh.avg(&stored, field, &opts).await
+                let r = match t.as_str() {
+                    "sum" => dbh.sum(&stored, field, &opts).await,
+                    "avg" => dbh.avg(&stored, field, &opts).await,
+                    "min" => dbh.min(&stored, field, &opts).await,
+                    _ => dbh.max(&stored, field, &opts).await,
                 };
                 match r {
                     Ok(n) => serde_json::json!(n),
@@ -6917,6 +6982,187 @@ mod tests {
         let (s, b) = call(app.clone(), "POST", "/api/vector-index",
             Some(serde_json::json!({"collection": "pts2", "field": "emb", "dim": 2, "metric": "inner_product"}))).await;
         assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    }
+
+    /// Aggregates over HTTP (#86): min/max (native on hako) + grouped
+    /// rows, through the TtlDb production wrapper — an expired doc with
+    /// an extreme value must not leak into min/max or group counts.
+    #[tokio::test]
+    async fn aggregate_minmax_group_http() {
+        use tower::ServiceExt;
+        async fn call(
+            app: Router,
+            method: &str,
+            uri: &str,
+            body: Option<serde_json::Value>,
+        ) -> (StatusCode, Vec<u8>) {
+            let b = Request::builder().method(method).uri(uri);
+            let req = match body {
+                Some(v) => b
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(v.to_string()))
+                    .unwrap(),
+                None => b.body(axum::body::Body::empty()).unwrap(),
+            };
+            let res = app.oneshot(req).await.unwrap();
+            let status = res.status();
+            let body = axum::body::to_bytes(res.into_body(), 8 * 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec();
+            (status, body)
+        }
+        let dir = std::env::temp_dir().join(format!("hakobackend_rbw_agg86_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pol = dir.join("policy.toml");
+        std::fs::write(&pol, "[defaults]\nread = \"public\"\nwrite = \"public\"\n").unwrap();
+        let raw: Arc<dyn Database> = Arc::new(hakobackend_core::ttl::TtlDb::new(
+            HakoDb::open(dir.join("h.ub").to_string_lossy().as_ref()).unwrap(),
+        ));
+        let policy_hot = Arc::new(PolicyHot::new(Some(pol.to_string_lossy().into_owned())));
+        let chain_root: Arc<AuthChain> =
+            Arc::new(open_chain(&AuthSpec::Off, None, None).expect("off chain builds"));
+        let dbs: HashMap<String, Arc<dyn Database>> =
+            HashMap::from([("default".to_string(), raw.clone())]);
+        let st = finish_state(raw.clone(), dbs, policy_hot, chain_root, dir).await;
+        let app = build_router(st.clone(), vec![], false);
+        for (id, body) in [
+            ("a", serde_json::json!({"cat": "x", "age": 10})),
+            ("b", serde_json::json!({"cat": "x", "age": 30})),
+            ("c", serde_json::json!({"cat": "y", "age": 5})),
+            ("dead", serde_json::json!({"cat": "y", "age": 1, "__ttl_at": 1})),
+        ] {
+            let (s, _) = call(app.clone(), "PUT", &format!("/api/collections/items/{id}"), Some(body)).await;
+            assert_eq!(s, StatusCode::OK);
+        }
+        // Flat min/max: expired age=1 must not win min.
+        let (s, b) = call(app.clone(), "POST", "/api/aggregate/items",
+            Some(serde_json::json!({"aggregations": [
+                {"type": "min", "field": "age"},
+                {"type": "max", "field": "age"},
+                {"type": "count"},
+            ]}))).await;
+        assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let flat: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(flat["min_age"], serde_json::json!(5.0));
+        assert_eq!(flat["max_age"], serde_json::json!(30.0));
+        assert_eq!(flat["count_count"], serde_json::json!(3));
+        // Grouped rows: y counts only the live doc.
+        let (s, b) = call(app.clone(), "POST", "/api/aggregate/items",
+            Some(serde_json::json!({"group_by": "cat", "aggregations": [
+                {"type": "count"},
+                {"type": "sum", "field": "age"},
+                {"type": "min", "field": "age"},
+            ]}))).await;
+        assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let rows: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        let arr = rows.as_array().expect("group rows array");
+        let by = |k: &str| arr.iter().find(|r| r["key"] == serde_json::json!(k)).expect("group row").clone();
+        assert_eq!(by("x")["count"], serde_json::json!(2.0));
+        assert_eq!(by("x")["sum_age"], serde_json::json!(40.0));
+        assert_eq!(by("y")["count"], serde_json::json!(1.0));
+        assert_eq!(by("y")["min_age"], serde_json::json!(5.0));
+        // Unknown type still loud 400.
+        let (s, _) = call(app.clone(), "POST", "/api/aggregate/items",
+            Some(serde_json::json!({"aggregations": [{"type": "median", "field": "age"}]}))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+    }
+
+
+    /// Production-wiring regression (#82): the server wraps every driver
+    /// in `TtlDb`; vector/traverse creation + search must reach the
+    /// driver's native impls through that wrapper (the trait defaults
+    /// used to shadow them with 400s). Mirrors the native loops above
+    /// but constructed exactly like `open_driver` does it.
+    #[tokio::test]
+    async fn vector_traverse_through_ttl_wrapper() {
+        use tower::ServiceExt;
+        async fn call(
+            app: Router,
+            method: &str,
+            uri: &str,
+            body: Option<serde_json::Value>,
+        ) -> (StatusCode, Vec<u8>) {
+            let b = Request::builder().method(method).uri(uri);
+            let req = match body {
+                Some(v) => b
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(v.to_string()))
+                    .unwrap(),
+                None => b.body(axum::body::Body::empty()).unwrap(),
+            };
+            let res = app.oneshot(req).await.unwrap();
+            let status = res.status();
+            let body = axum::body::to_bytes(res.into_body(), 8 * 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec();
+            (status, body)
+        }
+        let dir = std::env::temp_dir().join(format!("hakobackend_rbw_ttl82_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pol = dir.join("policy.toml");
+        std::fs::write(&pol, "[defaults]\nread = \"public\"\nwrite = \"public\"\n").unwrap();
+        let raw: Arc<dyn Database> = Arc::new(hakobackend_core::ttl::TtlDb::new(
+            HakoDb::open(dir.join("h.ub").to_string_lossy().as_ref()).unwrap(),
+        ));
+        let policy_hot = Arc::new(PolicyHot::new(Some(pol.to_string_lossy().into_owned())));
+        let chain_root: Arc<AuthChain> =
+            Arc::new(open_chain(&AuthSpec::Off, None, None).expect("off chain builds"));
+        let dbs: HashMap<String, Arc<dyn Database>> =
+            HashMap::from([("default".to_string(), raw.clone())]);
+        let st = finish_state(raw.clone(), dbs, policy_hot, chain_root, dir).await;
+        let app = build_router(st.clone(), vec![], false);
+        // Vector leg through the wrapper.
+        let (s, b) = call(app.clone(), "POST", "/api/vector-index",
+            Some(serde_json::json!({"collection": "pts", "field": "emb", "dim": 2}))).await;
+        assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        for (id, emb) in [("a", "[1.0,0.0]"), ("b", "[0.0,1.0]"), ("c", "[1.0,1.0]")] {
+            let (s, _) = call(app.clone(), "PUT", &format!("/api/collections/pts/{id}"),
+                Some(serde_json::json!({"emb": serde_json::from_str::<serde_json::Value>(emb).unwrap()}))).await;
+            assert_eq!(s, StatusCode::OK);
+        }
+        let search = || call(app.clone(), "POST", "/api/vector-search/pts",
+            Some(serde_json::json!({"field": "emb", "query": [1.0, 0.5], "k": 2})));
+        let mut hits = serde_json::Value::Null;
+        for _ in 0..90 {
+            let (s, b) = search().await;
+            if s == StatusCode::TOO_MANY_REQUESTS {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                continue;
+            }
+            assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+            hits = serde_json::from_slice(&b).unwrap();
+            if hits.as_array().is_some_and(|a| a.len() == 2) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        let arr = hits.as_array().expect("2 hits after settle");
+        assert_eq!(arr[0]["id"], "c");
+        // Traverse leg through the wrapper.
+        let (s, b) = call(app.clone(), "POST", "/api/traverse-index",
+            Some(serde_json::json!({"collection": "g"}))).await;
+        assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert!(String::from_utf8_lossy(&b).contains("traverse(g)"));
+        for (id, tgt) in [("a", "g/b"), ("b", "g/c")] {
+            let (s, _) = call(app.clone(), "PUT", &format!("/api/collections/g/{id}"),
+                Some(serde_json::json!({"link": {"__ref__": tgt}}))).await;
+            assert_eq!(s, StatusCode::OK);
+        }
+        let (s, _) = call(app.clone(), "PUT", "/api/collections/g/c",
+            Some(serde_json::json!({"v": 1}))).await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, b) = call(app.clone(), "POST", "/api/traverse-search/g",
+            Some(serde_json::json!({"start_id": "a", "direction": "outgoing", "max_depth": 10, "k": 100}))).await;
+        assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let trav: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        let tarr = trav.as_array().expect("traverse hits array");
+        assert_eq!(tarr.len(), 2);
+        assert_eq!(tarr[0]["id"], "b");
+        assert_eq!(tarr[1]["id"], "c");
     }
 
     /// GraphRAG HTTP loop (hako native): pagerank over the ref chain,

@@ -11,7 +11,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::{agg_number, AppError, Capabilities, Change, Database, Doc, Filter, FilterOp, IndexInfo, IndexSpec, QueryOptions, RawDoc, RestoreRecord, ScoredDoc, VectorMetric};
+use super::{agg_number, AppError, Capabilities, Change, Database, Doc, Filter, FilterOp, HybridDoc, IndexInfo, IndexSpec, PagerankRow, PathHit, QueryOptions, RawDoc, RestoreRecord, ScoredDoc, TraverseDirection, VectorIndexSpec, VectorMetric};
 
 /// Expiry field: microsecond epoch. Values that are not positive integers
 /// are ignored (doc stays immortal) — fail-open on malformed stamps.
@@ -237,9 +237,102 @@ impl<D: Database + Send + Sync> Database for TtlDb<D> {
     async fn create_index(&self, collection: &str, spec: &IndexSpec) -> Result<IndexInfo, AppError> {
         self.inner.create_index(collection, spec).await
     }
-    // #87: filtered KNN forwards to the inner driver (native filtered
-    // lane); expired docs are filtered from hits exactly like `get`.
-    // (The unfiltered forward lands with #82's forwarding fix.)
+    // Vector/graph forwards: without these the trait defaults shadow the
+    // inner driver's native implementations for every production-wired
+    // handle (all drivers are wrapped in TtlDb at startup). Search hits
+    // carry docs, so expired docs are filtered exactly like `get`/`list`;
+    // pagerank rows and subgraph JSON carry no gateway doc payloads to
+    // filter against here and pass through untouched.
+    async fn create_traverse_index(&self, collection: &str) -> Result<IndexInfo, AppError> {
+        self.inner.create_traverse_index(collection).await
+    }
+    async fn create_edge_index(&self, collection: &str) -> Result<IndexInfo, AppError> {
+        self.inner.create_edge_index(collection).await
+    }
+    async fn traverse_search(
+        &self,
+        collection: &str,
+        doc_id: &str,
+        direction: TraverseDirection,
+        edge: Option<&str>,
+        via_edge: Option<&str>,
+        weight_field: Option<&str>,
+        max_depth: usize,
+        k: usize,
+    ) -> Result<Vec<PathHit>, AppError> {
+        Ok(self
+            .inner
+            .traverse_search(collection, doc_id, direction, edge, via_edge, weight_field, max_depth, k)
+            .await?
+            .into_iter()
+            .filter(|h| !is_expired(&h.doc))
+            .collect())
+    }
+    async fn create_vector_index(&self, collection: &str, spec: &VectorIndexSpec) -> Result<IndexInfo, AppError> {
+        self.inner.create_vector_index(collection, spec).await
+    }
+    async fn hybrid_search(
+        &self,
+        collection: &str,
+        text_field: &str,
+        text_query: &str,
+        vec_field: &str,
+        query: &[f32],
+        k: usize,
+        rrf_k: usize,
+    ) -> Result<Vec<HybridDoc>, AppError> {
+        Ok(self
+            .inner
+            .hybrid_search(collection, text_field, text_query, vec_field, query, k, rrf_k)
+            .await?
+            .into_iter()
+            .filter(|h| !is_expired(&h.doc))
+            .collect())
+    }
+    async fn graph_pagerank(
+        &self,
+        collection: &str,
+        seeds: &[String],
+        direction: TraverseDirection,
+        edge: Option<&str>,
+        via_edge: Option<&str>,
+        damping: f64,
+        top: usize,
+    ) -> Result<Vec<PagerankRow>, AppError> {
+        self.inner
+            .graph_pagerank(collection, seeds, direction, edge, via_edge, damping, top)
+            .await
+    }
+    async fn subgraph(
+        &self,
+        collection: &str,
+        seed_id: &str,
+        direction: TraverseDirection,
+        edge: Option<&str>,
+        via_edge: Option<&str>,
+        max_depth: usize,
+    ) -> Result<serde_json::Value, AppError> {
+        self.inner
+            .subgraph(collection, seed_id, direction, edge, via_edge, max_depth)
+            .await
+    }
+    async fn vector_search(
+        &self,
+        collection: &str,
+        field: &str,
+        query: &[f32],
+        k: usize,
+        metric: VectorMetric,
+    ) -> Result<Vec<ScoredDoc>, AppError> {
+        Ok(self
+            .inner
+            .vector_search(collection, field, query, k, metric)
+            .await?
+            .into_iter()
+            .filter(|h| !is_expired(&h.doc))
+            .collect())
+    }
+    // #87 filtered lane (see PR #93): forwards native, expiry-filtered hits.
     #[allow(clippy::too_many_arguments)]
     async fn vector_search_filtered(
         &self,
@@ -319,6 +412,7 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use crate::Database as _;
+    use crate::IndexKind;
 
     fn doc(id: &str, ttl: Option<i64>) -> Doc {
         let mut data = HashMap::new();
@@ -386,6 +480,57 @@ mod tests {
         async fn drop_index(&self, _c: &str, _n: &str) -> Result<(), AppError> {
             Ok(())
         }
+        async fn create_vector_index(&self, _c: &str, s: &VectorIndexSpec) -> Result<IndexInfo, AppError> {
+            Ok(IndexInfo { name: format!("vector({})", s.field), kind: IndexKind::Vector, fields: vec![s.field.clone()], unique: false })
+        }
+        async fn vector_search(&self, _c: &str, _f: &str, _q: &[f32], _k: usize, _m: VectorMetric) -> Result<Vec<ScoredDoc>, AppError> {
+            let past = now_micros() - 1_000_000;
+            Ok(vec![
+                ScoredDoc { id: "dead".into(), score: 0.1, doc: doc("dead", Some(past)) },
+                ScoredDoc { id: "live".into(), score: 0.2, doc: doc("live", None) },
+            ])
+        }
+        async fn create_traverse_index(&self, c: &str) -> Result<IndexInfo, AppError> {
+            Ok(IndexInfo { name: format!("traverse({c})"), kind: IndexKind::Traverse, fields: vec![], unique: false })
+        }
+        async fn traverse_search(
+            &self, _c: &str, _id: &str, _d: TraverseDirection, _e: Option<&str>,
+            _v: Option<&str>, _w: Option<&str>, _depth: usize, _k: usize,
+        ) -> Result<Vec<PathHit>, AppError> {
+            let past = now_micros() - 1_000_000;
+            Ok(vec![
+                PathHit { collection: "c".into(), id: "dead".into(), depth: 1, cost: 1.0, doc: doc("dead", Some(past)) },
+                PathHit { collection: "c".into(), id: "live".into(), depth: 1, cost: 1.0, doc: doc("live", None) },
+            ])
+        }
+    }
+
+    /// Regression (#82): the decorator (and the `Arc<D>` forwarder) must
+    /// reach the inner driver's native vector/graph implementations —
+    /// trait defaults must never shadow them in production wiring — and
+    /// search hits still honor TTL expiry like `get`/`list`.
+    #[tokio::test]
+    async fn ttl_and_arc_forward_vector_graph() {
+        let spec = VectorIndexSpec { field: "emb".into(), dim: 2, metric: VectorMetric::Cosine, binary_stage1: false, m: None, ef_construction: None, ef_search: None };
+        let db = TtlDb::new(Mem { docs: std::sync::Mutex::new(HashMap::new()) });
+        assert_eq!(db.create_vector_index("pts", &spec).await.unwrap().name, "vector(emb)");
+        assert_eq!(db.create_traverse_index("pts").await.unwrap().name, "traverse(pts)");
+        let hits = db.vector_search("pts", "emb", &[1.0, 0.0], 2, VectorMetric::Cosine).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "live");
+        let hits = db
+            .traverse_search("pts", "a", TraverseDirection::Outgoing, None, None, None, 10, 100)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "live");
+        // Arc<D> forwarding reaches the same native impls.
+        let arc_db: Arc<dyn Database> = Arc::new(TtlDb::new(Mem { docs: std::sync::Mutex::new(HashMap::new()) }));
+        assert_eq!(arc_db.create_vector_index("pts", &spec).await.unwrap().name, "vector(emb)");
+        // The Arc<D> forwarder itself: TtlDb over an Arc<Mem> handle
+        // dispatches vector/graph calls through `Arc<Mem> as Database`.
+        let shared = TtlDb::new(Arc::new(Mem { docs: std::sync::Mutex::new(HashMap::new()) }));
+        assert_eq!(shared.create_traverse_index("pts").await.unwrap().name, "traverse(pts)");
     }
 
     #[tokio::test]

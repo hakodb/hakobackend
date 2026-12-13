@@ -42,7 +42,7 @@ literally (`akademik.posts/*/revisions` is a valid pattern).
 | `POST /api/batch {operations[]}` | per-op (see §8) | one `run_transaction` (atomic) | 200 / 400 / 500 `{error}` |
 | `POST /api/transaction {operations[]}` | per-op (see §8) | one `run_transaction` (atomic) | 200 / 400 / mapped `{error, code}` |
 | `GET /api/collectionGroup/:name?options=` | List + per-doc Get | fan-out over matching collections | 200 / 400 |
-| `POST /api/aggregate/{collection} {options?, aggregations[]}` | List | gateway reduce (count/sum/avg) | 200 / 400 |
+| `POST /api/aggregate/{collection} {options?, group_by?, aggregations[]}` | List | native count/sum/avg/min/max where supported; `group_by` → gateway grouped reduce, rows `[{key, <agg>: value}]` (50k guard on reduce paths only) | 200 / 400 |
 | Any method `/api/alias/...` (see §14) | TARGET's slot | redispatch to target, same driver call | target's statuses / 404 (no match) |
 | Error | — | `AppError::status_code` (403/404/400/500) + `code()` | body `{error}` (`{error, code}` on writes) |
 
@@ -115,7 +115,9 @@ writes. Result shapes: batch → every op `{id, success}`; transaction →
 - `unique`: honored where the driver supports it; otherwise a clear 400 (never silent).
 - `name` optional; drivers without naming (HakoDB) auto-generate deterministically
   (`field`, `composite(a+b)`, `fts(body)`).
-- Drivers without a drop API (HakoDB) → clear 400.
+- Drop: hako drops natively (all kinds; engine drop is idempotent, the
+  gateway resolves the adapter-visible name and 404s unknown names).
+  Drivers declaring `supports_drop_index: false` reject clearly (400).
 - **Query coverage rule (measured, PERFORMANCE_NOTE §8): nothing is
   automatic.** `auto_provision` creates collections + only the `[[indexes]]`
   you declare; no index is ever inferred from query patterns. A filtered or
@@ -151,8 +153,12 @@ rewrite preserves `createdAt` and refreshes `updatedAt` (ISO-8601 UTC).
 (`== != > < >= <= array-contains array-contains-any in`) — word forms
 (`eq gt …`) also accepted. Cursors = bound values on `orderBy[0]` (or `id`);
 sort direction ignored (legacy parity); missing field + cursor = dropped.
-Extra HakoDB operators (`match`, `contains`, `startsWith`, `notIn`) are NOT
-yet contract (future reserve). Reference semantics:
+HakoDB word/text operators are contract as of #84: `match` (whole-word,
+case-insensitive), `match-prefix`, `contains` / `starts-with`
+(case-sensitive), `not-in` (engine non-array quirk included), and
+`array-all-eq`. SQL drivers push down the text ops exactly and reject
+`match`/`match-prefix` loudly (400 — FTS tokenization differs); the hako
+driver serves them natively (FTS index accelerates `match`). Reference semantics:
 `hakobackend_core::conformance::{doc_matches, sort_and_limit, matches_cursor}` —
 native drivers translate, the rest emulate with the same helpers
 (identical results).

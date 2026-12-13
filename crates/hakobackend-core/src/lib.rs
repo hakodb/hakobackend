@@ -52,12 +52,51 @@ pub fn agg_number(v: &serde_json::Value) -> Option<f64> {
     }
 }
 
+/// One aggregation operation for grouped aggregation (#86). Mirrors the
+/// engine's `AggregateOp` shape; `Count` ignores the field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AggOp {
+    Count,
+    Sum(String),
+    Avg(String),
+    Min(String),
+    Max(String),
+}
+
+impl AggOp {
+    /// Result key name (`count`, `sum_<field>`, …) — same convention the
+    /// engine uses for its aggregation result map.
+    pub fn key(&self) -> String {
+        match self {
+            AggOp::Count => "count".to_string(),
+            AggOp::Sum(f) => format!("sum_{f}"),
+            AggOp::Avg(f) => format!("avg_{f}"),
+            AggOp::Min(f) => format!("min_{f}"),
+            AggOp::Max(f) => format!("max_{f}"),
+        }
+    }
+}
+
+/// One grouped-aggregation row (#86): the group key value (the raw JSON
+/// found at the group field; `null` when absent) and one value per
+/// requested op, in request order. Empty numeric sets read as 0.0
+/// (same convention as native `sum`/`avg` on empty input).
+#[derive(Debug, Clone, Serialize)]
+pub struct GroupAggRow {
+    pub key: serde_json::Value,
+    pub values: Vec<f64>,
+}
+
 // --- Query: ported from FILTER_OPS (query.ts) + RethinkDBOptions (rdb.ts) ---
 
 /// Filter operators supported by the gateway. The HakoDB superset covers all of them
 /// (see `hakodb/src/query/filter.rs`); SQL drivers translate them to JSON paths.
 /// The wire protocol accepts the legacy SYMBOLIC form (`==`, `>`, `array-contains`, …)
 /// as well as words (`eq`, `gt`, …) — both map to the same variant.
+/// The word/text group (`match`, `match-prefix`, `contains`, `starts-with`,
+/// `not-in`, `array-all-eq`, #84) mirrors engine `Operator` semantics exactly
+/// in the conformance reference below; drivers that cannot push an op down
+/// faithfully reject it loudly (see each driver's `push_filter`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterOp {
     Eq,
@@ -69,6 +108,23 @@ pub enum FilterOp {
     ArrayContains,
     ArrayContainsAny,
     In,
+    /// Whole-word match: every whitespace-separated query word (lowercased)
+    /// appears as a whole word in the doc string. (Engine `Match`.)
+    Match,
+    /// Word-prefix match: every query word is a prefix of some doc word.
+    /// (Engine `MatchPrefix`.)
+    MatchPrefix,
+    /// Case-sensitive substring. (Engine `Contains`.)
+    Contains,
+    /// Case-sensitive prefix. (Engine `StartsWith`.)
+    StartsWith,
+    /// Negated `In`: true when the doc value equals no listed element —
+    /// including a missing field; a non-array operand matches everything
+    /// (engine `NotIn` semantics, quirks included).
+    NotIn,
+    /// Every element equal: non-empty doc array whose elements all equal
+    /// the operand. (Engine `ArrayAllEq`; empty arrays fail closed.)
+    ArrayAllEq,
 }
 
 impl FilterOp {
@@ -83,6 +139,12 @@ impl FilterOp {
             FilterOp::ArrayContains => "array-contains",
             FilterOp::ArrayContainsAny => "array-contains-any",
             FilterOp::In => "in",
+            FilterOp::Match => "match",
+            FilterOp::MatchPrefix => "match-prefix",
+            FilterOp::Contains => "contains",
+            FilterOp::StartsWith => "starts-with",
+            FilterOp::NotIn => "not-in",
+            FilterOp::ArrayAllEq => "array-all-eq",
         }
     }
 
@@ -97,6 +159,12 @@ impl FilterOp {
             "array-contains" => FilterOp::ArrayContains,
             "array-contains-any" => FilterOp::ArrayContainsAny,
             "in" => FilterOp::In,
+            "match" => FilterOp::Match,
+            "match-prefix" | "matchPrefix" => FilterOp::MatchPrefix,
+            "contains" => FilterOp::Contains,
+            "starts-with" | "startsWith" => FilterOp::StartsWith,
+            "not-in" | "notIn" => FilterOp::NotIn,
+            "array-all-eq" | "arrayAllEq" => FilterOp::ArrayAllEq,
             _ => return None,
         })
     }
@@ -111,7 +179,7 @@ impl Serialize for FilterOp {
 impl<'de> Deserialize<'de> for FilterOp {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
-        FilterOp::parse(&s).ok_or_else(|| serde::de::Error::unknown_variant(&s, &["==", "!=", ">", "<", ">=", "<=", "array-contains", "array-contains-any", "in"]))
+        FilterOp::parse(&s).ok_or_else(|| serde::de::Error::unknown_variant(&s, &["==", "!=", ">", "<", ">=", "<=", "array-contains", "array-contains-any", "in", "match", "match-prefix", "contains", "starts-with", "not-in", "array-all-eq"]))
     }
 }
 
@@ -504,6 +572,54 @@ pub trait Database: Send + Sync {
             nums.iter().sum::<f64>() / nums.len() as f64
         })
     }
+    /// Smallest numeric value of `field` (0.0 when none). Same override
+    /// rule as sum/avg: drivers with native aggregation override.
+    /// NOTE for decorators: min/max cannot be corrected by subtraction
+    /// the way sum/avg can, so the TTL decorator intentionally leaves
+    /// the default (list-reduce over its expiry-filtered `list`).
+    async fn min(&self, collection: &str, field: &str, q: &QueryOptions) -> Result<f64, AppError> {
+        let nums: Vec<f64> = self
+            .list(collection, q)
+            .await?
+            .iter()
+            .filter_map(|d| d.data.get(field).and_then(agg_number))
+            .collect();
+        Ok(if nums.is_empty() {
+            0.0
+        } else {
+            nums.iter().copied().fold(f64::INFINITY, f64::min)
+        })
+    }
+    /// Largest numeric value of `field` (0.0 when none). Same rules as `min`.
+    async fn max(&self, collection: &str, field: &str, q: &QueryOptions) -> Result<f64, AppError> {
+        let nums: Vec<f64> = self
+            .list(collection, q)
+            .await?
+            .iter()
+            .filter_map(|d| d.data.get(field).and_then(agg_number))
+            .collect();
+        Ok(if nums.is_empty() {
+            0.0
+        } else {
+            nums.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+        })
+    }
+    /// Grouped aggregation (#86): one row per distinct value at
+    /// `group_field`, first-encounter order. Default is a gateway
+    /// list-reduce (uniform across drivers, TTL-correct through
+    /// decorators); native drivers override when the engine grows a
+    /// grouped path (hakodb ≥0.25 `execute_grouped_aggregation`; the
+    /// pinned 0.21 engine has none, so hako uses this default for now).
+    async fn group_aggregation(
+        &self,
+        collection: &str,
+        group_field: &str,
+        ops: &[AggOp],
+        q: &QueryOptions,
+    ) -> Result<Vec<GroupAggRow>, AppError> {
+        let docs = self.list(collection, q).await?;
+        Ok(conformance::group_reduce(&docs, group_field, ops))
+    }
     /// Change stream; bridged to broadcast in hakobackend-server (WS/SSE + Redis fan-out).
     async fn subscribe(&self, collection: &str) -> Result<tokio::sync::broadcast::Receiver<Change>, AppError>;
     /// Create an index (simple/composite/FTS). Unsupported capability → reject clearly.
@@ -826,6 +942,21 @@ impl<D: Database + Send + Sync> Database for Arc<D> {
     async fn avg(&self, collection: &str, field: &str, q: &QueryOptions) -> Result<f64, AppError> {
         self.as_ref().avg(collection, field, q).await
     }
+    async fn min(&self, collection: &str, field: &str, q: &QueryOptions) -> Result<f64, AppError> {
+        self.as_ref().min(collection, field, q).await
+    }
+    async fn max(&self, collection: &str, field: &str, q: &QueryOptions) -> Result<f64, AppError> {
+        self.as_ref().max(collection, field, q).await
+    }
+    async fn group_aggregation(
+        &self,
+        collection: &str,
+        group_field: &str,
+        ops: &[AggOp],
+        q: &QueryOptions,
+    ) -> Result<Vec<GroupAggRow>, AppError> {
+        self.as_ref().group_aggregation(collection, group_field, ops, q).await
+    }
     async fn subscribe(
         &self,
         collection: &str,
@@ -834,6 +965,81 @@ impl<D: Database + Send + Sync> Database for Arc<D> {
     }
     async fn create_index(&self, collection: &str, spec: &IndexSpec) -> Result<IndexInfo, AppError> {
         self.as_ref().create_index(collection, spec).await
+    }
+    async fn create_traverse_index(&self, collection: &str) -> Result<IndexInfo, AppError> {
+        self.as_ref().create_traverse_index(collection).await
+    }
+    async fn create_edge_index(&self, collection: &str) -> Result<IndexInfo, AppError> {
+        self.as_ref().create_edge_index(collection).await
+    }
+    async fn traverse_search(
+        &self,
+        collection: &str,
+        doc_id: &str,
+        direction: TraverseDirection,
+        edge: Option<&str>,
+        via_edge: Option<&str>,
+        weight_field: Option<&str>,
+        max_depth: usize,
+        k: usize,
+    ) -> Result<Vec<PathHit>, AppError> {
+        self.as_ref()
+            .traverse_search(collection, doc_id, direction, edge, via_edge, weight_field, max_depth, k)
+            .await
+    }
+    async fn create_vector_index(&self, collection: &str, spec: &VectorIndexSpec) -> Result<IndexInfo, AppError> {
+        self.as_ref().create_vector_index(collection, spec).await
+    }
+    async fn hybrid_search(
+        &self,
+        collection: &str,
+        text_field: &str,
+        text_query: &str,
+        vec_field: &str,
+        query: &[f32],
+        k: usize,
+        rrf_k: usize,
+    ) -> Result<Vec<HybridDoc>, AppError> {
+        self.as_ref()
+            .hybrid_search(collection, text_field, text_query, vec_field, query, k, rrf_k)
+            .await
+    }
+    async fn graph_pagerank(
+        &self,
+        collection: &str,
+        seeds: &[String],
+        direction: TraverseDirection,
+        edge: Option<&str>,
+        via_edge: Option<&str>,
+        damping: f64,
+        top: usize,
+    ) -> Result<Vec<PagerankRow>, AppError> {
+        self.as_ref()
+            .graph_pagerank(collection, seeds, direction, edge, via_edge, damping, top)
+            .await
+    }
+    async fn subgraph(
+        &self,
+        collection: &str,
+        seed_id: &str,
+        direction: TraverseDirection,
+        edge: Option<&str>,
+        via_edge: Option<&str>,
+        max_depth: usize,
+    ) -> Result<serde_json::Value, AppError> {
+        self.as_ref()
+            .subgraph(collection, seed_id, direction, edge, via_edge, max_depth)
+            .await
+    }
+    async fn vector_search(
+        &self,
+        collection: &str,
+        field: &str,
+        query: &[f32],
+        k: usize,
+        metric: VectorMetric,
+    ) -> Result<Vec<ScoredDoc>, AppError> {
+        self.as_ref().vector_search(collection, field, query, k, metric).await
     }
     async fn list_indexes(&self, collection: &str) -> Result<Vec<IndexInfo>, AppError> {
         self.as_ref().list_indexes(collection).await
@@ -903,7 +1109,7 @@ pub struct Capabilities {
     pub supports_composite: bool,
     /// Full-text search (when false → reject clearly).
     pub supports_fts: bool,
-    /// Drop index (when false → reject clearly; e.g. HakoDB has no drop API).
+    /// Drop index (when false → reject clearly).
     pub supports_drop_index: bool,
     /// Unique constraint (when false → reject clearly; e.g. HakoDB).
     pub supports_unique: bool,
@@ -1248,7 +1454,11 @@ mod tests {
             assert_eq!(back, op);
         }
         assert_eq!(FilterOp::parse("!="), Some(FilterOp::Ne));
-        assert!(FilterOp::parse("contains").is_none());
+        // #84 activated the previously-reserved word ops; engine-only ops
+        // that arrive with hakodb 0.25.x (#85) stay unparseable for now.
+        assert_eq!(FilterOp::parse("contains"), Some(FilterOp::Contains));
+        assert_eq!(FilterOp::parse("matchPrefix"), Some(FilterOp::MatchPrefix));
+        assert!(FilterOp::parse("between").is_none());
         // Full options JSON as sent by the old SDK.
         let q: QueryOptions = serde_json::from_str(
             r#"{"filters":[{"field":"age","op":">","value":20}],"order_by":[{"field":"age","direction":"desc"}],"limit":1}"#,
@@ -1325,6 +1535,41 @@ pub mod conformance {
                 (Some(hay), Some(needles)) => needles.iter().any(|n| hay.contains(n)),
                 _ => false,
             },
+            // Engine `NotIn`: non-array operand matches everything; missing
+            // field (None) equals no listed element unless null is listed.
+            FilterOp::NotIn => match f.value.as_array() {
+                None => true,
+                Some(allowed) => !allowed.iter().any(|item| Some(item) == v),
+            },
+            FilterOp::ArrayAllEq => match v.and_then(|x| x.as_array()) {
+                Some(items) => !items.is_empty() && items.iter().all(|item| item == &f.value),
+                None => false,
+            },
+            FilterOp::Contains => match (v.and_then(|x| x.as_str()), f.value.as_str()) {
+                (Some(doc), Some(needle)) => doc.contains(needle),
+                _ => false,
+            },
+            FilterOp::StartsWith => match (v.and_then(|x| x.as_str()), f.value.as_str()) {
+                (Some(doc), Some(prefix)) => doc.starts_with(prefix),
+                _ => false,
+            },
+            // Engine `Match`: lowercase whole-word containment (query word
+            // set ⊆ doc word set); strings only.
+            FilterOp::Match => match (v.and_then(|x| x.as_str()), f.value.as_str()) {
+                (Some(doc), Some(query)) => {
+                    let doc_words: Vec<String> = doc.to_lowercase().split_whitespace().map(str::to_string).collect();
+                    query.to_lowercase().split_whitespace().all(|w| doc_words.iter().any(|d| d == w))
+                }
+                _ => false,
+            },
+            // Engine `MatchPrefix`: every query word prefixes some doc word.
+            FilterOp::MatchPrefix => match (v.and_then(|x| x.as_str()), f.value.as_str()) {
+                (Some(doc), Some(query)) => {
+                    let doc_words: Vec<String> = doc.to_lowercase().split_whitespace().map(str::to_string).collect();
+                    query.to_lowercase().split_whitespace().all(|w| doc_words.iter().any(|d| d.starts_with(w)))
+                }
+                _ => false,
+            },
         }
     }
 
@@ -1332,6 +1577,50 @@ pub mod conformance {
     /// (or for verification) use this function so results are ALWAYS identical.
     pub fn doc_matches(doc: &Doc, filters: &[Filter]) -> bool {
         filters.iter().all(|f| filter_matches(doc, f))
+    }
+
+    /// Grouped-aggregation reduce (#86): groups docs by the (possibly
+    /// dotted) `group_field` value — missing reads as `null` — in
+    /// first-encounter order, then reduces each requested op per group.
+    /// Numeric ops skip non-numeric/missing values; empty numeric sets
+    /// read as 0.0 (native `sum`/`avg`/`min`/`max` convention).
+    pub fn group_reduce(docs: &[Doc], group_field: &str, ops: &[AggOp]) -> Vec<GroupAggRow> {
+        let mut rows: Vec<GroupAggRow> = Vec::new();
+        let mut members: Vec<Vec<usize>> = Vec::new();
+        for (i, doc) in docs.iter().enumerate() {
+            let key = nested(&doc.data, group_field).cloned().unwrap_or(serde_json::Value::Null);
+            match rows.iter().position(|r| r.key == key) {
+                Some(pos) => members[pos].push(i),
+                None => {
+                    rows.push(GroupAggRow { key, values: vec![0.0; ops.len()] });
+                    members.push(vec![i]);
+                }
+            }
+        }
+        for (row, idxs) in rows.iter_mut().zip(members.iter()) {
+            for (vi, op) in ops.iter().enumerate() {
+                row.values[vi] = match op {
+                    AggOp::Count => idxs.len() as f64,
+                    AggOp::Sum(f) | AggOp::Avg(f) | AggOp::Min(f) | AggOp::Max(f) => {
+                        let nums: Vec<f64> = idxs
+                            .iter()
+                            .filter_map(|&i| docs[i].data.get(f).and_then(agg_number))
+                            .collect();
+                        if nums.is_empty() {
+                            0.0
+                        } else {
+                            match op {
+                                AggOp::Sum(_) => nums.iter().sum(),
+                                AggOp::Avg(_) => nums.iter().sum::<f64>() / nums.len() as f64,
+                                AggOp::Min(_) => nums.iter().copied().fold(f64::INFINITY, f64::min),
+                                _ => nums.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                            }
+                        }
+                    }
+                };
+            }
+        }
+        rows
     }
 
     /// Cursor reference field: `order_by[0]` or `"id"` (legacy `rdb.ts` parity).
@@ -1577,6 +1866,63 @@ pub mod conformance {
         let got = ages(qnull).await;
         assert!(!got.contains(&serde_json::Value::Null));
         db.delete(&coll, &ageless.id).await.unwrap();
+
+        // 5c. Aggregates: min/max/sum/avg/count + grouped (#86). Runs
+        // before section 6 replaces a doc (ages are 25/30/35 here).
+        assert_eq!(db.min(&coll, "age", &q0).await.unwrap(), 25.0);
+        assert_eq!(db.max(&coll, "age", &q0).await.unwrap(), 35.0);
+        assert_eq!(db.min(&coll, "absent", &q0).await.unwrap(), 0.0);
+        let gcoll = format!("{coll}_grp");
+        for (cat, age) in [("x", 10), ("y", 5), ("x", 20)] {
+            db.insert(&gcoll, mk(serde_json::json!({"cat": cat, "age": age}))).await.unwrap();
+        }
+        db.insert(&gcoll, mk(serde_json::json!({"age": 7}))).await.unwrap(); // missing cat -> null group
+        let rows = db
+            .group_aggregation(
+                &gcoll,
+                "cat",
+                &[AggOp::Count, AggOp::Sum("age".into()), AggOp::Min("age".into()), AggOp::Max("age".into()), AggOp::Avg("age".into())],
+                &q0,
+            )
+            .await
+            .unwrap();
+        let by_key = |k: serde_json::Value| rows.iter().find(|r| r.key == k).expect("group row").values.clone();
+        assert_eq!(by_key(serde_json::json!("x")), vec![2.0, 30.0, 10.0, 20.0, 15.0]);
+        assert_eq!(by_key(serde_json::json!("y")), vec![1.0, 5.0, 5.0, 5.0, 5.0]);
+        assert_eq!(by_key(serde_json::Value::Null), vec![1.0, 7.0, 7.0, 7.0, 7.0]);
+        // 5d. Word/text operators (#84): contains/starts-with (case-sensitive),
+        // not-in (incl. the engine non-array quirk), array-all-eq. Match and
+        // match-prefix live outside this suite — SQL drivers reject them
+        // loudly (tokenization differs), so they're covered by the core
+        // reference test and the hako-native adapter test instead.
+        {
+            let tc = format!("{coll}_txt84");
+            for (title, n, tags) in [
+                ("Hello World foo", 1, serde_json::json!(["x", "x"])),
+                ("hello there", 2, serde_json::json!(["x", "y"])),
+                ("HELLO", 3, serde_json::json!([])),
+            ] {
+                db.insert(&tc, mk(serde_json::json!({"title": title, "n": n, "tags": tags})))
+                    .await
+                    .unwrap();
+            }
+            let count_f = |field: &str, op: FilterOp, value: serde_json::Value| {
+                let tc = tc.clone();
+                let field = field.to_string();
+                async move {
+                    let mut q = QueryOptions::default();
+                    q.filters.push(Filter { field, op, value });
+                    db.list(&tc, &q).await.unwrap().len()
+                }
+            };
+            assert_eq!(count_f("title", FilterOp::Contains, serde_json::json!("ello")).await, 2);
+            assert_eq!(count_f("title", FilterOp::StartsWith, serde_json::json!("Hello")).await, 1);
+            assert_eq!(count_f("n", FilterOp::NotIn, serde_json::json!([1, 3])).await, 1);
+            assert_eq!(count_f("n", FilterOp::NotIn, serde_json::json!(5)).await, 3);
+            assert_eq!(count_f("tags", FilterOp::ArrayAllEq, serde_json::json!("x")).await, 1);
+            assert_eq!(count_f("absent", FilterOp::NotIn, serde_json::json!([1])).await, 3);
+            assert_eq!(count_f("absent", FilterOp::Contains, serde_json::json!("x")).await, 0);
+        }
 
         // 6. set merge=false replaces; merge=true shallow-merges.
         db.set(&coll, &d.id, mk(serde_json::json!({"name": "a2"})), false)
@@ -1955,6 +2301,40 @@ pub mod conformance {
     async fn conformance_memdb() {
         run_conformance_suite(&MemDb::new()).await;
         run_index_suite(&MemDb::new()).await;
+    }
+
+    /// Reference semantics for match/match-prefix (#84), mirroring engine
+    /// `compare_values`: lowercase whole-word / word-prefix over
+    /// whitespace-split strings; non-strings never match.
+    #[test]
+    fn match_ops_reference_semantics() {
+        let d = |title: serde_json::Value| {
+            let mut doc = mk(serde_json::json!({ "title": title }));
+            doc.id = "d1".into();
+            doc
+        };
+        let m = |doc: &Doc, op: FilterOp, v: serde_json::Value| {
+            conformance::doc_matches(doc, &[Filter { field: "title".into(), op, value: v }])
+        };
+        let doc = d(serde_json::json!("The Quick Brown Fox"));
+        assert!(m(&doc, FilterOp::Match, serde_json::json!("quick fox")));
+        assert!(m(&doc, FilterOp::Match, serde_json::json!("QUICK")));
+        assert!(!m(&doc, FilterOp::Match, serde_json::json!("qui")));
+        assert!(!m(&doc, FilterOp::Match, serde_json::json!("quick wolf")));
+        assert!(m(&doc, FilterOp::MatchPrefix, serde_json::json!("qui bro")));
+        assert!(!m(&doc, FilterOp::MatchPrefix, serde_json::json!("qux")));
+        // Non-string doc value or query never matches either word op.
+        assert!(!m(&d(serde_json::json!(42)), FilterOp::Match, serde_json::json!("42")));
+        assert!(!m(&doc, FilterOp::Match, serde_json::json!(42)));
+        // Contains/starts-with stay case-SENSITIVE (engine semantics).
+        assert!(m(&doc, FilterOp::Contains, serde_json::json!("Quick")));
+        assert!(!m(&doc, FilterOp::Contains, serde_json::json!("quick")));
+        assert!(m(&doc, FilterOp::StartsWith, serde_json::json!("The ")));
+        assert!(!m(&doc, FilterOp::StartsWith, serde_json::json!("the")));
+        // Wire roundtrip for the new ops.
+        for wire in ["match", "match-prefix", "contains", "starts-with", "not-in", "array-all-eq"] {
+            assert_eq!(FilterOp::parse(wire).unwrap().as_wire(), wire);
+        }
     }
 
     /// Gateway exact fallback (default `vector_search`): nearest-first

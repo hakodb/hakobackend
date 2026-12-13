@@ -243,6 +243,68 @@ fn push_filter(sql: &mut String, f: &Filter, params: &mut Vec<P>) -> Result<(), 
             }
             sql.push_str(&format!("({})", parts.join(" OR ")));
         }
+        // #84: engine NotIn — non-array/empty operand matches everything;
+        // missing field matches unless null is listed (Ne-pattern parts).
+        FilterOp::NotIn => match f.value.as_array() {
+            None => sql.push_str("TRUE"),
+            Some(arr) if arr.is_empty() => sql.push_str("TRUE"),
+            Some(arr) => {
+                let mut parts = Vec::new();
+                for v in arr {
+                    match to_param(v) {
+                        Some(p) => {
+                            parts.push(format!("({col} <> ? OR {col} IS NULL)"));
+                            params.push(p);
+                        }
+                        None => parts.push(format!("{col} IS NOT NULL")),
+                    }
+                }
+                sql.push_str(&format!("({})", parts.join(" AND ")));
+            }
+        },
+        // #84: case-sensitive substring/prefix on JSON text; instr/substr
+        // are byte-accurate (unlike LIKE's ASCII case folding) and the
+        // typeof guard keeps non-string doc values from ever matching.
+        FilterOp::Contains => {
+            let Some(s) = f.value.as_str() else {
+                return Err(AppError::BadRequest("contains needs a string".into()));
+            };
+            sql.push_str(&format!("(typeof({col}) = 'text' AND instr({col}, ?) > 0)"));
+            params.push(P::T(s.to_string()));
+        }
+        FilterOp::StartsWith => {
+            let Some(s) = f.value.as_str() else {
+                return Err(AppError::BadRequest("starts-with needs a string".into()));
+            };
+            sql.push_str(&format!("(typeof({col}) = 'text' AND substr({col}, 1, length(?)) = ?)"));
+            params.push(P::T(s.to_string()));
+            params.push(P::T(s.to_string()));
+        }
+        // #84: every element equal; empty/non-array never matches.
+        FilterOp::ArrayAllEq => {
+            let path = jpath_str(&f.field);
+            match to_param(&f.value) {
+                Some(p) => {
+                    sql.push_str(&format!(
+                        "(EXISTS (SELECT 1 FROM json_each(data, {path})) AND NOT EXISTS (SELECT 1 FROM json_each(data, {path}) WHERE value IS NULL OR value <> ?))"
+                    ));
+                    params.push(p);
+                }
+                None if f.value.is_null() => {
+                    sql.push_str(&format!(
+                        "(EXISTS (SELECT 1 FROM json_each(data, {path})) AND NOT EXISTS (SELECT 1 FROM json_each(data, {path}) WHERE value IS NOT NULL))"
+                    ));
+                }
+                None => return Err(AppError::BadRequest("array-all-eq needs a scalar".into())),
+            }
+        }
+        // Word-match tokenization (FTS5) differs from the engine's
+        // lowercase whitespace split — refuse loudly, never approximate.
+        FilterOp::Match | FilterOp::MatchPrefix => {
+            return Err(AppError::BadRequest(
+                "match/match-prefix need the hako driver (native word matching); sqlite FTS tokenization differs".into(),
+            ));
+        }
     }
     Ok(())
 }
@@ -909,6 +971,12 @@ mod tests {
         Filter { field: field.into(), op, value }
     }
 
+    fn frag_err(f: &Filter) -> bool {
+        let mut sql = String::new();
+        let mut params = Vec::new();
+        push_filter(&mut sql, f, &mut params).is_err()
+    }
+
     fn frag(f: &Filter) -> (String, Vec<String>) {
         let mut sql = String::new();
         let mut params = Vec::new();
@@ -944,6 +1012,19 @@ mod tests {
         let (s, p) = frag(&filter("n", FilterOp::In, serde_json::json!([1, "x"])));
         assert!(s.contains(" OR "));
         assert_eq!(p, vec!["F(1)", "T(x)"]);
+        // #84 word/text ops: typeof-guarded, byte-accurate; match refuses.
+        let (s, p) = frag(&filter("title", FilterOp::Contains, serde_json::json!("ell")));
+        assert!(s.contains("typeof") && s.contains("instr") && p == vec!["T(ell)"]);
+        let (s, p) = frag(&filter("title", FilterOp::StartsWith, serde_json::json!("He")));
+        assert!(s.contains("substr") && p == vec!["T(He)", "T(He)"]);
+        let (s, _) = frag(&filter("n", FilterOp::NotIn, serde_json::json!([1, 2])));
+        assert!(s.contains("AND") && s.contains("IS NULL"));
+        let (s, _) = frag(&filter("n", FilterOp::NotIn, serde_json::json!(5)));
+        assert_eq!(s, "TRUE");
+        let (s, p) = frag(&filter("tags", FilterOp::ArrayAllEq, serde_json::json!("x")));
+        assert!(s.contains("NOT EXISTS") && p == vec!["T(x)"]);
+        assert!(frag_err(&filter("title", FilterOp::Match, serde_json::json!("x"))));
+        assert!(frag_err(&filter("title", FilterOp::Contains, serde_json::json!(5))));
     }
 
     #[test]
