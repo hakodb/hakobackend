@@ -843,6 +843,8 @@ fn build_router(state: AppState, allowed_hosts: Vec<String>, compress_cfg: bool)
         // Graph BFS (issue #53): same static-path rule as vector.
         .route("/api/traverse-index", post(traverse_index_create))
         .route("/api/traverse-search/{*path}", post(traverse_search))
+        .route("/api/simple-paths/{*path}", post(simple_paths))
+        .route("/api/graph-analysis/{*path}", post(graph_analysis))
         .route("/api/edge-index", post(edge_index_create))
         // GraphRAG primitives (#196/#198): native-only, read-side.
         .route("/api/graph-pagerank/{*path}", post(graph_pagerank))
@@ -5525,6 +5527,14 @@ async fn edge_index_create(
     }
 }
 
+/// One traverse predicate (#105): field defaults per slot at conversion.
+#[derive(Debug, serde::Deserialize)]
+struct PredBody {
+    #[serde(default)]
+    field: Option<String>,
+    value: serde_json::Value,
+}
+
 #[derive(Debug, serde::Deserialize)]
 struct TraverseSearchBody {
     start_id: String,
@@ -5542,6 +5552,39 @@ struct TraverseSearchBody {
     /// Phase B: numeric prop on edge docs for Dijkstra ordering.
     #[serde(default)]
     weight: Option<String>,
+    /// Node predicate (#105): hit docs must carry field == value.
+    #[serde(default)]
+    node_match: Option<PredBody>,
+    /// Edge-doc predicate, field defaults to "type" (#105).
+    #[serde(default)]
+    edge_type: Option<PredBody>,
+    /// Edge-doc predicate on any property (#105).
+    #[serde(default)]
+    edge_match: Option<PredBody>,
+    #[serde(default)]
+    include_path: bool,
+    #[serde(default)]
+    include_via: bool,
+}
+
+/// Body → engine traverse options (#105); edge_type field defaults to "type".
+fn traverse_opts_from(
+    node_match: &Option<PredBody>,
+    edge_type: &Option<PredBody>,
+    edge_match: &Option<PredBody>,
+    include_path: bool,
+    include_via: bool,
+) -> hakobackend_core::TraverseOptions {
+    let pred = |p: &Option<PredBody>, default_field: &str| {
+        p.as_ref().map(|b| (b.field.clone().unwrap_or_else(|| default_field.to_string()), b.value.clone()))
+    };
+    hakobackend_core::TraverseOptions {
+        node_match: pred(node_match, ""),
+        edge_type: pred(edge_type, "type"),
+        edge_match: pred(edge_match, ""),
+        include_path,
+        include_via,
+    }
 }
 
 async fn traverse_search(
@@ -5596,8 +5639,123 @@ async fn traverse_search(
         return forbidden();
     }
     let stored = stored(&collection);
-    match dbh.traverse_search(&stored, &body.start_id, direction, body.edge.as_deref(), body.via.as_deref(), body.weight.as_deref(), max_depth, k).await {
+    let opts = traverse_opts_from(&body.node_match, &body.edge_type, &body.edge_match, body.include_path, body.include_via);
+    match dbh.traverse_search(&stored, &body.start_id, direction, body.edge.as_deref(), body.via.as_deref(), body.weight.as_deref(), max_depth, k, &opts).await {
         Ok(hits) => Json(serde_json::json!(hits)).into_response(),
+        Err(e) => err_code(StatusCode::from_u16(e.status_code()).unwrap(), e.to_string(), e.code()),
+    }
+}
+
+async fn simple_paths(
+    State(s): State<AppState>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Path(path): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    Json(body): Json<TraverseSearchBody>,
+) -> impl IntoResponse {
+    let collection = path.trim_matches('/').to_string();
+    if collection.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "simple-paths needs a collection path");
+    }
+    if denied_internal(&collection).is_some() {
+        return err(StatusCode::FORBIDDEN, "reserved __ prefix");
+    }
+    if let Some(r) = valid_names(&collection, None) {
+        return r;
+    }
+    if body.start_id.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "start_id required");
+    }
+    let direction = match parse_traverse_direction(body.direction.as_deref()) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let max_depth = body.max_depth.unwrap_or(10);
+    if max_depth == 0 || max_depth > hakobackend_core::MAX_TRAVERSE_DEPTH {
+        return err(StatusCode::BAD_REQUEST, format!("max_depth out of range 1..={}", hakobackend_core::MAX_TRAVERSE_DEPTH));
+    }
+    let k = body.k.unwrap_or(100);
+    if k == 0 || k > hakobackend_core::MAX_TRAVERSE_K {
+        return err(StatusCode::BAD_REQUEST, format!("k out of range 1..={}", hakobackend_core::MAX_TRAVERSE_K));
+    }
+    let dbname = match resolve_db_name(&q) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let hot = s.hot().await;
+    let dbh = match hot.db_for(&dbname) {
+        Ok(h) => h,
+        Err(r) => return r,
+    };
+    let pol = dotted(&dbname, &collection);
+    if !hot.policy.allow(auth.as_ref(), &pol, Method::List, None) {
+        return forbidden();
+    }
+    let stored = stored(&collection);
+    let opts = traverse_opts_from(&body.node_match, &body.edge_type, &body.edge_match, body.include_path, body.include_via);
+    match dbh.simple_paths(&stored, &body.start_id, direction, body.edge.as_deref(), body.via.as_deref(), body.weight.as_deref(), max_depth, k, &opts).await {
+        Ok(hits) => Json(serde_json::json!(hits)).into_response(),
+        Err(e) => err_code(StatusCode::from_u16(e.status_code()).unwrap(), e.to_string(), e.code()),
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct GraphAnalysisBody {
+    analysis: String,
+    #[serde(default)]
+    direction: Option<String>,
+    #[serde(default)]
+    edge: Option<String>,
+    #[serde(default)]
+    via: Option<String>,
+    #[serde(default)]
+    weight: Option<String>,
+    #[serde(default)]
+    node_match: Option<PredBody>,
+    #[serde(default)]
+    edge_type: Option<PredBody>,
+    #[serde(default)]
+    edge_match: Option<PredBody>,
+}
+
+async fn graph_analysis(
+    State(s): State<AppState>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Path(path): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    Json(body): Json<GraphAnalysisBody>,
+) -> impl IntoResponse {
+    let collection = path.trim_matches('/').to_string();
+    if collection.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "graph-analysis needs a collection path");
+    }
+    if denied_internal(&collection).is_some() {
+        return err(StatusCode::FORBIDDEN, "reserved __ prefix");
+    }
+    if let Some(r) = valid_names(&collection, None) {
+        return r;
+    }
+    let direction = match parse_traverse_direction(body.direction.as_deref()) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let dbname = match resolve_db_name(&q) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let hot = s.hot().await;
+    let dbh = match hot.db_for(&dbname) {
+        Ok(h) => h,
+        Err(r) => return r,
+    };
+    let pol = dotted(&dbname, &collection);
+    if !hot.policy.allow(auth.as_ref(), &pol, Method::List, None) {
+        return forbidden();
+    }
+    let stored = stored(&collection);
+    let opts = traverse_opts_from(&body.node_match, &body.edge_type, &body.edge_match, false, false);
+    match dbh.graph_analysis(&stored, &body.analysis, direction, body.edge.as_deref(), body.via.as_deref(), body.weight.as_deref(), &opts).await {
+        Ok(v) => Json(v).into_response(),
         Err(e) => err_code(StatusCode::from_u16(e.status_code()).unwrap(), e.to_string(), e.code()),
     }
 }
@@ -5755,6 +5913,9 @@ struct SubgraphBody {
     via: Option<String>,
     #[serde(default)]
     max_depth: Option<usize>,
+    /// Node-doc field projection (#105); omitted = full docs.
+    #[serde(default)]
+    project_fields: Option<Vec<String>>,
 }
 
 async fn subgraph(
@@ -5802,7 +5963,11 @@ async fn subgraph(
         return forbidden();
     }
     let stored = stored(&collection);
-    match dbh.subgraph(&stored, &body.seed_id, direction, body.edge.as_deref(), body.via.as_deref(), max_depth).await {
+    let result = match &body.project_fields {
+        Some(fields) => dbh.subgraph_projected(&stored, &body.seed_id, direction, body.edge.as_deref(), body.via.as_deref(), max_depth, Some(fields.clone())).await,
+        None => dbh.subgraph(&stored, &body.seed_id, direction, body.edge.as_deref(), body.via.as_deref(), max_depth).await,
+    };
+    match result {
         Ok(value) => Json(value).into_response(),
         Err(e) => err_code(StatusCode::from_u16(e.status_code()).unwrap(), e.to_string(), e.code()),
     }
@@ -7660,6 +7825,101 @@ mod tests {
         assert_eq!(v["applied"], serde_json::json!(1));
         let (s, _) = call(app.clone(), "GET", "/api/collections/people/b", None).await;
         assert_eq!(s, StatusCode::NOT_FOUND);
+    }
+
+    /// Graph predicates + analytics over HTTP (#105): include_path rides
+    /// hits, node_match prunes, simple-paths and graph-analysis answer,
+    /// subgraph projection strips node fields.
+    #[tokio::test]
+    async fn graph_predicates_analytics_http() {
+        use tower::ServiceExt;
+        async fn call(
+            app: Router,
+            method: &str,
+            uri: &str,
+            body: Option<serde_json::Value>,
+        ) -> (StatusCode, Vec<u8>) {
+            let b = Request::builder().method(method).uri(uri);
+            let req = match body {
+                Some(v) => b
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(v.to_string()))
+                    .unwrap(),
+                None => b.body(axum::body::Body::empty()).unwrap(),
+            };
+            let res = app.oneshot(req).await.unwrap();
+            let status = res.status();
+            let body = axum::body::to_bytes(res.into_body(), 8 * 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec();
+            (status, body)
+        }
+        let dir = std::env::temp_dir().join(format!("hakobackend_rbw_graph105_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pol = dir.join("policy.toml");
+        std::fs::write(&pol, "[defaults]\nread = \"public\"\nwrite = \"public\"\n").unwrap();
+        let raw: Arc<dyn Database> =
+            Arc::new(HakoDb::open(dir.join("h.ub").to_string_lossy().as_ref()).unwrap());
+        let policy_hot = Arc::new(PolicyHot::new(Some(pol.to_string_lossy().into_owned())));
+        let chain_root: Arc<AuthChain> =
+            Arc::new(open_chain(&AuthSpec::Off, None, None).expect("off chain builds"));
+        let dbs: HashMap<String, Arc<dyn Database>> =
+            HashMap::from([("default".to_string(), raw.clone())]);
+        let st = finish_state(raw.clone(), dbs, policy_hot, chain_root, dir).await;
+        let app = build_router(st.clone(), vec![], false);
+        let (s, b) = call(app.clone(), "POST", "/api/traverse-index",
+            Some(serde_json::json!({"collection": "g"}))).await;
+        assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        for (id, body) in [
+            ("a", serde_json::json!({"link": {"__ref__": "g/b"}, "cat": "keep", "secret": "s1"})),
+            ("b", serde_json::json!({"link": {"__ref__": "g/c"}, "cat": "skip", "secret": "s2"})),
+            ("c", serde_json::json!({"cat": "keep", "secret": "s3"})),
+        ] {
+            let (s, _) = call(app.clone(), "PUT", &format!("/api/collections/g/{id}"), Some(body)).await;
+            assert_eq!(s, StatusCode::OK);
+        }
+        // include_path: c's hit carries the full route.
+        let search = |extra: serde_json::Value| {
+            let mut body = serde_json::json!({"start_id": "a", "direction": "outgoing", "max_depth": 10, "k": 100});
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            call(app.clone(), "POST", "/api/traverse-search/g", Some(body))
+        };
+        let (s, b) = search(serde_json::json!({"include_path": true})).await;
+        assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let hits: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        let c_hit = hits.as_array().unwrap().iter().find(|h| h["id"] == "c").expect("c hit");
+        assert_eq!(c_hit["path"], serde_json::json!(["g/a", "g/b", "g/c"]));
+        // node_match prunes cat=skip (b never a hit).
+        let (s, b) = search(serde_json::json!({"node_match": {"field": "cat", "value": "keep"}})).await;
+        assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let hits: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert!(!hits.as_array().unwrap().iter().any(|h| h["id"] == "b"), "b pruned: {hits}");
+        // Simple paths carry routes.
+        let (s, b) = call(app.clone(), "POST", "/api/simple-paths/g",
+            Some(serde_json::json!({"start_id": "a", "direction": "outgoing", "include_path": true}))).await;
+        assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let hits: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert!(hits.as_array().unwrap().iter().any(|h| h["id"] == "c" && h["path"].as_array().is_some_and(|p| p.len() >= 3)), "simple path to c: {hits}");
+        // Analytics: components + degree.
+        let (s, b) = call(app.clone(), "POST", "/api/graph-analysis/g",
+            Some(serde_json::json!({"analysis": "components"}))).await;
+        assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert!(v["components"].as_array().is_some_and(|cs| cs.iter().any(|g| g.as_array().is_some_and(|n| n.len() == 3))), "components: {v}");
+        let (s, _) = call(app.clone(), "POST", "/api/graph-analysis/g",
+            Some(serde_json::json!({"analysis": "bogus"}))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        // Subgraph projection strips secret/link from node docs.
+        let (s, b) = call(app.clone(), "POST", "/api/subgraph/g",
+            Some(serde_json::json!({"seed_id": "a", "project_fields": ["cat"]}))).await;
+        assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        for node in v["nodes"].as_array().unwrap() {
+            let keys: Vec<&str> = node["doc"].as_object().unwrap().keys().map(|k| k.as_str()).collect();
+            assert!(keys.iter().all(|k| *k == "cat"), "projected keys: {keys:?}");
+        }
     }
 
     /// GraphRAG HTTP loop (hako native): pagerank over the ref chain,

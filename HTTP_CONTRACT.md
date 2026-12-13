@@ -109,6 +109,17 @@ writes. Result shapes: batch → every op `{id, success}`; transaction →
   `traverse-search` accepts `via` (edge collection) + `weight` (numeric
   prop) for cost-ordered Dijkstra; hits carry `cost` (BFS: hops).
   Missing/non-numeric weights count 1.0, negatives clamp 0.
+- Graph predicates/projections (#105): `traverse-search` (and
+  `simple-paths`) accept `node_match {field,value}`, `edge_match
+  {field,value}`, `edge_type {field?,value}` (field defaults `type`),
+  `include_path`, `include_via` — hits then carry `path`
+  (`"col/id"` chain) and `via` (edge doc per hop, `null` for inline).
+  `POST /api/simple-paths/{collection}` enumerates simple paths.
+  `POST /api/graph-analysis/{collection} {analysis}` with
+  `components|cycle|topo_sort|degree|communities` answers from the
+  spec'd adjacency (`direction/edge/via/weight` + predicates as above).
+  `POST /api/subgraph` accepts `project_fields` (node docs keep only
+  those fields). All hako-native; other drivers reject 400 clearly.
 
 - `kind`: `simple` (default, exactly 1 field), `composite` (>1 field, requires
   `supports_composite`), `fts` (1 field, requires `supports_fts`).

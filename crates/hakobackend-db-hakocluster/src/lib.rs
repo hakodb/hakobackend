@@ -385,9 +385,63 @@ impl hakobackend_core::Database for ClusterDb {
         weight_field: Option<&str>,
         max_depth: usize,
         k: usize,
+        opts: &hakobackend_core::TraverseOptions,
     ) -> Result<Vec<hakobackend_core::PathHit>, AppError> {
         // Reads go to the writer (native when the writer is HakoDb).
-        self.writer().traverse_search(collection, doc_id, direction, edge, via_edge, weight_field, max_depth, k).await
+        self.writer().traverse_search(collection, doc_id, direction, edge, via_edge, weight_field, max_depth, k, opts).await
+    }
+
+    async fn simple_paths(
+        &self,
+        collection: &str,
+        doc_id: &str,
+        direction: hakobackend_core::TraverseDirection,
+        edge: Option<&str>,
+        via_edge: Option<&str>,
+        weight_field: Option<&str>,
+        max_depth: usize,
+        k: usize,
+        opts: &hakobackend_core::TraverseOptions,
+    ) -> Result<Vec<hakobackend_core::PathHit>, AppError> {
+        self.writer().simple_paths(collection, doc_id, direction, edge, via_edge, weight_field, max_depth, k, opts).await
+    }
+
+    async fn graph_analysis(
+        &self,
+        collection: &str,
+        analysis: &str,
+        direction: hakobackend_core::TraverseDirection,
+        edge: Option<&str>,
+        via_edge: Option<&str>,
+        weight_field: Option<&str>,
+        opts: &hakobackend_core::TraverseOptions,
+    ) -> Result<serde_json::Value, AppError> {
+        self.writer().graph_analysis(collection, analysis, direction, edge, via_edge, weight_field, opts).await
+    }
+
+    async fn subgraph(
+        &self,
+        collection: &str,
+        seed_id: &str,
+        direction: hakobackend_core::TraverseDirection,
+        edge: Option<&str>,
+        via_edge: Option<&str>,
+        max_depth: usize,
+    ) -> Result<serde_json::Value, AppError> {
+        self.writer().subgraph(collection, seed_id, direction, edge, via_edge, max_depth).await
+    }
+
+    async fn subgraph_projected(
+        &self,
+        collection: &str,
+        seed_id: &str,
+        direction: hakobackend_core::TraverseDirection,
+        edge: Option<&str>,
+        via_edge: Option<&str>,
+        max_depth: usize,
+        fields: Option<Vec<String>>,
+    ) -> Result<serde_json::Value, AppError> {
+        self.writer().subgraph_projected(collection, seed_id, direction, edge, via_edge, max_depth, fields).await
     }
 
     async fn create_edge_index(
