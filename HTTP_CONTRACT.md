@@ -105,7 +105,9 @@ writes. Result shapes: batch → every op `{id, success}`; transaction →
 - `unique`: honored where the driver supports it; otherwise a clear 400 (never silent).
 - `name` optional; drivers without naming (HakoDB) auto-generate deterministically
   (`field`, `composite(a+b)`, `fts(body)`).
-- Drivers without a drop API (HakoDB) → clear 400.
+- Drop: hako drops natively (all kinds; engine drop is idempotent, the
+  gateway resolves the adapter-visible name and 404s unknown names).
+  Drivers declaring `supports_drop_index: false` reject clearly (400).
 - **Query coverage rule (measured, PERFORMANCE_NOTE §8): nothing is
   automatic.** `auto_provision` creates collections + only the `[[indexes]]`
   you declare; no index is ever inferred from query patterns. A filtered or

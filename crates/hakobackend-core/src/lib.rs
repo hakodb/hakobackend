@@ -795,6 +795,81 @@ impl<D: Database + Send + Sync> Database for Arc<D> {
     async fn create_index(&self, collection: &str, spec: &IndexSpec) -> Result<IndexInfo, AppError> {
         self.as_ref().create_index(collection, spec).await
     }
+    async fn create_traverse_index(&self, collection: &str) -> Result<IndexInfo, AppError> {
+        self.as_ref().create_traverse_index(collection).await
+    }
+    async fn create_edge_index(&self, collection: &str) -> Result<IndexInfo, AppError> {
+        self.as_ref().create_edge_index(collection).await
+    }
+    async fn traverse_search(
+        &self,
+        collection: &str,
+        doc_id: &str,
+        direction: TraverseDirection,
+        edge: Option<&str>,
+        via_edge: Option<&str>,
+        weight_field: Option<&str>,
+        max_depth: usize,
+        k: usize,
+    ) -> Result<Vec<PathHit>, AppError> {
+        self.as_ref()
+            .traverse_search(collection, doc_id, direction, edge, via_edge, weight_field, max_depth, k)
+            .await
+    }
+    async fn create_vector_index(&self, collection: &str, spec: &VectorIndexSpec) -> Result<IndexInfo, AppError> {
+        self.as_ref().create_vector_index(collection, spec).await
+    }
+    async fn hybrid_search(
+        &self,
+        collection: &str,
+        text_field: &str,
+        text_query: &str,
+        vec_field: &str,
+        query: &[f32],
+        k: usize,
+        rrf_k: usize,
+    ) -> Result<Vec<HybridDoc>, AppError> {
+        self.as_ref()
+            .hybrid_search(collection, text_field, text_query, vec_field, query, k, rrf_k)
+            .await
+    }
+    async fn graph_pagerank(
+        &self,
+        collection: &str,
+        seeds: &[String],
+        direction: TraverseDirection,
+        edge: Option<&str>,
+        via_edge: Option<&str>,
+        damping: f64,
+        top: usize,
+    ) -> Result<Vec<PagerankRow>, AppError> {
+        self.as_ref()
+            .graph_pagerank(collection, seeds, direction, edge, via_edge, damping, top)
+            .await
+    }
+    async fn subgraph(
+        &self,
+        collection: &str,
+        seed_id: &str,
+        direction: TraverseDirection,
+        edge: Option<&str>,
+        via_edge: Option<&str>,
+        max_depth: usize,
+    ) -> Result<serde_json::Value, AppError> {
+        self.as_ref()
+            .subgraph(collection, seed_id, direction, edge, via_edge, max_depth)
+            .await
+    }
+    async fn vector_search(
+        &self,
+        collection: &str,
+        field: &str,
+        query: &[f32],
+        k: usize,
+        metric: VectorMetric,
+    ) -> Result<Vec<ScoredDoc>, AppError> {
+        self.as_ref().vector_search(collection, field, query, k, metric).await
+    }
     async fn list_indexes(&self, collection: &str) -> Result<Vec<IndexInfo>, AppError> {
         self.as_ref().list_indexes(collection).await
     }
@@ -863,7 +938,7 @@ pub struct Capabilities {
     pub supports_composite: bool,
     /// Full-text search (when false → reject clearly).
     pub supports_fts: bool,
-    /// Drop index (when false → reject clearly; e.g. HakoDB has no drop API).
+    /// Drop index (when false → reject clearly).
     pub supports_drop_index: bool,
     /// Unique constraint (when false → reject clearly; e.g. HakoDB).
     pub supports_unique: bool,
