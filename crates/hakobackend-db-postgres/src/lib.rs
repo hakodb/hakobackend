@@ -129,6 +129,66 @@ fn push_filter(sql: &mut String, f: &Filter, n: &mut i32, params: &mut Vec<serde
             sql.push_str(&format!("({})", parts.join(" OR ")));
             params.extend(arr.iter().cloned());
         }
+        // #84: engine NotIn — non-array/empty operand matches everything.
+        FilterOp::NotIn => match f.value.as_array() {
+            None => sql.push_str("TRUE"),
+            Some(arr) if arr.is_empty() => sql.push_str("TRUE"),
+            Some(arr) => {
+                let mut parts = Vec::new();
+                for v in arr {
+                    if v.is_null() {
+                        parts.push(format!("{col} IS NOT NULL"));
+                    } else {
+                        parts.push(format!("({col} <> {} OR {col} IS NULL)", ph()));
+                        params.push(v.clone());
+                    }
+                }
+                sql.push_str(&format!("({})", parts.join(" AND ")));
+            }
+        },
+        // #84: case-sensitive LIKE on the JSON text extraction, guarded by
+        // jsonb_typeof so non-string doc values never match; the needle's
+        // LIKE metachars are escaped in Rust before binding.
+        FilterOp::Contains => {
+            let Some(s) = f.value.as_str() else {
+                return Err(AppError::BadRequest("contains needs a string".into()));
+            };
+            let textcol = col.replacen("#>", "#>>", 1);
+            let esc = s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+            sql.push_str(&format!(
+                "(jsonb_typeof({col}) = 'string' AND {textcol} LIKE '%' || {} || '%' ESCAPE '\\')",
+                ph()
+            ));
+            params.push(serde_json::Value::String(esc));
+        }
+        FilterOp::StartsWith => {
+            let Some(s) = f.value.as_str() else {
+                return Err(AppError::BadRequest("starts-with needs a string".into()));
+            };
+            let textcol = col.replacen("#>", "#>>", 1);
+            let esc = s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+            sql.push_str(&format!(
+                "(jsonb_typeof({col}) = 'string' AND {textcol} LIKE {} || '%' ESCAPE '\\')",
+                ph()
+            ));
+            params.push(serde_json::Value::String(esc));
+        }
+        // #84: every element equal (IS DISTINCT FROM is null-safe);
+        // empty/non-array never matches.
+        FilterOp::ArrayAllEq => {
+            sql.push_str(&format!(
+                "(jsonb_typeof({col}) = 'array' AND jsonb_array_length({col}) > 0 AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements({col}) e WHERE e IS DISTINCT FROM {}))",
+                ph()
+            ));
+            params.push(f.value.clone());
+        }
+        // Word-match tokenization differs (tsvector stemming/token rules)
+        // from the engine's lowercase whitespace split — refuse loudly.
+        FilterOp::Match | FilterOp::MatchPrefix => {
+            return Err(AppError::BadRequest(
+                "match/match-prefix need the hako driver (native word matching); postgres FTS tokenization differs".into(),
+            ));
+        }
     }
     Ok(())
 }
@@ -768,6 +828,13 @@ mod tests {
         (sql, params)
     }
 
+    fn frag_err(f: &Filter) -> bool {
+        let mut sql = String::new();
+        let mut n = 0;
+        let mut params = Vec::new();
+        push_filter(&mut sql, f, &mut n, &mut params).is_err()
+    }
+
     /// `id` orders by the real column (never the JSON body, which has none).
     #[test]
     fn build_order_id_uses_column() {
@@ -821,6 +888,18 @@ mod tests {
         let (s, p) = frag(&filter("tags", FilterOp::ArrayContainsAny, serde_json::json!(["x", "y"])));
         assert!(s.starts_with('(') && s.contains(" OR "));
         assert_eq!(p.len(), 2);
+        // #84 word/text ops: typeof-guarded LIKE on #>> text, escaped needle.
+        let (s, p) = frag(&filter("title", FilterOp::Contains, serde_json::json!("a%b")));
+        assert!(s.contains("jsonb_typeof") && s.contains("#>>") && s.contains("LIKE '%' || $1 || '%' ESCAPE '\\'"));
+        assert_eq!(p, vec![serde_json::json!("a\\%b")]);
+        let (s, _) = frag(&filter("title", FilterOp::StartsWith, serde_json::json!("He")));
+        assert!(s.contains("LIKE $1 || '%'"));
+        let (s, _) = frag(&filter("n", FilterOp::NotIn, serde_json::json!([1, 2])));
+        assert!(s.contains("AND") && s.contains("IS NULL"));
+        let (s, _) = frag(&filter("tags", FilterOp::ArrayAllEq, serde_json::json!("x")));
+        assert!(s.contains("IS DISTINCT FROM"));
+        assert!(frag_err(&filter("title", FilterOp::Match, serde_json::json!("x"))));
+        assert!(frag_err(&filter("title", FilterOp::Contains, serde_json::json!(5))));
     }
 
     #[test]

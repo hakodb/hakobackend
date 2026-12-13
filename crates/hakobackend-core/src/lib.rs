@@ -93,6 +93,10 @@ pub struct GroupAggRow {
 /// (see `hakodb/src/query/filter.rs`); SQL drivers translate them to JSON paths.
 /// The wire protocol accepts the legacy SYMBOLIC form (`==`, `>`, `array-contains`, …)
 /// as well as words (`eq`, `gt`, …) — both map to the same variant.
+/// The word/text group (`match`, `match-prefix`, `contains`, `starts-with`,
+/// `not-in`, `array-all-eq`, #84) mirrors engine `Operator` semantics exactly
+/// in the conformance reference below; drivers that cannot push an op down
+/// faithfully reject it loudly (see each driver's `push_filter`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterOp {
     Eq,
@@ -104,6 +108,23 @@ pub enum FilterOp {
     ArrayContains,
     ArrayContainsAny,
     In,
+    /// Whole-word match: every whitespace-separated query word (lowercased)
+    /// appears as a whole word in the doc string. (Engine `Match`.)
+    Match,
+    /// Word-prefix match: every query word is a prefix of some doc word.
+    /// (Engine `MatchPrefix`.)
+    MatchPrefix,
+    /// Case-sensitive substring. (Engine `Contains`.)
+    Contains,
+    /// Case-sensitive prefix. (Engine `StartsWith`.)
+    StartsWith,
+    /// Negated `In`: true when the doc value equals no listed element —
+    /// including a missing field; a non-array operand matches everything
+    /// (engine `NotIn` semantics, quirks included).
+    NotIn,
+    /// Every element equal: non-empty doc array whose elements all equal
+    /// the operand. (Engine `ArrayAllEq`; empty arrays fail closed.)
+    ArrayAllEq,
 }
 
 impl FilterOp {
@@ -118,6 +139,12 @@ impl FilterOp {
             FilterOp::ArrayContains => "array-contains",
             FilterOp::ArrayContainsAny => "array-contains-any",
             FilterOp::In => "in",
+            FilterOp::Match => "match",
+            FilterOp::MatchPrefix => "match-prefix",
+            FilterOp::Contains => "contains",
+            FilterOp::StartsWith => "starts-with",
+            FilterOp::NotIn => "not-in",
+            FilterOp::ArrayAllEq => "array-all-eq",
         }
     }
 
@@ -132,6 +159,12 @@ impl FilterOp {
             "array-contains" => FilterOp::ArrayContains,
             "array-contains-any" => FilterOp::ArrayContainsAny,
             "in" => FilterOp::In,
+            "match" => FilterOp::Match,
+            "match-prefix" | "matchPrefix" => FilterOp::MatchPrefix,
+            "contains" => FilterOp::Contains,
+            "starts-with" | "startsWith" => FilterOp::StartsWith,
+            "not-in" | "notIn" => FilterOp::NotIn,
+            "array-all-eq" | "arrayAllEq" => FilterOp::ArrayAllEq,
             _ => return None,
         })
     }
@@ -146,7 +179,7 @@ impl Serialize for FilterOp {
 impl<'de> Deserialize<'de> for FilterOp {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
-        FilterOp::parse(&s).ok_or_else(|| serde::de::Error::unknown_variant(&s, &["==", "!=", ">", "<", ">=", "<=", "array-contains", "array-contains-any", "in"]))
+        FilterOp::parse(&s).ok_or_else(|| serde::de::Error::unknown_variant(&s, &["==", "!=", ">", "<", ">=", "<=", "array-contains", "array-contains-any", "in", "match", "match-prefix", "contains", "starts-with", "not-in", "array-all-eq"]))
     }
 }
 
@@ -860,6 +893,81 @@ impl<D: Database + Send + Sync> Database for Arc<D> {
     async fn create_index(&self, collection: &str, spec: &IndexSpec) -> Result<IndexInfo, AppError> {
         self.as_ref().create_index(collection, spec).await
     }
+    async fn create_traverse_index(&self, collection: &str) -> Result<IndexInfo, AppError> {
+        self.as_ref().create_traverse_index(collection).await
+    }
+    async fn create_edge_index(&self, collection: &str) -> Result<IndexInfo, AppError> {
+        self.as_ref().create_edge_index(collection).await
+    }
+    async fn traverse_search(
+        &self,
+        collection: &str,
+        doc_id: &str,
+        direction: TraverseDirection,
+        edge: Option<&str>,
+        via_edge: Option<&str>,
+        weight_field: Option<&str>,
+        max_depth: usize,
+        k: usize,
+    ) -> Result<Vec<PathHit>, AppError> {
+        self.as_ref()
+            .traverse_search(collection, doc_id, direction, edge, via_edge, weight_field, max_depth, k)
+            .await
+    }
+    async fn create_vector_index(&self, collection: &str, spec: &VectorIndexSpec) -> Result<IndexInfo, AppError> {
+        self.as_ref().create_vector_index(collection, spec).await
+    }
+    async fn hybrid_search(
+        &self,
+        collection: &str,
+        text_field: &str,
+        text_query: &str,
+        vec_field: &str,
+        query: &[f32],
+        k: usize,
+        rrf_k: usize,
+    ) -> Result<Vec<HybridDoc>, AppError> {
+        self.as_ref()
+            .hybrid_search(collection, text_field, text_query, vec_field, query, k, rrf_k)
+            .await
+    }
+    async fn graph_pagerank(
+        &self,
+        collection: &str,
+        seeds: &[String],
+        direction: TraverseDirection,
+        edge: Option<&str>,
+        via_edge: Option<&str>,
+        damping: f64,
+        top: usize,
+    ) -> Result<Vec<PagerankRow>, AppError> {
+        self.as_ref()
+            .graph_pagerank(collection, seeds, direction, edge, via_edge, damping, top)
+            .await
+    }
+    async fn subgraph(
+        &self,
+        collection: &str,
+        seed_id: &str,
+        direction: TraverseDirection,
+        edge: Option<&str>,
+        via_edge: Option<&str>,
+        max_depth: usize,
+    ) -> Result<serde_json::Value, AppError> {
+        self.as_ref()
+            .subgraph(collection, seed_id, direction, edge, via_edge, max_depth)
+            .await
+    }
+    async fn vector_search(
+        &self,
+        collection: &str,
+        field: &str,
+        query: &[f32],
+        k: usize,
+        metric: VectorMetric,
+    ) -> Result<Vec<ScoredDoc>, AppError> {
+        self.as_ref().vector_search(collection, field, query, k, metric).await
+    }
     async fn list_indexes(&self, collection: &str) -> Result<Vec<IndexInfo>, AppError> {
         self.as_ref().list_indexes(collection).await
     }
@@ -928,7 +1036,7 @@ pub struct Capabilities {
     pub supports_composite: bool,
     /// Full-text search (when false → reject clearly).
     pub supports_fts: bool,
-    /// Drop index (when false → reject clearly; e.g. HakoDB has no drop API).
+    /// Drop index (when false → reject clearly).
     pub supports_drop_index: bool,
     /// Unique constraint (when false → reject clearly; e.g. HakoDB).
     pub supports_unique: bool,
@@ -1261,7 +1369,11 @@ mod tests {
             assert_eq!(back, op);
         }
         assert_eq!(FilterOp::parse("!="), Some(FilterOp::Ne));
-        assert!(FilterOp::parse("contains").is_none());
+        // #84 activated the previously-reserved word ops; engine-only ops
+        // that arrive with hakodb 0.25.x (#85) stay unparseable for now.
+        assert_eq!(FilterOp::parse("contains"), Some(FilterOp::Contains));
+        assert_eq!(FilterOp::parse("matchPrefix"), Some(FilterOp::MatchPrefix));
+        assert!(FilterOp::parse("between").is_none());
         // Full options JSON as sent by the old SDK.
         let q: QueryOptions = serde_json::from_str(
             r#"{"filters":[{"field":"age","op":">","value":20}],"order_by":[{"field":"age","direction":"desc"}],"limit":1}"#,
@@ -1336,6 +1448,41 @@ pub mod conformance {
                 .is_some_and(|arr| arr.contains(&f.value)),
             FilterOp::ArrayContainsAny => match (v.and_then(|x| x.as_array()), f.value.as_array()) {
                 (Some(hay), Some(needles)) => needles.iter().any(|n| hay.contains(n)),
+                _ => false,
+            },
+            // Engine `NotIn`: non-array operand matches everything; missing
+            // field (None) equals no listed element unless null is listed.
+            FilterOp::NotIn => match f.value.as_array() {
+                None => true,
+                Some(allowed) => !allowed.iter().any(|item| Some(item) == v),
+            },
+            FilterOp::ArrayAllEq => match v.and_then(|x| x.as_array()) {
+                Some(items) => !items.is_empty() && items.iter().all(|item| item == &f.value),
+                None => false,
+            },
+            FilterOp::Contains => match (v.and_then(|x| x.as_str()), f.value.as_str()) {
+                (Some(doc), Some(needle)) => doc.contains(needle),
+                _ => false,
+            },
+            FilterOp::StartsWith => match (v.and_then(|x| x.as_str()), f.value.as_str()) {
+                (Some(doc), Some(prefix)) => doc.starts_with(prefix),
+                _ => false,
+            },
+            // Engine `Match`: lowercase whole-word containment (query word
+            // set ⊆ doc word set); strings only.
+            FilterOp::Match => match (v.and_then(|x| x.as_str()), f.value.as_str()) {
+                (Some(doc), Some(query)) => {
+                    let doc_words: Vec<String> = doc.to_lowercase().split_whitespace().map(str::to_string).collect();
+                    query.to_lowercase().split_whitespace().all(|w| doc_words.iter().any(|d| d == w))
+                }
+                _ => false,
+            },
+            // Engine `MatchPrefix`: every query word prefixes some doc word.
+            FilterOp::MatchPrefix => match (v.and_then(|x| x.as_str()), f.value.as_str()) {
+                (Some(doc), Some(query)) => {
+                    let doc_words: Vec<String> = doc.to_lowercase().split_whitespace().map(str::to_string).collect();
+                    query.to_lowercase().split_whitespace().all(|w| doc_words.iter().any(|d| d.starts_with(w)))
+                }
                 _ => false,
             },
         }
@@ -1658,6 +1805,39 @@ pub mod conformance {
         assert_eq!(by_key(serde_json::json!("x")), vec![2.0, 30.0, 10.0, 20.0, 15.0]);
         assert_eq!(by_key(serde_json::json!("y")), vec![1.0, 5.0, 5.0, 5.0, 5.0]);
         assert_eq!(by_key(serde_json::Value::Null), vec![1.0, 7.0, 7.0, 7.0, 7.0]);
+        // 5d. Word/text operators (#84): contains/starts-with (case-sensitive),
+        // not-in (incl. the engine non-array quirk), array-all-eq. Match and
+        // match-prefix live outside this suite — SQL drivers reject them
+        // loudly (tokenization differs), so they're covered by the core
+        // reference test and the hako-native adapter test instead.
+        {
+            let tc = format!("{coll}_txt84");
+            for (title, n, tags) in [
+                ("Hello World foo", 1, serde_json::json!(["x", "x"])),
+                ("hello there", 2, serde_json::json!(["x", "y"])),
+                ("HELLO", 3, serde_json::json!([])),
+            ] {
+                db.insert(&tc, mk(serde_json::json!({"title": title, "n": n, "tags": tags})))
+                    .await
+                    .unwrap();
+            }
+            let count_f = |field: &str, op: FilterOp, value: serde_json::Value| {
+                let tc = tc.clone();
+                let field = field.to_string();
+                async move {
+                    let mut q = QueryOptions::default();
+                    q.filters.push(Filter { field, op, value });
+                    db.list(&tc, &q).await.unwrap().len()
+                }
+            };
+            assert_eq!(count_f("title", FilterOp::Contains, serde_json::json!("ello")).await, 2);
+            assert_eq!(count_f("title", FilterOp::StartsWith, serde_json::json!("Hello")).await, 1);
+            assert_eq!(count_f("n", FilterOp::NotIn, serde_json::json!([1, 3])).await, 1);
+            assert_eq!(count_f("n", FilterOp::NotIn, serde_json::json!(5)).await, 3);
+            assert_eq!(count_f("tags", FilterOp::ArrayAllEq, serde_json::json!("x")).await, 1);
+            assert_eq!(count_f("absent", FilterOp::NotIn, serde_json::json!([1])).await, 3);
+            assert_eq!(count_f("absent", FilterOp::Contains, serde_json::json!("x")).await, 0);
+        }
 
         // 6. set merge=false replaces; merge=true shallow-merges.
         db.set(&coll, &d.id, mk(serde_json::json!({"name": "a2"})), false)
@@ -2036,6 +2216,40 @@ pub mod conformance {
     async fn conformance_memdb() {
         run_conformance_suite(&MemDb::new()).await;
         run_index_suite(&MemDb::new()).await;
+    }
+
+    /// Reference semantics for match/match-prefix (#84), mirroring engine
+    /// `compare_values`: lowercase whole-word / word-prefix over
+    /// whitespace-split strings; non-strings never match.
+    #[test]
+    fn match_ops_reference_semantics() {
+        let d = |title: serde_json::Value| {
+            let mut doc = mk(serde_json::json!({ "title": title }));
+            doc.id = "d1".into();
+            doc
+        };
+        let m = |doc: &Doc, op: FilterOp, v: serde_json::Value| {
+            conformance::doc_matches(doc, &[Filter { field: "title".into(), op, value: v }])
+        };
+        let doc = d(serde_json::json!("The Quick Brown Fox"));
+        assert!(m(&doc, FilterOp::Match, serde_json::json!("quick fox")));
+        assert!(m(&doc, FilterOp::Match, serde_json::json!("QUICK")));
+        assert!(!m(&doc, FilterOp::Match, serde_json::json!("qui")));
+        assert!(!m(&doc, FilterOp::Match, serde_json::json!("quick wolf")));
+        assert!(m(&doc, FilterOp::MatchPrefix, serde_json::json!("qui bro")));
+        assert!(!m(&doc, FilterOp::MatchPrefix, serde_json::json!("qux")));
+        // Non-string doc value or query never matches either word op.
+        assert!(!m(&d(serde_json::json!(42)), FilterOp::Match, serde_json::json!("42")));
+        assert!(!m(&doc, FilterOp::Match, serde_json::json!(42)));
+        // Contains/starts-with stay case-SENSITIVE (engine semantics).
+        assert!(m(&doc, FilterOp::Contains, serde_json::json!("Quick")));
+        assert!(!m(&doc, FilterOp::Contains, serde_json::json!("quick")));
+        assert!(m(&doc, FilterOp::StartsWith, serde_json::json!("The ")));
+        assert!(!m(&doc, FilterOp::StartsWith, serde_json::json!("the")));
+        // Wire roundtrip for the new ops.
+        for wire in ["match", "match-prefix", "contains", "starts-with", "not-in", "array-all-eq"] {
+            assert_eq!(FilterOp::parse(wire).unwrap().as_wire(), wire);
+        }
     }
 
     /// Gateway exact fallback (default `vector_search`): nearest-first

@@ -105,7 +105,9 @@ writes. Result shapes: batch → every op `{id, success}`; transaction →
 - `unique`: honored where the driver supports it; otherwise a clear 400 (never silent).
 - `name` optional; drivers without naming (HakoDB) auto-generate deterministically
   (`field`, `composite(a+b)`, `fts(body)`).
-- Drivers without a drop API (HakoDB) → clear 400.
+- Drop: hako drops natively (all kinds; engine drop is idempotent, the
+  gateway resolves the adapter-visible name and 404s unknown names).
+  Drivers declaring `supports_drop_index: false` reject clearly (400).
 - **Query coverage rule (measured, PERFORMANCE_NOTE §8): nothing is
   automatic.** `auto_provision` creates collections + only the `[[indexes]]`
   you declare; no index is ever inferred from query patterns. A filtered or
@@ -141,8 +143,12 @@ rewrite preserves `createdAt` and refreshes `updatedAt` (ISO-8601 UTC).
 (`== != > < >= <= array-contains array-contains-any in`) — word forms
 (`eq gt …`) also accepted. Cursors = bound values on `orderBy[0]` (or `id`);
 sort direction ignored (legacy parity); missing field + cursor = dropped.
-Extra HakoDB operators (`match`, `contains`, `startsWith`, `notIn`) are NOT
-yet contract (future reserve). Reference semantics:
+HakoDB word/text operators are contract as of #84: `match` (whole-word,
+case-insensitive), `match-prefix`, `contains` / `starts-with`
+(case-sensitive), `not-in` (engine non-array quirk included), and
+`array-all-eq`. SQL drivers push down the text ops exactly and reject
+`match`/`match-prefix` loudly (400 — FTS tokenization differs); the hako
+driver serves them natively (FTS index accelerates `match`). Reference semantics:
 `hakobackend_core::conformance::{doc_matches, sort_and_limit, matches_cursor}` —
 native drivers translate, the rest emulate with the same helpers
 (identical results).

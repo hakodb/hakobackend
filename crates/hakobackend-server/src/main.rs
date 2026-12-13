@@ -6881,6 +6881,101 @@ mod tests {
         assert_eq!(s, StatusCode::BAD_REQUEST);
     }
 
+    /// Production-wiring regression (#82): the server wraps every driver
+    /// in `TtlDb`; vector/traverse creation + search must reach the
+    /// driver's native impls through that wrapper (the trait defaults
+    /// used to shadow them with 400s). Mirrors the native loops above
+    /// but constructed exactly like `open_driver` does it.
+    #[tokio::test]
+    async fn vector_traverse_through_ttl_wrapper() {
+        use tower::ServiceExt;
+        async fn call(
+            app: Router,
+            method: &str,
+            uri: &str,
+            body: Option<serde_json::Value>,
+        ) -> (StatusCode, Vec<u8>) {
+            let b = Request::builder().method(method).uri(uri);
+            let req = match body {
+                Some(v) => b
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(v.to_string()))
+                    .unwrap(),
+                None => b.body(axum::body::Body::empty()).unwrap(),
+            };
+            let res = app.oneshot(req).await.unwrap();
+            let status = res.status();
+            let body = axum::body::to_bytes(res.into_body(), 8 * 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec();
+            (status, body)
+        }
+        let dir = std::env::temp_dir().join(format!("hakobackend_rbw_ttl82_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pol = dir.join("policy.toml");
+        std::fs::write(&pol, "[defaults]\nread = \"public\"\nwrite = \"public\"\n").unwrap();
+        let raw: Arc<dyn Database> = Arc::new(hakobackend_core::ttl::TtlDb::new(
+            HakoDb::open(dir.join("h.ub").to_string_lossy().as_ref()).unwrap(),
+        ));
+        let policy_hot = Arc::new(PolicyHot::new(Some(pol.to_string_lossy().into_owned())));
+        let chain_root: Arc<AuthChain> =
+            Arc::new(open_chain(&AuthSpec::Off, None, None).expect("off chain builds"));
+        let dbs: HashMap<String, Arc<dyn Database>> =
+            HashMap::from([("default".to_string(), raw.clone())]);
+        let st = finish_state(raw.clone(), dbs, policy_hot, chain_root, dir).await;
+        let app = build_router(st.clone(), vec![], false);
+        // Vector leg through the wrapper.
+        let (s, b) = call(app.clone(), "POST", "/api/vector-index",
+            Some(serde_json::json!({"collection": "pts", "field": "emb", "dim": 2}))).await;
+        assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        for (id, emb) in [("a", "[1.0,0.0]"), ("b", "[0.0,1.0]"), ("c", "[1.0,1.0]")] {
+            let (s, _) = call(app.clone(), "PUT", &format!("/api/collections/pts/{id}"),
+                Some(serde_json::json!({"emb": serde_json::from_str::<serde_json::Value>(emb).unwrap()}))).await;
+            assert_eq!(s, StatusCode::OK);
+        }
+        let search = || call(app.clone(), "POST", "/api/vector-search/pts",
+            Some(serde_json::json!({"field": "emb", "query": [1.0, 0.5], "k": 2})));
+        let mut hits = serde_json::Value::Null;
+        for _ in 0..90 {
+            let (s, b) = search().await;
+            if s == StatusCode::TOO_MANY_REQUESTS {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                continue;
+            }
+            assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+            hits = serde_json::from_slice(&b).unwrap();
+            if hits.as_array().is_some_and(|a| a.len() == 2) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        let arr = hits.as_array().expect("2 hits after settle");
+        assert_eq!(arr[0]["id"], "c");
+        // Traverse leg through the wrapper.
+        let (s, b) = call(app.clone(), "POST", "/api/traverse-index",
+            Some(serde_json::json!({"collection": "g"}))).await;
+        assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert!(String::from_utf8_lossy(&b).contains("traverse(g)"));
+        for (id, tgt) in [("a", "g/b"), ("b", "g/c")] {
+            let (s, _) = call(app.clone(), "PUT", &format!("/api/collections/g/{id}"),
+                Some(serde_json::json!({"link": {"__ref__": tgt}}))).await;
+            assert_eq!(s, StatusCode::OK);
+        }
+        let (s, _) = call(app.clone(), "PUT", "/api/collections/g/c",
+            Some(serde_json::json!({"v": 1}))).await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, b) = call(app.clone(), "POST", "/api/traverse-search/g",
+            Some(serde_json::json!({"start_id": "a", "direction": "outgoing", "max_depth": 10, "k": 100}))).await;
+        assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let trav: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        let tarr = trav.as_array().expect("traverse hits array");
+        assert_eq!(tarr.len(), 2);
+        assert_eq!(tarr[0]["id"], "b");
+        assert_eq!(tarr[1]["id"], "c");
+    }
+
     /// GraphRAG HTTP loop (hako native): pagerank over the ref chain,
     /// seed-scoped subgraph, hybrid FTS+KNN. Settle polling mirrors the
     /// traverse loop (429-tolerant).
