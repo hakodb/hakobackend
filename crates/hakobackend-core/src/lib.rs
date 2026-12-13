@@ -1310,6 +1310,21 @@ impl<D: Database + Send + Sync> Database for Arc<D> {
             .graph_pagerank(collection, seeds, direction, edge, via_edge, damping, top)
             .await
     }
+    async fn hybrid_search_filtered(
+        &self,
+        collection: &str,
+        text_field: &str,
+        text_query: &str,
+        vec_field: &str,
+        query: &[f32],
+        k: usize,
+        rrf_k: usize,
+        filters: &QueryOptions,
+    ) -> Result<Vec<HybridDoc>, AppError> {
+        self.as_ref()
+            .hybrid_search_filtered(collection, text_field, text_query, vec_field, query, k, rrf_k, filters)
+            .await
+    }
     async fn subgraph(
         &self,
         collection: &str,
@@ -1356,6 +1371,24 @@ impl<D: Database + Send + Sync> Database for Arc<D> {
         metric: VectorMetric,
     ) -> Result<Vec<Vec<ScoredDoc>>, AppError> {
         self.as_ref().vector_search_batch(collection, field, queries, k, metric).await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn vector_search_filtered(
+        &self,
+        collection: &str,
+        field: &str,
+        query: &[f32],
+        k: usize,
+        metric: VectorMetric,
+        filters: &QueryOptions,
+        max_distance: Option<f64>,
+    ) -> Result<Vec<ScoredDoc>, AppError> {
+        self.as_ref()
+            .vector_search_filtered(collection, field, query, k, metric, filters, max_distance)
+            .await
+    }
+    async fn vector_index_ready(&self, collection: &str, field: &str) -> Result<bool, AppError> {
+        self.as_ref().vector_index_ready(collection, field).await
     }
     async fn engine_explain(&self, collection: &str, q: &QueryOptions) -> Result<serde_json::Value, AppError> {
         self.as_ref().engine_explain(collection, q).await

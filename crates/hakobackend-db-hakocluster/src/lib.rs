@@ -561,6 +561,21 @@ impl hakobackend_core::Database for ClusterDb {
         self.writer().graph_analysis(collection, analysis, direction, edge, via_edge, weight_field, opts).await
     }
 
+    async fn graph_pagerank(
+        &self,
+        collection: &str,
+        seeds: &[String],
+        direction: hakobackend_core::TraverseDirection,
+        edge: Option<&str>,
+        via_edge: Option<&str>,
+        damping: f64,
+        top: usize,
+    ) -> Result<Vec<hakobackend_core::PagerankRow>, AppError> {
+        // Reads go to the writer (native when the writer is HakoDb);
+        // was missing — the trait default rejected pagerank on clusters.
+        self.writer().graph_pagerank(collection, seeds, direction, edge, via_edge, damping, top).await
+    }
+
     async fn subgraph(
         &self,
         collection: &str,
@@ -720,6 +735,22 @@ mod tests {
         assert_eq!(db.read_counts(), vec![1]);
         db.delete("c", "k1").await.unwrap();
         assert!(db.get("c", "k1").await.unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(format!("{dir}.sync"));
+    }
+
+    /// graph_pagerank delegates to the writer (was missing: the trait
+    /// default rejected pagerank on clusters despite native support).
+    #[tokio::test]
+    async fn pagerank_delegates_to_writer() {
+        let dir = tmp("pr");
+        let db = ClusterDb::open(&dir).unwrap();
+        db.insert("c", doc("a")).await.unwrap();
+        let rows = db
+            .graph_pagerank("c", &[], hakobackend_core::TraverseDirection::Outgoing, None, None, 0.85, 0)
+            .await
+            .unwrap();
+        assert!(rows.iter().all(|r| r.node == "c/a"), "unexpected rows: {rows:?}");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(format!("{dir}.sync"));
     }
