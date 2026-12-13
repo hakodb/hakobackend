@@ -60,6 +60,12 @@ conditionals evaluate on in-hand data (token claims + incoming/merged doc)
 — no DB read is ever added by a rule. Ownership of *existing* docs needs
 no read either (id-match); only true change-detection would, and strip
 replaces it. `wstats allow` row must stay ~1µs class.
+Strip scope (#49): strips apply to the **incoming delta** only — the
+writer can neither set nor delete a stripped field, but stored values
+survive merge writes and are carried over on replace (which disables
+the read-before-write skip when strips are configured). Strips remain
+the right tool for write-only fields (`passwordConfirm`) and for
+must-persist fields (`!role` in the profiles example).
 
 Claim source caveat (issue #44): `[identity].attrs` are minted into token
 claims **only by the local issuer** (at login/refresh). External /

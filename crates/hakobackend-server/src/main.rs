@@ -2488,8 +2488,9 @@ async fn admin_flush(
     }
 }
 
-/// Claim strips applied to final write data (anti-escalation without
-/// read-before-write). No-op unless a claim rule names strips.
+/// Claim strips for CREATE data (no existing doc to preserve): drop the
+/// writer's stripped fields from the stamped body. Update paths scope
+/// strips to the incoming delta instead (#49) — see `write_doc`/`run_ops`.
 fn strip_write(
     policy: &Arc<PolicyFile>,
     collection: &str,
@@ -4151,7 +4152,10 @@ async fn write_doc(
                 wstats::add(&wstats::W[0], ws_t.elapsed().as_nanos() as u64);
                 ws_t = std::time::Instant::now();
             }
+            // Strips configured → the read must happen (#49 carry-over):
+            // replace semantics need the stored stripped values.
             let skip_rbw = !merge
+                && hot.policy.strip_fields(&pol, Method::Update).is_empty()
                 && !hot.policy.needs_existing(&pol, Method::Update)
                 && (skip_hint || hot.policy.skip_read_before_write(&pol, Method::Update));
             let existing = if skip_rbw {
@@ -4196,7 +4200,15 @@ async fn write_doc(
             let _ = dbh.ensure_collection(&stored).await;
             let created_at = existing.as_ref().and_then(|d| d.data.get("createdAt").cloned());
             let is_new = existing.is_none();
-            let body = incoming_doc(&id, body).data;
+            // Claim strips scope to the incoming delta (#49): the writer
+            // can neither set nor delete stripped fields, but stored
+            // values survive merge/replace (carry-over below for PUT).
+            let strips = hot.policy.strip_fields(&pol, Method::Update);
+            let existing_data = existing.as_ref().map(|d| d.data.clone());
+            let mut body = incoming_doc(&id, body).data;
+            for f in &strips {
+                body.remove(f);
+            }
             let data = if merge {
                 hakobackend_core::atomics::apply_update(
                     existing.map(|d| d.data).unwrap_or_default(),
@@ -4206,13 +4218,20 @@ async fn write_doc(
                 hakobackend_core::atomics::resolve_for_create(body)
             };
             // New doc (PUT-create): both stamps. Rewrite: preserve createdAt.
-            let data = if is_new {
+            let mut data = if is_new {
                 hakobackend_core::atomics::stamp_new(data)
             } else {
                 hakobackend_core::atomics::stamp_update(data, created_at)
             };
-            // Claim strips (anti-escalation without read-before-write).
-            let data = strip_write(&hot.policy, &pol, Method::Update, data);
+            if !merge {
+                if let Some(ex) = &existing_data {
+                    for f in &strips {
+                        if let Some(v) = ex.get(f) {
+                            data.insert(f.clone(), v.clone());
+                        }
+                    }
+                }
+            }
             // Field conditionals on the final data (incoming/merged — no read).
             if !hot.policy.allow_fields(auth.as_ref(), &pol, Method::Update, &data) {
                 return forbidden();
@@ -4509,7 +4528,12 @@ async fn run_ops(
                 "set" => g.body.options.as_ref().is_some_and(|o| o.merge),
                 _ => g.existed,
             };
-            let raw = g.body.data.as_ref().map(|v| incoming_doc(&g.id, v.clone()).data).unwrap_or_default();
+            let mut raw = g.body.data.as_ref().map(|v| incoming_doc(&g.id, v.clone()).data).unwrap_or_default();
+            // Claim strips scope to the incoming delta (#49), like write_doc.
+            let strips = policy.strip_fields(&g.pol, g.method);
+            for f in &strips {
+                raw.remove(f);
+            }
             let created_at = g.existing.as_ref().and_then(|d| d.data.get("createdAt").cloned());
             let data = if t == "get" || t == "delete" {
                 raw
@@ -4530,12 +4554,18 @@ async fn run_ops(
                 // Brand-new doc inside the batch: both stamps, like POST.
                 hakobackend_core::atomics::stamp_new(hakobackend_core::atomics::resolve_for_create(raw))
             };
-            // Claim strips on final data (get/delete carry no data).
-            let data = if t == "get" || t == "delete" {
-                data
-            } else {
-                strip_write(&policy, &g.pol, g.method, data)
-            };
+            // Replace-on-existing: carry stripped fields over from the
+            // stored doc (writer can neither set nor delete them).
+            let mut data = data;
+            if t != "get" && t != "delete" && !merge && g.existed {
+                if let Some(ex) = &g.existing {
+                    for f in &strips {
+                        if let Some(v) = ex.data.get(f) {
+                            data.insert(f.clone(), v.clone());
+                        }
+                    }
+                }
+            }
             // Field conditionals on final data (no read); fail-closed 403.
             if t != "get" && t != "delete"
                 && !policy.allow_fields(auth, &g.pol, g.method, &data)
@@ -8236,6 +8266,61 @@ mod tests {
         assert_eq!(row["author__doc"]["name"], serde_json::json!("Ann"));
     }
 
+    /// Claim strips on the single-write path (#49): PATCH merge and PUT
+    /// replace both preserve the stored stripped field; the writer's
+    /// escalation attempt is dropped from the delta. Direct write_doc
+    /// calls (handler-level, like the __backend tests).
+    #[tokio::test]
+    async fn claim_strip_preserves_stored_write_doc() {
+        use hakobackend_db_sqlite::SqliteDb;
+        let dir = std::env::temp_dir().join(format!("hakobackend_strip49_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pol = dir.join("policy.toml");
+        std::fs::write(
+            &pol,
+            "[collections.profiles]\nread = \"auth\"\nupdate = \"claim:uid=self !role\"\n",
+        )
+        .unwrap();
+        let db: Arc<dyn Database> =
+            Arc::new(SqliteDb::open(dir.join("t.db").to_string_lossy().as_ref()).await.unwrap());
+        let policy_hot = Arc::new(PolicyHot::new(Some(pol.to_string_lossy().into_owned())));
+        let chain_root: Arc<AuthChain> =
+            Arc::new(open_chain(&AuthSpec::Off, None, None).expect("off chain builds"));
+        let dbs: HashMap<String, Arc<dyn Database>> =
+            HashMap::from([("default".to_string(), db.clone())]);
+        let st = finish_state(db.clone(), dbs, policy_hot, chain_root, dir.clone()).await;
+        let me = || Some(AuthContext { uid: "local:u1".into(), extra: Default::default() });
+        db.set("profiles", "local:u1", Doc {
+            id: "local:u1".into(),
+            data: [
+                ("nick".to_string(), serde_json::json!("u1")),
+                ("role".to_string(), serde_json::json!("member")),
+            ].into_iter().collect(),
+        }, false).await.unwrap();
+        // PATCH merge with escalation attempt: role preserved.
+        let res = write_doc(st.clone(), me(), "profiles/local:u1".into(),
+            serde_json::json!({"nick": "uno", "role": "admin"}), true, false, "default").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let doc = db.get("profiles", "local:u1").await.unwrap().unwrap();
+        assert_eq!(doc.data.get("nick").and_then(|v| v.as_str()), Some("uno"));
+        assert_eq!(doc.data.get("role").and_then(|v| v.as_str()), Some("member"), "PATCH merge preserves stored role");
+        // PUT replace without role in body: carried over, not deleted.
+        let res = write_doc(st.clone(), me(), "profiles/local:u1".into(),
+            serde_json::json!({"nick": "tre"}), false, false, "default").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let doc = db.get("profiles", "local:u1").await.unwrap().unwrap();
+        assert_eq!(doc.data.get("nick").and_then(|v| v.as_str()), Some("tre"));
+        assert_eq!(doc.data.get("role").and_then(|v| v.as_str()), Some("member"), "PUT replace carries role over");
+        // PUT replace WITH escalation attempt: incoming dropped, stored kept.
+        let res = write_doc(st.clone(), me(), "profiles/local:u1".into(),
+            serde_json::json!({"nick": "vier", "role": "owner"}), false, false, "default").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let doc = db.get("profiles", "local:u1").await.unwrap().unwrap();
+        assert_eq!(doc.data.get("role").and_then(|v| v.as_str()), Some("member"), "replace escalation dropped");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// GraphRAG HTTP loop (hako native): pagerank over the ref chain,
     /// seed-scoped subgraph, hybrid FTS+KNN. Settle polling mirrors the
     /// traverse loop (429-tolerant).
@@ -9054,9 +9139,13 @@ mod tests {
         // Seed own profile directly (setup, not policy-gated).
         db.set("profiles", "local:u1", Doc {
             id: "local:u1".into(),
-            data: [("nick".to_string(), serde_json::json!("u1"))].into_iter().collect(),
+            data: [
+                ("nick".to_string(), serde_json::json!("u1")),
+                ("role".to_string(), serde_json::json!("member")),
+            ].into_iter().collect(),
         }, false).await.unwrap();
-        // Self update with an escalation attempt: allowed, role stripped.
+        // Self update with an escalation attempt: allowed, but the
+        // writer's role is dropped and the stored role survives (#49).
         let res = run_ops(
             &db,
             &policy,
@@ -9071,7 +9160,22 @@ mod tests {
         assert!(vals(res).iter().all(|r| r.get("success") == Some(&serde_json::json!(true))));
         let doc = db.get("profiles", "local:u1").await.unwrap().unwrap();
         assert_eq!(doc.data.get("nick").and_then(|v| v.as_str()), Some("uno"));
-        assert!(doc.data.get("role").is_none(), "escalation field stripped");
+        assert_eq!(doc.data.get("role").and_then(|v| v.as_str()), Some("member"), "stored role preserved, escalation dropped");
+        // Replace (set) without role in body: stored role carries over.
+        let res = run_ops(
+            &db,
+            &policy,
+            me().as_ref(),
+            vec![batch_op("set", "profiles", "local:u1", serde_json::json!({"nick": "tre"}))],
+            false,
+            "default",
+        )
+        .await
+        .unwrap();
+        assert!(vals(res).iter().all(|r| r.get("success") == Some(&serde_json::json!(true))));
+        let doc = db.get("profiles", "local:u1").await.unwrap().unwrap();
+        assert_eq!(doc.data.get("nick").and_then(|v| v.as_str()), Some("tre"));
+        assert_eq!(doc.data.get("role").and_then(|v| v.as_str()), Some("member"), "replace carries stripped field over");
         // Cross-user update: denied.
         let denied = run_ops(
             &db,
