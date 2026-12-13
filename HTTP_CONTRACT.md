@@ -481,11 +481,17 @@ A field holding `{"__ref__":"coll/id"}` is a typed Reference,
 not a map: the hako driver decodes the marker on write (top
 level and nested, filter values alike), reads surface the
 marker, and Eq filters match marker-against-marker. Following
-is client-side (GET the marker path, then GET the target;
+is client-side by default (GET the marker path, then GET the target;
 field-path GET returns the marker as-is). Malformed markers
 (no slash, empty side) stay plain maps. `__blob__` markers
 are never client-mintable over HTTP (offsets are
 server-minted during extraction); they pass through as maps.
+
+Optional server-side follow (#107): `?expand=field1,field2` on document
+and list GETs embeds a sibling `{field}__doc` holding the target doc
+for each named top-level ref field (depth 1; marker untouched). Missing
+targets and Get-denied targets omit the sibling — never leak. Without
+`expand`, responses are byte-identical to before (no DOM cost paid).
 
 ## 20. Backend socket sync (`sync_serve` / `sync_peer`)
 

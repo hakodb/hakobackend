@@ -3300,6 +3300,57 @@ fn raw_json(body: Vec<u8>, version: Option<u64>) -> Response {
 /// pending coalesced PATCHes, and TTL-carrying docs (filtered here).
 /// Same bytes as before, only reached off the fast path.
 #[allow(clippy::too_many_arguments)]
+/// Reference expansion (#107): `?expand=a,b` embeds sibling
+/// `{field}__doc` for top-level `__ref__` markers in doc objects
+/// (single-doc and list payloads). Depth 1 only; missing or
+/// Get-denied targets omit the sibling (never leak). Only 200 JSON
+/// payloads transform; ETag is dropped (the body changed).
+async fn expand_refs_response(
+    resp: Response,
+    dbh: Arc<dyn Database>,
+    policy: &PolicyFile,
+    auth: &Option<AuthContext>,
+    dbname: &str,
+    fields: &[String],
+) -> Response {
+    if resp.status() != StatusCode::OK {
+        return resp;
+    }
+    let bytes = match axum::body::to_bytes(resp.into_body(), 64 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(_) => return err_internal(),
+    };
+    let mut v: serde_json::Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(_) => return raw_json(bytes.to_vec(), None),
+    };
+    let docs: Vec<&mut serde_json::Map<String, serde_json::Value>> = match &mut v {
+        serde_json::Value::Object(m) => vec![m],
+        serde_json::Value::Array(arr) => arr.iter_mut().filter_map(|d| d.as_object_mut()).collect(),
+        _ => return raw_json(bytes.to_vec(), None),
+    };
+    for obj in docs {
+        let mut inserts: Vec<(String, serde_json::Value)> = Vec::new();
+        for field in fields {
+            let Some(marker) = obj.get(field).and_then(|x| x.as_object()) else { continue };
+            if marker.len() != 1 { continue; }
+            let Some(r) = marker.get("__ref__").and_then(|x| x.as_str()) else { continue };
+            let Some((tcol, tid)) = r.split_once('/') else { continue };
+            if tcol.is_empty() || tid.is_empty() { continue; }
+            let tstored = stored(tcol);
+            let Ok(Some(tdoc)) = dbh.get(&tstored, tid).await else { continue };
+            let tpol = dotted(dbname, tcol);
+            if !policy.allow(auth.as_ref(), &tpol, Method::Get, Some(&tdoc)) { continue; }
+            inserts.push((format!("{field}__doc"), serde_json::to_value(&tdoc).unwrap_or(serde_json::Value::Null)));
+        }
+        for (k, val) in inserts { obj.insert(k, val); }
+    }
+    match serde_json::to_vec(&v) {
+        Ok(out) => raw_json(out, None),
+        Err(_) => err_internal(),
+    }
+}
+
 async fn get_owned(
     s: AppState,
     policy: Arc<PolicyFile>,
@@ -3575,6 +3626,9 @@ async fn get_or_list(
         Ok(h) => h,
         Err(r) => return r,
     };
+    let expand_fields: Vec<String> = q.get("expand")
+        .map(|v| v.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).map(str::to_string).collect())
+        .unwrap_or_default();
     match parse_collection_path(&path) {
         PathKind::Document { collection, id } => {
             if let Some(r) = denied_internal(&collection) {
@@ -3628,42 +3682,48 @@ async fn get_or_list(
             // read-your-write holds inside the window. Pending docs take
             // the owned path (merge needs the real body); everything else
             // streams pre-serialized bytes with zero DOM.
-            if !s.coalescer.is_empty() && s.coalescer.has(&ckey, &id) {
-                return get_owned(
+            let resp: Response = if !s.coalescer.is_empty() && s.coalescer.has(&ckey, &id) {
+                get_owned(
                     s.clone(),
                     hot.policy.clone(),
-                    auth,
-                    pol,
-                    stored,
-                    id,
+                    auth.clone(),
+                    pol.clone(),
+                    stored.clone(),
+                    id.clone(),
                     dbh.clone(),
                     samp,
                     ws_t,
                 )
-                .await;
-            }
-            match dbh.get_json(&stored, &id).await {
-                Ok(Some(raw)) => {
-                    if samp {
-                        wstats::add(&wstats::G[1], ws_t.elapsed().as_nanos() as u64);
-                        ws_t = std::time::Instant::now();
-                    }
-                    let body = hakobackend_core::frame_doc_json(&id, &raw.json_inner);
-                    if samp {
-                        wstats::add(&wstats::G[4], ws_t.elapsed().as_nanos() as u64);
-                    }
-                    if let Some(v) = raw.version {
-                        if etag_match(&headers, v) {
-                            return not_modified(v);
+                .await
+                .into_response()
+            } else {
+                match dbh.get_json(&stored, &id).await {
+                    Ok(Some(raw)) => {
+                        if samp {
+                            wstats::add(&wstats::G[1], ws_t.elapsed().as_nanos() as u64);
+                            ws_t = std::time::Instant::now();
                         }
-                        return raw_json(body, Some(v));
+                        let body = hakobackend_core::frame_doc_json(&id, &raw.json_inner);
+                        if samp {
+                            wstats::add(&wstats::G[4], ws_t.elapsed().as_nanos() as u64);
+                        }
+                        if let Some(v) = raw.version {
+                            if etag_match(&headers, v) {
+                                return not_modified(v);
+                            }
+                            raw_json(body, Some(v))
+                        } else {
+                            raw_json(body, None)
+                        }
                     }
-                    raw_json(body, None)
+                    // Driver can't pre-serialize (or doc missing): owned fallback.
+                    _ => get_owned(s.clone(), hot.policy.clone(), auth.clone(), pol.clone(), stored.clone(), id.clone(), dbh.clone(), samp, ws_t).await.into_response(),
                 }
-                // Driver can't pre-serialize (or doc missing): owned fallback.
-                _ => {
-                    get_owned(s.clone(), hot.policy.clone(), auth, pol, stored, id, dbh.clone(), samp, ws_t).await
-                }
+            };
+            if expand_fields.is_empty() {
+                resp
+            } else {
+                expand_refs_response(resp, dbh.clone(), &hot.policy, &auth, &dbname, &expand_fields).await
             }
         }
         PathKind::Collection { collection } => {
@@ -3728,7 +3788,11 @@ async fn get_or_list(
                             wstats::add(&wstats::L[3], ws_t.elapsed().as_nanos() as u64);
                             wstats::add(&wstats::S[shape].serdom, ws_t.elapsed().as_nanos() as u64);
                         }
-                        r
+                        if expand_fields.is_empty() {
+                            r
+                        } else {
+                            expand_refs_response(r, dbh.clone(), &hot.policy, &auth, &dbname, &expand_fields).await
+                        }
                     }
                     Err(_) => err_internal(),
                     }
@@ -8099,6 +8163,76 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
         assert_eq!(v["collection"], serde_json::json!("pts"));
         assert!(v["scan"].as_str().is_some_and(|s| !s.is_empty()), "explain: {v}");
+    }
+
+    /// Reference expansion (#107): ?expand= embeds {field}__doc on doc +
+    /// list reads; missing/denied targets omit the sibling; absent param
+    /// keeps responses byte-identical.
+    #[tokio::test]
+    async fn ref_expand_http() {
+        use tower::ServiceExt;
+        async fn call(
+            app: Router,
+            method: &str,
+            uri: &str,
+            body: Option<serde_json::Value>,
+        ) -> (StatusCode, Vec<u8>) {
+            let b = Request::builder().method(method).uri(uri);
+            let req = match body {
+                Some(v) => b
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(v.to_string()))
+                    .unwrap(),
+                None => b.body(axum::body::Body::empty()).unwrap(),
+            };
+            let res = app.oneshot(req).await.unwrap();
+            let status = res.status();
+            let body = axum::body::to_bytes(res.into_body(), 8 * 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec();
+            (status, body)
+        }
+        let dir = std::env::temp_dir().join(format!("hakobackend_rbw_expand107_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pol = dir.join("policy.toml");
+        std::fs::write(&pol, "[defaults]\nread = \"public\"\nwrite = \"public\"\n[collections.people]\nread = \"public\"\nwrite = \"public\"\n", ).unwrap();
+        let raw: Arc<dyn Database> =
+            Arc::new(HakoDb::open(dir.join("h.ub").to_string_lossy().as_ref()).unwrap());
+        let policy_hot = Arc::new(PolicyHot::new(Some(pol.to_string_lossy().into_owned())));
+        let chain_root: Arc<AuthChain> =
+            Arc::new(open_chain(&AuthSpec::Off, None, None).expect("off chain builds"));
+        let dbs: HashMap<String, Arc<dyn Database>> =
+            HashMap::from([("default".to_string(), raw.clone())]);
+        let st = finish_state(raw.clone(), dbs, policy_hot, chain_root, dir).await;
+        let app = build_router(st.clone(), vec![], false);
+        let (s, _) = call(app.clone(), "PUT", "/api/collections/people/u1",
+            Some(serde_json::json!({"name": "Ann"}))).await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, _) = call(app.clone(), "PUT", "/api/collections/posts/p1",
+            Some(serde_json::json!({"title": "Hi", "author": {"__ref__": "people/u1"}, "ghost": {"__ref__": "people/nope"}}))).await;
+        assert_eq!(s, StatusCode::OK);
+        // No expand: marker only, no sibling.
+        let (s, b) = call(app.clone(), "GET", "/api/collections/posts/p1", None).await;
+        assert_eq!(s, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["author"], serde_json::json!({"__ref__": "people/u1"}));
+        assert!(v.get("author__doc").is_none(), "no expansion without param: {v}");
+        // Doc expand: sibling embeds the target doc; ghost target absent → omitted.
+        let (s, b) = call(app.clone(), "GET", "/api/collections/posts/p1?expand=author,ghost", None).await;
+        assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["author"], serde_json::json!({"__ref__": "people/u1"}), "marker untouched");
+        assert_eq!(v["author__doc"]["name"], serde_json::json!("Ann"));
+        assert_eq!(v["author__doc"]["id"], serde_json::json!("u1"));
+        assert!(v.get("ghost__doc").is_none(), "missing target must not leak a sibling: {v}");
+        // List expand: per-row siblings.
+        let (s, b) = call(app.clone(), "GET", "/api/collections/posts?expand=author", None).await;
+        assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        let row = v.as_array().unwrap().iter().find(|r| r["id"] == "p1").expect("row p1");
+        assert_eq!(row["author__doc"]["name"], serde_json::json!("Ann"));
     }
 
     /// GraphRAG HTTP loop (hako native): pagerank over the ref chain,
