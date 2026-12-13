@@ -70,6 +70,8 @@ writes. Result shapes: batch → every op `{id, success}`; transaction →
 | `POST /api/vector-index {collection, field, dim, metric?}` | Update | `create_vector_index` | 200 `{success, index}` / 400 |
 | `POST /api/vector-search/{collection} {field, query[], k?, metric?}` | List | `vector_search` | 200 `[{id, score, doc}]` / 400 |
 | `POST /api/vector-search-batch/{collection} {field, queries[][], k?, metric?}` | List | `vector_search_batch` (one hit list per query) | 200 `[[…], […]]` / 400 |
+| `POST /api/vector-search-text/{collection} {field, text, k?, metric?, filters?, max_distance?}` | List | embed + `vector_search[_filtered]` (#130) | 200 `[{id, score, doc}]` / 400 (not configured) / 502 (embed service) |
+| `POST /api/hybrid-search-text/{collection} {text_field, text, vec_field, k?, rrf_k?, filters?}` | List | embed + `hybrid_search[_filtered]` (#130) | 200 `[{id, score, doc}]` / 400 (not configured) / 502 (embed service) |
 | `POST /api/explain/{collection} {options}` | List | `engine_explain` (driver plan report JSON) | 200 / 400 / 501 (no native explain) |
 | `POST /api/traverse-index {collection}` | Update | `create_traverse_index` | 200 `{success, index}` / 400 |
 | `POST /api/traverse-search/{collection} {start_id, direction?, edge?, max_depth?, k?, via?, weight?}` | List | `traverse_search` | 200 `[{collection, id, depth, cost, doc}]` / 400 |
@@ -94,6 +96,17 @@ writes. Result shapes: batch → every op `{id, success}`; transaction →
   Scores are exact metric distances (lower is nearer) on every driver.
   Serving: hako = native index (ANN/exact); other drivers = gateway exact
   scan, capped at 50k docs (past the cap: 400, use the hako driver).
+  Text variants (#130): when `[embed]` is configured (`url`, optional
+  `dim`, `timeout_ms`; token from `UB_EMBED_TOKEN` env only), the
+  `*-text` endpoints embed the query server-side via an external
+  embed-srv (`GET /dim`, `POST /embed`, e.g. hakomemory-embed-srv) and
+  dispatch through the identical validation/policy/lanes as the numeric
+  endpoints — policy is checked before embedding. A configured `dim`
+  disagreeing with the service fails boot; an unreachable service at
+  boot warns and the text endpoints 502 until it responds. Wrong-dim
+  or non-finite embeddings are rejected (502), never forwarded. Without
+  `[embed]`, text endpoints return 400. Search-only in v1 (no
+  embed-on-write).
   Drivers without native support reject create clearly (400, never silent).
 - **Write order matters (hako): create the vector index BEFORE writing.**
   Pre-index docs land as plain arrays and stay unindexed (only Binary

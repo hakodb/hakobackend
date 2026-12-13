@@ -22,6 +22,7 @@ mod audit;
 mod alias;
 mod files;
 mod enrich;
+mod embed;
 mod dbconf;
 
 use axum::{
@@ -80,6 +81,8 @@ struct AppState {
     auth: Arc<tokio::sync::RwLock<Arc<AuthChain>>>,
     /// Concrete local provider for /api/auth/* endpoints (None when `local` is unused).
     local: Arc<tokio::sync::RwLock<Option<Arc<LocalAuth>>>>,
+    /// Server-side embedder client (#130): rebuilt on reload like auth.
+    embed: Arc<tokio::sync::RwLock<Option<embed::EmbedClient>>>,
     /// GitHub OAuth flow (None without client id). Endpoints return 400 when disabled.
     github: Arc<tokio::sync::RwLock<Option<Arc<GithubOAuth>>>>,
     /// Two-layer flood protection (hot-reload via /api/admin/reload).
@@ -423,6 +426,7 @@ struct Hot {
     auth: Arc<AuthChain>,
     service: Arc<ServiceAuth>,
     local: Option<Arc<LocalAuth>>,
+    embed: Option<embed::EmbedClient>,
 }
 
 impl Hot {
@@ -505,6 +509,7 @@ impl HotCache {
             auth: s.auth.read().await.clone(),
             service: s.service.read().await.clone(),
             local: s.local.read().await.clone(),
+            embed: s.embed.read().await.clone(),
         };
         let mut g = self.inner.write().unwrap();
         if g.at.is_some_and(|t| t.elapsed() < SNAP_TTL) {
@@ -843,6 +848,9 @@ fn build_router(state: AppState, allowed_hosts: Vec<String>, compress_cfg: bool)
         .route("/api/explain/{*path}", post(explain_handler))
         // Hybrid retrieval (#193): FTS + KNN fused with RRF; native-only.
         .route("/api/hybrid-search/{*path}", post(hybrid_search))
+        // Server-side text embedding (#130): embed-srv-backed variants.
+        .route("/api/vector-search-text/{*path}", post(vector_search_text))
+        .route("/api/hybrid-search-text/{*path}", post(hybrid_search_text))
         // Graph BFS (issue #53): same static-path rule as vector.
         .route("/api/traverse-index", post(traverse_index_create))
         .route("/api/traverse-search/{*path}", post(traverse_search))
@@ -1090,6 +1098,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         &cfg.service_allow,
     )));
     // Snapshot seeds from the same handles the state moves below.
+    let embed_client = embed::build_embed(cfg.embed.as_ref())
+        .await
+        .unwrap_or_else(|e| panic!("[ub] embed: {e}"));
+    let embed_handle = Arc::new(tokio::sync::RwLock::new(embed_client));
     let hot_cache = Arc::new(HotCache::new(Hot {
         policy: policy.get().await,
         db: db_handle.read().await.clone(),
@@ -1097,13 +1109,16 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         auth: auth_handle.read().await.clone(),
         service: service_handle.read().await.clone(),
         local: local_handle.read().await.clone(),
+        embed: embed_handle.read().await.clone(),
     }));
     let state = AppState {
         db: db_handle.clone(),
         dbs: dbs_handle.clone(),
         policy,
         auth: auth_handle,
-        local: local_handle,        github: Arc::new(tokio::sync::RwLock::new(github)),
+        local: local_handle,
+        embed: embed_handle,
+        github: Arc::new(tokio::sync::RwLock::new(github)),
         limits: limits.clone(),
         tls,
         admin_uids: Arc::new(cfg.admin_uids.clone()),
@@ -2803,10 +2818,18 @@ async fn reload(State(s): State<AppState>, Extension(auth): Extension<Option<Aut
             return err(StatusCode::BAD_REQUEST, e);
         }
     };
+    let embed = match embed::build_embed(cfg.embed.as_ref()).await {
+        Ok(v) => v,
+        Err(e) => {
+            audit::reload(&admin, &ip, false, &e);
+            return err(StatusCode::BAD_REQUEST, e);
+        }
+    };
     *s.db.write().await = db;
     *s.dbs.write().await = Arc::new(dbs_map);
     *s.auth.write().await = Arc::new(chain);
     *s.local.write().await = local;
+    *s.embed.write().await = embed;
     *s.github.write().await = github;
     // Chain/mapping may have changed: cached contexts reference the old
     // world (uid mapping, provider set). Flush; clients re-resolve once.
@@ -5511,13 +5534,110 @@ async fn vector_search(
             return err(StatusCode::BAD_REQUEST, "max_distance must be a finite number >= 0");
         }
     }
-    let result = if body.filters.is_some() || body.max_distance.is_some() {
-        let filters = body.filters.unwrap_or_default();
-        dbh.vector_search_filtered(&stored, &body.field, &query, k, metric, &filters, body.max_distance).await
-    } else {
-        dbh.vector_search(&stored, &body.field, &query, k, metric).await
-    };
+    let result = dispatch_vector_search(&dbh, &stored, &body.field, query, k, metric, body.filters, body.max_distance).await;
     match result {
+        Ok(hits) => Json(serde_json::json!(hits)).into_response(),
+        Err(e) => err_code(StatusCode::from_u16(e.status_code()).unwrap(), e.to_string(), e.code()),
+    }
+}
+
+/// Shared vector dispatch (#130): filtered lane when admission filters
+/// or a distance cap are present, plain native lane otherwise.
+async fn dispatch_vector_search(
+    dbh: &Arc<dyn Database>,
+    stored: &str,
+    field: &str,
+    query: Vec<f32>,
+    k: usize,
+    metric: hakobackend_core::VectorMetric,
+    filters: Option<QueryOptions>,
+    max_distance: Option<f64>,
+) -> Result<Vec<hakobackend_core::ScoredDoc>, hakobackend_core::AppError> {
+    match (filters, max_distance) {
+        (Some(f), d) => dbh.vector_search_filtered(stored, field, &query, k, metric, &f, d).await,
+        (None, Some(d)) => {
+            dbh.vector_search_filtered(stored, field, &query, k, metric, &QueryOptions::default(), Some(d)).await
+        }
+        (None, None) => dbh.vector_search(stored, field, &query, k, metric).await,
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct VectorSearchTextBody {
+    field: String,
+    text: String,
+    k: Option<usize>,
+    metric: Option<String>,
+    #[serde(default)]
+    filters: Option<QueryOptions>,
+    #[serde(default)]
+    max_distance: Option<f64>,
+}
+
+/// Text variant (#130): embed the query server-side (after the policy
+/// check, so unauthorized callers never spend a model call), then run
+/// the identical dispatch as numeric search.
+async fn vector_search_text(
+    State(s): State<AppState>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Path(path): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    Json(body): Json<VectorSearchTextBody>,
+) -> impl IntoResponse {
+    let collection = path.trim_matches('/').to_string();
+    if collection.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "vector-search-text needs a collection path");
+    }
+    if denied_internal(&collection).is_some() {
+        return err(StatusCode::FORBIDDEN, "reserved __ prefix");
+    }
+    if let Some(r) = valid_names(&collection, None) {
+        return r;
+    }
+    if body.field.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "field required");
+    }
+    if body.text.trim().is_empty() {
+        return err(StatusCode::BAD_REQUEST, "text required");
+    }
+    let k = body.k.unwrap_or(10);
+    if k == 0 || k > hakobackend_core::MAX_VECTOR_K {
+        return err(
+            StatusCode::BAD_REQUEST,
+            format!("k out of range 1..={}", hakobackend_core::MAX_VECTOR_K),
+        );
+    }
+    let metric = match parse_vector_metric(body.metric.as_deref()) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let dbname = match resolve_db_name(&q) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let hot = s.hot().await;
+    let dbh = match hot.db_for(&dbname) {
+        Ok(h) => h,
+        Err(r) => return r,
+    };
+    let pol = dotted(&dbname, &collection);
+    if !hot.policy.allow(auth.as_ref(), &pol, Method::List, None) {
+        return forbidden();
+    }
+    if let Some(cap) = body.max_distance {
+        if !cap.is_finite() || cap < 0.0 {
+            return err(StatusCode::BAD_REQUEST, "max_distance must be a finite number >= 0");
+        }
+    }
+    let Some(embed) = &hot.embed else {
+        return err(StatusCode::BAD_REQUEST, "server-side embedding is not configured (set [embed] url)");
+    };
+    let query = match embed.embed_one(&body.text).await {
+        Ok(v) => v,
+        Err(f) => return err_code(StatusCode::BAD_GATEWAY, f.to_string(), f.code()),
+    };
+    let stored = stored(&collection);
+    match dispatch_vector_search(&dbh, &stored, &body.field, query, k, metric, body.filters, body.max_distance).await {
         Ok(hits) => Json(serde_json::json!(hits)).into_response(),
         Err(e) => err_code(StatusCode::from_u16(e.status_code()).unwrap(), e.to_string(), e.code()),
     }
@@ -6031,13 +6151,98 @@ async fn hybrid_search(
     }
     let stored = stored(&collection);
     let query: Vec<f32> = body.query.iter().map(|f| *f as f32).collect();
-    let result = match &body.filters {
-        Some(filters) => {
-            dbh.hybrid_search_filtered(&stored, &body.text_field, &body.text_query, &body.vec_field, &query, k, body.rrf_k.unwrap_or(0), filters).await
-        }
-        None => dbh.hybrid_search(&stored, &body.text_field, &body.text_query, &body.vec_field, &query, k, body.rrf_k.unwrap_or(0)).await,
-    };
+    let result = dispatch_hybrid_search(&dbh, &stored, &body.text_field, &body.text_query, &body.vec_field, query, k, body.rrf_k.unwrap_or(0), body.filters).await;
     match result {
+        Ok(hits) => Json(serde_json::json!(hits)).into_response(),
+        Err(e) => err_code(StatusCode::from_u16(e.status_code()).unwrap(), e.to_string(), e.code()),
+    }
+}
+
+/// Shared hybrid dispatch (#130): filtered lane when admission
+/// filters are present, plain lane otherwise.
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_hybrid_search(
+    dbh: &Arc<dyn Database>,
+    stored: &str,
+    text_field: &str,
+    text_query: &str,
+    vec_field: &str,
+    query: Vec<f32>,
+    k: usize,
+    rrf_k: usize,
+    filters: Option<QueryOptions>,
+) -> Result<Vec<hakobackend_core::HybridDoc>, hakobackend_core::AppError> {
+    match &filters {
+        Some(f) => dbh.hybrid_search_filtered(stored, text_field, text_query, vec_field, &query, k, rrf_k, f).await,
+        None => dbh.hybrid_search(stored, text_field, text_query, vec_field, &query, k, rrf_k).await,
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct HybridSearchTextBody {
+    text_field: String,
+    text: String,
+    vec_field: String,
+    k: Option<usize>,
+    rrf_k: Option<usize>,
+    #[serde(default)]
+    filters: Option<QueryOptions>,
+}
+
+/// Text variant (#130): embed once server-side (after policy), then
+/// the identical hybrid dispatch as numeric search.
+async fn hybrid_search_text(
+    State(s): State<AppState>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Path(path): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    Json(body): Json<HybridSearchTextBody>,
+) -> impl IntoResponse {
+    let collection = path.trim_matches('/').to_string();
+    if collection.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "hybrid-search-text needs a collection path");
+    }
+    if denied_internal(&collection).is_some() {
+        return err(StatusCode::FORBIDDEN, "reserved __ prefix");
+    }
+    if let Some(r) = valid_names(&collection, None) {
+        return r;
+    }
+    if body.text_field.is_empty() || body.vec_field.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "text_field and vec_field required");
+    }
+    if body.text.trim().is_empty() {
+        return err(StatusCode::BAD_REQUEST, "text required");
+    }
+    let k = body.k.unwrap_or(10);
+    if k == 0 || k > hakobackend_core::MAX_VECTOR_K {
+        return err(
+            StatusCode::BAD_REQUEST,
+            format!("k out of range 1..={}", hakobackend_core::MAX_VECTOR_K),
+        );
+    }
+    let dbname = match resolve_db_name(&q) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let hot = s.hot().await;
+    let dbh = match hot.db_for(&dbname) {
+        Ok(h) => h,
+        Err(r) => return r,
+    };
+    let pol = dotted(&dbname, &collection);
+    if !hot.policy.allow(auth.as_ref(), &pol, Method::List, None) {
+        return forbidden();
+    }
+    let Some(embed) = &hot.embed else {
+        return err(StatusCode::BAD_REQUEST, "server-side embedding is not configured (set [embed] url)");
+    };
+    let query = match embed.embed_one(&body.text).await {
+        Ok(v) => v,
+        Err(f) => return err_code(StatusCode::BAD_GATEWAY, f.to_string(), f.code()),
+    };
+    let stored = stored(&collection);
+    match dispatch_hybrid_search(&dbh, &stored, &body.text_field, &body.text, &body.vec_field, query, k, body.rrf_k.unwrap_or(0), body.filters).await {
         Ok(hits) => Json(serde_json::json!(hits)).into_response(),
         Err(e) => err_code(StatusCode::from_u16(e.status_code()).unwrap(), e.to_string(), e.code()),
     }
@@ -9456,6 +9661,7 @@ mod tests {
             policy: policy_hot.clone(),
             auth: Arc::new(tokio::sync::RwLock::new(chain_root.clone())),
             local: Arc::new(tokio::sync::RwLock::new(None)),
+            embed: Arc::new(tokio::sync::RwLock::new(None)),
             github: Arc::new(tokio::sync::RwLock::new(None)),
             limits: Arc::new(LimitLayers {
                 global: Arc::new(Limiter::new(Quota::per_minute(600, 100))),
@@ -9488,6 +9694,7 @@ mod tests {
                 auth: chain_root.clone(),
                 service: ServiceAuth::build(&[], &[]),
                 local: None,
+                embed: None,
             })),
             cors_allowed: Arc::new(vec![]),
             cookies: Arc::new(CookieConf {

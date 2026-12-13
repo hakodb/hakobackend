@@ -239,6 +239,10 @@ pub struct UbConfig {
     /// members keep engine defaults). Applied at open; reload reopens
     /// drivers, so edits take effect there. Encryption key is env-only.
     pub engine: Option<hakobackend_db_hako::EngineKnobs>,
+    /// Server-side embedder (#130): `[embed]` table; None = disabled.
+    /// Built into a client at boot/reload (probe semantics there);
+    /// the token rides `UB_EMBED_TOKEN` env only.
+    pub embed: Option<EmbedSection>,
     /// Cluster knobs (#32): `[cluster]` scalars for the hakocluster
     /// driver (durability/stagger/lag guard/sock dir). Reloadable via
     /// driver reopen like `engine`.
@@ -329,6 +333,19 @@ struct ClusterTailerCloudFile {
     server_url: String,
     #[serde(default)]
     bind_addr: String,
+}
+
+/// `[embed]` section (#130): server-side text embedding client config.
+/// Absent = text endpoints disabled (400). The bearer token is env-only
+/// (`UB_EMBED_TOKEN`), never a field here, so snapshots stay secret-free.
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+pub struct EmbedSection {
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub dim: Option<usize>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Default, Clone, serde::Deserialize)]
@@ -527,6 +544,9 @@ struct FileConfig {
     /// `hakobackend_db_hako::EngineKnobs`); absent = engine defaults.
     #[serde(default)]
     engine: Option<hakobackend_db_hako::EngineKnobs>,
+    /// `[embed]` (#130): embed-srv client config; absent = disabled.
+    #[serde(default)]
+    embed: Option<EmbedSection>,
     sync_serve: Option<String>,
     #[serde(default)]
     sync_peer: Vec<String>,
@@ -805,6 +825,7 @@ pub fn resolve(args: &Args) -> UbConfig {
             v
         },
         engine: file.engine.clone(),
+        embed: file.embed.clone(),
         cluster: {
             let c = &file.cluster;
             if c.durability_mode.is_some()
@@ -1185,6 +1206,15 @@ limit_auth_burst = 5
 # wal_reserve_bytes = 4194304         # 4 MiB WAL headroom (cloud disks)
 # lazy_collections = ["archive-*"]
 # encrypted_cols = ["secrets"]        # requires UB_HAKO_ENCRYPTION_KEY
+# Server-side text embedding (#130): external embed-srv (hakomemory-
+# embed-srv protocol: GET /dim + POST /embed). When url is set the
+# /api/vector-search-text + /api/hybrid-search-text endpoints go live;
+# token comes from UB_EMBED_TOKEN env only. dim is probed from /dim
+# when unset; a configured dim disagreeing with the service fails boot.
+# [embed]
+# url = "http://127.0.0.1:7416"
+# dim = 384
+# timeout_ms = 5000
 # Realtime guards for small boxes: per-subscription snapshot doc cap
 # (over-budget subscribes 400, never silent drops), deliveries per
 # sub per second (overflow resyncs, never queues), shared poller
@@ -1301,6 +1331,7 @@ pub const RELOADABLE: &[&str] = &[
     "cluster_tailer",
     "engine",
     "cluster",
+    "embed",
     "auth",
     "audit_level",
     "limit_global",
@@ -1427,6 +1458,7 @@ pub fn config_snapshot(cfg: &UbConfig) -> serde_json::Value {
         "sync_peer": cfg.sync_peer,
         "cluster_tailer": tailer,
         "engine": serde_json::to_value(&cfg.engine).unwrap_or(serde_json::Value::Null),
+        "embed": serde_json::to_value(&cfg.embed).unwrap_or(serde_json::Value::Null),
         "cluster": serde_json::to_value(&cfg.cluster).unwrap_or(serde_json::Value::Null),
         "public_url": cfg.public_url,
         "limit_global": cfg.limit_global,
@@ -1560,6 +1592,28 @@ mod tests {
         let p = std::env::temp_dir().join(name);
         std::fs::write(&p, content).unwrap();
         p.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn embed_table_parses_into_resolved_config() {
+        let f = write_tmp(
+            "hakobackend_embed_test.toml",
+            "driver = \"hako\"\n[embed]\nurl = \"http://127.0.0.1:7416\"\ndim = 384\ntimeout_ms = 2500\n",
+        );
+        let mut a = args();
+        a.config = Some(f.clone());
+        let cfg = resolve(&a);
+        let emb = cfg.embed.clone().expect("[embed] must resolve");
+        assert_eq!(emb.url.as_deref(), Some("http://127.0.0.1:7416"));
+        assert_eq!(emb.dim, Some(384));
+        assert_eq!(emb.timeout_ms, Some(2500));
+        // Snapshot carries the section (no token exists to redact) and
+        // reload treats it as applied (client rebuilds on reload).
+        let snap = config_snapshot(&cfg);
+        assert_eq!(snap["embed"]["url"], serde_json::json!("http://127.0.0.1:7416"));
+        assert_eq!(snap["embed"]["dim"], serde_json::json!(384));
+        assert!(RELOADABLE.contains(&"embed"));
+        let _ = std::fs::remove_file(&f);
     }
 
     #[test]
