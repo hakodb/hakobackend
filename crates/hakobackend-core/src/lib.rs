@@ -284,6 +284,12 @@ impl QueryOptions {
     pub fn has_complex(&self) -> bool {
         !self.or_groups.is_empty() || !self.not_groups.is_empty() || !self.elem_match.is_empty()
     }
+    /// Any `match`/`match-prefix` filter present (#120): SQL drivers serve
+    /// these via the capped RAM-scan lane (dialect FTS tokenization differs
+    /// from engine word matching, so they never push down).
+    pub fn has_match(&self) -> bool {
+        self.filters.iter().any(|f| matches!(f.op, FilterOp::Match | FilterOp::MatchPrefix))
+    }
     /// Composite (tuple) cursor bound present (#104): any bound is an
     /// array matching a multi-field `order_by`. SQL drivers push scalar
     /// cursors into WHERE; tuple bounds ride the in-memory path.
@@ -1504,6 +1510,22 @@ pub struct IndexInfo {
 /// legacy path — like MAX_AGG_SCAN_DOCS bounds the legacy reduce.
 pub const MAX_VECTOR_SCAN_DOCS: u64 = 50_000;
 
+/// Cap for RAM-scan emulation lanes that cannot push down natively
+/// (`match`/`match-prefix` on SQL drivers, #120) — same policy family and
+/// scale as MAX_VECTOR_SCAN_DOCS: above the cap the lane rejects loudly
+/// (400) instead of scanning an unbounded collection into memory.
+pub const MAX_RAM_SCAN_DOCS: u64 = 50_000;
+
+/// Enforce MAX_RAM_SCAN_DOCS for a RAM-scan lane (#120): loud 400 above cap.
+pub fn check_ram_scan_cap(total: u64) -> Result<(), AppError> {
+    if total > MAX_RAM_SCAN_DOCS {
+        return Err(AppError::BadRequest(format!(
+            "collection too large for in-memory scan on this driver ({total} docs, cap {MAX_RAM_SCAN_DOCS}): use the hako driver for native word matching"
+        )));
+    }
+    Ok(())
+}
+
 /// Max KNN neighbors per request (bounds the rescore/sort work; RAG
 /// needs tens, not millions).
 pub const MAX_VECTOR_K: usize = 1000;
@@ -1793,6 +1815,16 @@ mod tests {
         // that arrive with hakodb 0.25.x (#85) stay unparseable for now.
         assert_eq!(FilterOp::parse("contains"), Some(FilterOp::Contains));
         assert_eq!(FilterOp::parse("matchPrefix"), Some(FilterOp::MatchPrefix));
+        // #120: has_match + RAM cap gate.
+        let mut q = QueryOptions::default();
+        assert!(!q.has_match());
+        q.filters.push(Filter { field: "body".into(), op: FilterOp::Match, value: serde_json::json!("x") });
+        assert!(q.has_match());
+        q.filters[0].op = FilterOp::Eq;
+        assert!(!q.has_match());
+        assert!(check_ram_scan_cap(0).is_ok());
+        assert!(check_ram_scan_cap(MAX_RAM_SCAN_DOCS).is_ok());
+        assert!(matches!(check_ram_scan_cap(MAX_RAM_SCAN_DOCS + 1), Err(AppError::BadRequest(_))));
         assert_eq!(FilterOp::parse("between"), Some(FilterOp::Between));
         assert!(FilterOp::parse("near").is_none(), "near stays a dedicated endpoint, not a filter op");
         // Full options JSON as sent by the old SDK.
