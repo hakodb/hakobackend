@@ -9,7 +9,8 @@
 # fields:<cond>,... — new-data conditionals (incoming/merged, no read):
 #   f=auth.attr (caller-attr equality), f=int:min..max (range),
 #   f=literal (int/float/bool/string equality). All must hold (AND).
-# Trailing " !field" strips fields from writes (anti-escalation, no read).
+# Trailing " !field" strips fields from the writer's delta
+# (anti-escalation): stored values survive merge/replace (#49).
 
 [identity]
 users_collection = "users"
