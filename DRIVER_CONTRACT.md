@@ -60,8 +60,15 @@ async fn conformance() {
 
 The suite covers: CRUD roundtrip, all 9 filter operators, order+limit, count,
 replace/merge semantics, delete-returns-prev, subscribe. **Fail = not yet
-registrable.** (`hakobackend-db-hako` marks its test `#[ignore]` because it needs a full
-HakoDB build — run on release builds, not on every edit.)
+registrable.**
+
+Honest status (2026-12-13, #115): `hakobackend-db-hako` marks its test
+`#[ignore]` because it needs a full HakoDB build — run on release builds, not
+on every edit. The sqlite suite runs in-process (`:memory:`) under `cargo test`.
+The postgres/mysql/rethinkdb suites need live servers and are `#[ignore]`d
+locally; Tier 2 support for postgres/mysql is contingent on those suites
+running in CI against service containers (tracked in #115) — until then they
+are supported-but-not-continuously-verified.
 
 ## 5. Standard query semantics (single source of truth)
 
@@ -97,16 +104,36 @@ them. SQL drivers push all six down natively.
 
 That is all. Handlers, policy, and realtime never know which driver is in use.
 
-## 7. Driver registry
+## 7. Driver registry & tiers (#115 decision, 2026-12-13)
 
-| Driver | Crate | Status | Watch | Transactions |
+Support is tiered. The full differentiator surface (native vector/graph/
+hybrid, soft-delete+restore, socket sync, native aggregation, explain) is
+**Tier 1 only**. Lower tiers promise the core contract (CRUD, query
+semantics §5, transactions where claimed, count, indexes per capability
+flags) and reject Tier-1-only surface explicitly (501/400), never silently.
+
+- **Tier 1 — flagship:** `hako`, `hakocluster`. Full contract; all feature
+  investment lands here first.
+- **Tier 2 — supported (core):** `sqlite` (zero-setup dev driver; conformance
+  runs in-process), `postgres`, `mysql` ("bring your existing DB": real
+  transactions, native count, composite/unique/named indexes). Vector
+  search is the capped exact-scan emulation (≤50k docs), `match` is the
+  capped RAM-scan emulation (#120) — no ANN/graph/hybrid investment.
+  postgres/mysql Tier 2 status is contingent on live-DB conformance running
+  in CI (#115); without it they are best-effort.
+- **Tier 3 — deprecated:** `rethinkdb`. No composite/unique/FTS indexes,
+  emulated non-atomic transactions, separate ReQL implementation to
+  maintain. Marked deprecated here; removal at the next breaking release
+  unless a user objects. Bug fixes of convenience only.
+
+| Driver | Crate | Tier | Watch | Transactions |
 |---|---|---|---|---|
-| `hako` | `hakobackend-db-hako` | ✅ default (embedded, zero-setup) | yes | yes |
-| `hakocluster` | `hakobackend-db-hakocluster` | ✅ in-process N-instance dispatcher over Hako dirs (see below) | yes (via writer) | yes (via writer) |
-| `postgres` | `hakobackend-db-postgres` | ✅ via sqlx (pool, JSONB) | polling | yes |
-| `sqlite` | `hakobackend-db-sqlite` | ✅ via sqlx (file/`:memory:`, FTS5) | polling | yes |
-| `mysql` | `hakobackend-db-mysql` | ✅ via sqlx (pool, JSON, generated FTS) | polling | yes |
-| `rethinkdb` | `hakobackend-db-rethinkdb` | ✅ live-verified vs 2.4.3 (conformance + index suites; see RETHINKDB_SPIKE.md) | changefeed push (dedicated session per table) | emulated (validate+apply+rollback; see driver notes) |
+| `hako` | `hakobackend-db-hako` | 1 (default, embedded) | yes | yes |
+| `hakocluster` | `hakobackend-db-hakocluster` | 1 (N-instance dispatcher, see below) | yes (via writer) | yes (via writer) |
+| `sqlite` | `hakobackend-db-sqlite` | 2 (via sqlx, file/`:memory:`) | polling | yes |
+| `postgres` | `hakobackend-db-postgres` | 2 (via sqlx, pool, JSONB; live-CI contingent) | polling | yes |
+| `mysql` | `hakobackend-db-mysql` | 2 (via sqlx, pool, JSON; live-CI contingent) | polling | yes |
+| `rethinkdb` | `hakobackend-db-rethinkdb` | 3 deprecated (#115) | changefeed push (dedicated session per table) | emulated (validate+apply+rollback; not atomic under concurrent conflicting writes) |
 | `mongodb` | `hakobackend-db-mongo` | 🔜 next phase (official `mongodb` crate, async) | change stream | yes |
 
 ### `hakocluster` driver notes

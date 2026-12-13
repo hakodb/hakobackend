@@ -742,7 +742,7 @@ async fn open_driver(
                 "postgres" => PgDb::open(path).await.map(|db| Arc::new(TtlDb::new(db)) as Arc<dyn Database>).map_err(|e| e.to_string())?,
                 "sqlite" => SqliteDb::open(path).await.map(|db| Arc::new(TtlDb::new(db)) as Arc<dyn Database>).map_err(|e| e.to_string())?,
                 "mysql" => MysqlDb::open(path).await.map(|db| Arc::new(TtlDb::new(db)) as Arc<dyn Database>).map_err(|e| e.to_string())?,
-                // Spike: compiles + maps the trait; live conformance pending a server.
+                // Tier 3 deprecated (#115): compiles + maps the trait; conformance suite #[ignore]d.
                 "rethinkdb" => RethinkDb::open(path).await.map(|db| Arc::new(TtlDb::new(db)) as Arc<dyn Database>).map_err(|e| e.to_string())?,
                 _ => unreachable!("outer match guards driver names"),
             }
@@ -1551,15 +1551,18 @@ fn open_auth_result(
     let local = has_local_issuer
         .then(|| LocalAuth::build(db.clone(), identity))
         .transpose()?;
-    // Issue #44 (cont.): user-doc attrs are minted only by the local
-    // issuer (attrs_of at login/refresh). External/verifier-only providers
-    // never mint them, so claim:/fields: rules on attrs silently deny
-    // there. Loud at boot AND reload (this fn serves both) instead of silent.
+    // Issue #44 (cont.): without the local issuer, allowlisted user-doc
+    // attrs are NOT minted into tokens. External identities can still get
+    // them via server-side enrichment (user doc keyed by namespaced uid,
+    // pre-created by the operator) or via IdP custom claims — but with
+    // neither in place, claim:/fields: rules on attrs silently deny.
+    // Loud at boot AND reload (this fn serves both) instead of silent.
     if !attrs_without_issuer.is_empty() {
         eprintln!(
             "[ub] WARNING: [identity].attrs is set ({attrs_without_issuer:?}) but the auth chain has no local issuer — \
-             external providers never mint user-doc attrs, so claim:/fields: rules on them will \
-             silently deny. Mint roles as JWT custom claims instead, or add the local provider."
+             attrs reach external identities only via pre-created user docs (enrichment) or IdP custom claims; \
+             with neither, claim:/fields: rules on them will silently deny. Add the local provider, \
+             pre-create user docs under namespaced uids, or mint roles as JWT custom claims."
         );
     }
     if let (Some(d), Some(l)) = (custom.as_ref().and_then(|c| c.dpop.as_deref()), &local) {

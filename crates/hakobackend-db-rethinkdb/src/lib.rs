@@ -1,4 +1,5 @@
-//! RethinkDB addon driver (SPIKE): [`RethinkDb`] implements
+//! RethinkDB addon driver (Tier 3, **deprecated** per #115 — removal at the
+//! next breaking release unless a user objects): [`RethinkDb`] implements
 //! [`hakobackend_core::Database`] over [`unreql`] (ReQL).
 //!
 //! Design (mirrors the sqlite addon, ReQL edition):
@@ -17,17 +18,16 @@
 //!   (exact, like sqlite); the server already pre-merges, so the extend
 //!   is idempotent.
 //! - watch is a real push feed (`table.changes()` → broadcast).
-//! - NO multi-doc transactions exist in RethinkDB: `run_transaction`
-//!   stays at the trait default (clear reject) and
-//!   `supports_transactions` is false — `/api/batch` + `/api/transaction`
-//!   400 on this driver by design.
+//! - multi-doc transactions are EMULATED (validate-all → sequential apply →
+//!   best-effort inverse rollback): atomic except under concurrent
+//!   conflicting writes. `supports_transactions` is true on that basis.
 //! - secondary indexes are never unique in RethinkDB: `unique: true` is
 //!   rejected clearly; field maps live in `__ub_indexes` (server
 //!   `index_list` is names-only).
 //!
-//! Live verification against a real server is PENDING (no server in this
-//! environment): the crate compiles, pure logic is unit-tested, and the
-//! shared conformance suite is wired `#[ignore]` like hako's.
+//! The shared conformance suite is wired `#[ignore]` (needs a live server
+//! via `RDB_DSN`); as a deprecated Tier 3 driver it is excluded from the
+//! live-CI precondition that Tier 2 carries (#115).
 
 use std::collections::HashMap;
 

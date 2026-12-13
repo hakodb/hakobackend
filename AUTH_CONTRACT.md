@@ -130,3 +130,41 @@ without email auto-merge.
 Two `__Host-` cookies (HttpOnly+Secure+SameSite=Strict, Path=/). Documented
 tradeoff: stateless access JWT (logout revokes refresh; access lives out
 its TTL) — hence short TTL + refresh rotation + reuse detection.
+
+## 8. Multi-provider decisions (ADR, #114 — 2026-12-13)
+
+Simultaneous multi-provider deployments (`chain:github,firebase,oidc,local`
+and equivalents) are supported. The verifier chain is genuinely
+multi-provider: ordered, first-valid-token wins, uids namespaced per
+provider, rebuilt live on reload. Decisions on the known gaps:
+
+- **Chain order = trust order.** A token shape accepted by two providers
+  resolves by chain position. Each verifier already validates its own
+  iss/aud/JWKS from env; overlapping acceptance is an operator
+  misconfiguration, not ambiguity the server can resolve for you.
+- **No auto-provisioning.** External-provider attrs come from (a) IdP
+  claims passed through in `extra`, and/or (b) server-side enrichment from
+  the user doc keyed by namespaced uid (`[identity].users_collection`,
+  allowlisted `[identity].attrs`, 60 s TTL; docs are pre-created by the
+  operator/app — enrichment never creates them). `local`-issued tokens
+  mint allowlisted attrs at login/refresh instead. Absent attrs fail
+  closed in `claim:`/`fields:auth.*` rules by design.
+- **No account linking / no email auto-merge.** The same human via two
+  providers is two namespaced identities (`github:123` ≠ `local:abc`).
+  `login_external` explicitly refuses to merge by email (provider emails
+  are not uniformly verified; silent linking is an account-takeover
+  vector). If linking is ever needed it must be explicit — performed
+  while authenticated as the target account — never inferred.
+- **Claim mapping is global and `custom.toml`-only (today).** One
+  `[mapping]` (`uid_field`/`email_field`, string fields of `extra`)
+  applies chain-wide; named built-in chains (`chain:a,b`) use defaults.
+  Built-in providers hardcode their native extraction (firebase/oidc
+  `sub`, github numeric `id`) and do not read the mapping. Per-provider
+  mapping is a deferred P1 aimed at nonstandard OIDC IdPs.
+- **Uid namespacing is idempotent (#119).** A uid already carrying a
+  provider prefix is kept verbatim — required for OAuth-provisioned
+  local tokens whose `sub` is the namespaced doc id (`github:7`), so the
+  identity is stable across callback, refresh, and later requests.
+- **DPoP is `local`-only by design.** External bearers cannot be
+  sender-constrained server-side after issuance; non-local tokens pass
+  the DPoP check unaffected.

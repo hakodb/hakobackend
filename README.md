@@ -22,6 +22,8 @@ crates/
   hakobackend-db-postgres/  PostgreSQL addon via sqlx (pool, JSONB, GIN FTS)
   hakobackend-db-sqlite/    SQLite addon via sqlx (file/:memory:, FTS5)
   hakobackend-db-mysql/     MySQL/MariaDB addon via sqlx (pool, JSON, generated FTS)
+  hakobackend-db-hakocluster/  N-instance HakoDB dispatcher (Tier 1)
+  hakobackend-db-rethinkdb/ RethinkDB addon (Tier 3, deprecated — see DRIVER_CONTRACT.md §7)
   hakobackend-policy/     user-owned policy.toml + [identity] (hot-reload)
   hakobackend-auth-core/  --auth resolution: chain + custom.toml mapping + role union
   hakobackend-auth-local/ BFF issuer (dual-token, DPoP, argon2)
