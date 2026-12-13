@@ -358,8 +358,10 @@ fn push_filter(sql: &mut String, f: &Filter, params: &mut Vec<P>) -> Result<(), 
             sql.push_str(&format!("(typeof({col}) = 'text' AND {col} GLOB ?)"));
             params.push(P::T(like_to_glob(p)));
         }
-        // Word-match tokenization (FTS5) differs from the engine's
-        // lowercase whitespace split — refuse loudly, never approximate.
+        // Word-match tokenization differs (dialect FTS token rules)
+        // from the engine's lowercase whitespace split — refuse loudly.
+        // list/count divert match queries to the capped RAM lane (#120)
+        // before build_where; this stays as defense for any other caller.
         FilterOp::Match | FilterOp::MatchPrefix => {
             return Err(AppError::BadRequest(
                 "match/match-prefix need the hako driver (native word matching); sqlite FTS tokenization differs".into(),
@@ -713,7 +715,15 @@ impl Database for SqliteDb {
     async fn list(&self, collection: &str, q: &QueryOptions) -> Result<Vec<Doc>, AppError> {
         // Complex shape (#104): or/not/elemMatch + composite cursors ride
         // conformance filtering (SQL bounds are single-field only).
-        if q.has_complex() || q.has_composite_cursor() {
+        // match/match-prefix (#120): dialect FTS tokenization differs from
+        // engine word matching, so they ride the same conformance lane —
+        // but behind a hard cap: above MAX_RAM_SCAN_DOCS the scan rejects
+        // loudly instead of fetch-all-ing an unbounded collection.
+        if q.has_complex() || q.has_composite_cursor() || q.has_match() {
+            if q.has_match() {
+                let total = self.count(collection, &QueryOptions::default()).await?;
+                hakobackend_core::check_ram_scan_cap(total)?;
+            }
             let all = self.list(collection, &QueryOptions::default()).await?;
             let docs: Vec<Doc> = all.into_iter().filter(|d| hakobackend_core::conformance::doc_matches_options(d, q)).collect();
             return Ok(hakobackend_core::conformance::sort_and_limit(docs, q));
@@ -852,6 +862,14 @@ impl Database for SqliteDb {
 
 
     async fn count(&self, collection: &str, q: &QueryOptions) -> Result<u64, AppError> {
+        // match/match-prefix (#120): no dialect pushdown — count via the
+        // capped RAM-scan lane (list re-checks the cap; total pre-check
+        // here keeps the error identical when called directly).
+        if q.has_match() {
+            let total = self.count(collection, &QueryOptions::default()).await?;
+            hakobackend_core::check_ram_scan_cap(total)?;
+            return Ok(self.list(collection, q).await?.len() as u64);
+        }
         let table = hakobackend_core::flat_table_name(collection);
         self.ensure_table(&table).await?;
         let (where_, params) = build_where(collection, q)?;
@@ -1159,6 +1177,32 @@ mod tests {
         q.order_by.push(OrderBy { field: "id".into(), direction: Direction::Asc });
         let ids: Vec<_> = db.list("t", &q).await.unwrap().into_iter().map(|d| d.id).collect();
         assert_eq!(ids, vec!["a", "b", "c"], "order by id follows id order");
+    }
+
+    /// #120: plain match/match-prefix serve via the capped RAM lane on
+    /// sqlite (previously a hard 400, while match+complex shapes worked).
+    #[tokio::test]
+    async fn match_plain_query_uses_capped_ram_lane() {
+        use hakobackend_core::{Database as _, QueryOptions};
+        let db = SqliteDb::open(":memory:").await.unwrap();
+        let doc = |id: &str, body: &str| hakobackend_core::Doc {
+            id: id.into(),
+            data: [("body".to_string(), serde_json::json!(body))].into_iter().collect(),
+        };
+        db.set("posts", "d1", doc("d1", "the quick brown fox"), false).await.unwrap();
+        db.set("posts", "d2", doc("d2", "lazy dog sleeps"), false).await.unwrap();
+        db.set("posts", "d3", doc("d3", "QUICK hare runs"), false).await.unwrap();
+        let mut q = QueryOptions::default();
+        q.filters.push(filter("body", hakobackend_core::FilterOp::Match, serde_json::json!("quick")));
+        let mut ids: Vec<_> = db.list("posts", &q).await.unwrap().into_iter().map(|d| d.id).collect();
+        ids.sort();
+        assert_eq!(ids, vec!["d1", "d3"], "plain match: whole-word, case-insensitive");
+        assert_eq!(db.count("posts", &q).await.unwrap(), 2, "count rides the same lane");
+        let mut q2 = QueryOptions::default();
+        q2.filters.push(filter("body", hakobackend_core::FilterOp::MatchPrefix, serde_json::json!("qui")));
+        let mut ids2: Vec<_> = db.list("posts", &q2).await.unwrap().into_iter().map(|d| d.id).collect();
+        ids2.sort();
+        assert_eq!(ids2, vec!["d1", "d3"], "plain match-prefix");
     }
 
     /// Full conformance needs live sqlite (file/:memory:) — runs without a server.

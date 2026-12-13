@@ -301,8 +301,10 @@ fn push_filter(sql: &mut String, f: &Filter, params: &mut Vec<String>) -> Result
             ));
             params.push(p.to_string());
         }
-        // Word-match tokenization (FULLTEXT) differs from the engine's
-        // lowercase whitespace split — refuse loudly, never approximate.
+        // Word-match tokenization differs (dialect FTS token rules)
+        // from the engine's lowercase whitespace split — refuse loudly.
+        // list/count divert match queries to the capped RAM lane (#120)
+        // before build_where; this stays as defense for any other caller.
         FilterOp::Match | FilterOp::MatchPrefix => {
             return Err(AppError::BadRequest(
                 "match/match-prefix need the hako driver (native word matching); mysql FULLTEXT tokenization differs".into(),
@@ -646,7 +648,15 @@ impl Database for MysqlDb {
     async fn list(&self, collection: &str, q: &QueryOptions) -> Result<Vec<Doc>, AppError> {
         // Complex shape (#104): or/not/elemMatch + composite cursors ride
         // conformance filtering (SQL bounds are single-field only).
-        if q.has_complex() || q.has_composite_cursor() {
+        // match/match-prefix (#120): dialect FTS tokenization differs from
+        // engine word matching, so they ride the same conformance lane —
+        // but behind a hard cap: above MAX_RAM_SCAN_DOCS the scan rejects
+        // loudly instead of fetch-all-ing an unbounded collection.
+        if q.has_complex() || q.has_composite_cursor() || q.has_match() {
+            if q.has_match() {
+                let total = self.count(collection, &QueryOptions::default()).await?;
+                hakobackend_core::check_ram_scan_cap(total)?;
+            }
             let all = self.list(collection, &QueryOptions::default()).await?;
             let docs: Vec<Doc> = all.into_iter().filter(|d| hakobackend_core::conformance::doc_matches_options(d, q)).collect();
             return Ok(hakobackend_core::conformance::sort_and_limit(docs, q));
@@ -783,6 +793,14 @@ impl Database for MysqlDb {
     }
 
     async fn count(&self, collection: &str, q: &QueryOptions) -> Result<u64, AppError> {
+        // match/match-prefix (#120): no dialect pushdown — count via the
+        // capped RAM-scan lane (list re-checks the cap; total pre-check
+        // here keeps the error identical when called directly).
+        if q.has_match() {
+            let total = self.count(collection, &QueryOptions::default()).await?;
+            hakobackend_core::check_ram_scan_cap(total)?;
+            return Ok(self.list(collection, q).await?.len() as u64);
+        }
         let table = hakobackend_core::flat_table_name(collection);
         self.ensure_table(&table).await?;
         let (where_, params) = build_where(collection, q)?;

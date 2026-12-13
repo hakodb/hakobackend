@@ -84,8 +84,10 @@ array-contains-any in`) + word aliases + cursors (`startAt/startAfter/endAt/endB
 `contains`, `starts-with`, `not-in`, `array-all-eq` — engine semantics live
 in `conformance::filter_matches`. Drivers that cannot push an op down
 faithfully must reject it loudly (400), never approximate: SQL drivers
-implement the text ops natively and refuse `match`/`match-prefix`
-(FTS tokenization differs from the engine's whitespace split).
+implement the text ops natively; `match`/`match-prefix` cannot push
+down (dialect FTS tokenization differs from the engine's whitespace
+split) and are served by a **capped** in-memory scan instead (#120,
+≤ `MAX_RAM_SCAN_DOCS`, loud 400 above the cap).
 Absent-field rule (#85): missing field fails every value op (`Ne`
 included); present `null` compares as a value. Pushdowns must not
 reintroduce `OR IS NULL` shortcuts for `Ne`/`NotIn`.

@@ -174,9 +174,10 @@ sort direction ignored (legacy parity); missing field + cursor = dropped.
 HakoDB word/text operators are contract as of #84: `match` (whole-word,
 case-insensitive), `match-prefix`, `contains` / `starts-with`
 (case-sensitive), `not-in` (engine non-array quirk included), and
-`array-all-eq`. SQL drivers push down the text ops exactly and reject
-`match`/`match-prefix` loudly (400 — FTS tokenization differs); the hako
-driver serves them natively (FTS index accelerates `match`).
+`array-all-eq`. SQL drivers push down the text ops exactly; `match`/
+`match-prefix` are served by a capped in-memory scan (≤50k docs, loud
+400 above — FTS tokenization differs from engine word matching, #120);
+the hako driver serves them natively (FTS index accelerates `match`).
 **Absent-field rule (#85, engine 0.25 unified-match):** a missing field
 fails *every* value operator — `Ne`/`NotIn` included (previously true);
 a present `null` is a value and compares normally.
