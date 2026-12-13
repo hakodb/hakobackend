@@ -11,7 +11,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::{agg_number, AppError, Capabilities, Change, Database, Doc, Filter, FilterOp, HybridDoc, IndexInfo, IndexSpec, PagerankRow, PathHit, QueryOptions, RawDoc, RestoreRecord, ScoredDoc, TraverseDirection, VectorIndexSpec, VectorMetric};
+use super::{agg_number, AppError, Capabilities, Change, Database, Doc, Filter, FilterOp, HybridDoc, IndexInfo, IndexSpec, PagerankRow, PathHit, QueryOptions, RawDoc, RestoreRecord, ScoredDoc, TraverseDirection, TraverseOptions, VectorIndexSpec, VectorMetric};
 
 /// Expiry field: microsecond epoch. Values that are not positive integers
 /// are ignored (doc stays immortal) — fail-open on malformed stamps.
@@ -259,10 +259,11 @@ impl<D: Database + Send + Sync> Database for TtlDb<D> {
         weight_field: Option<&str>,
         max_depth: usize,
         k: usize,
+        opts: &TraverseOptions,
     ) -> Result<Vec<PathHit>, AppError> {
         Ok(self
             .inner
-            .traverse_search(collection, doc_id, direction, edge, via_edge, weight_field, max_depth, k)
+            .traverse_search(collection, doc_id, direction, edge, via_edge, weight_field, max_depth, k, opts)
             .await?
             .into_iter()
             .filter(|h| !is_expired(&h.doc))
@@ -331,6 +332,50 @@ impl<D: Database + Send + Sync> Database for TtlDb<D> {
             .into_iter()
             .filter(|h| !is_expired(&h.doc))
             .collect())
+    }
+    async fn simple_paths(
+        &self,
+        collection: &str,
+        doc_id: &str,
+        direction: TraverseDirection,
+        edge: Option<&str>,
+        via_edge: Option<&str>,
+        weight_field: Option<&str>,
+        max_depth: usize,
+        k: usize,
+        opts: &TraverseOptions,
+    ) -> Result<Vec<PathHit>, AppError> {
+        Ok(self
+            .inner
+            .simple_paths(collection, doc_id, direction, edge, via_edge, weight_field, max_depth, k, opts)
+            .await?
+            .into_iter()
+            .filter(|h| !is_expired(&h.doc))
+            .collect())
+    }
+    async fn graph_analysis(
+        &self,
+        collection: &str,
+        analysis: &str,
+        direction: TraverseDirection,
+        edge: Option<&str>,
+        via_edge: Option<&str>,
+        weight_field: Option<&str>,
+        opts: &TraverseOptions,
+    ) -> Result<serde_json::Value, AppError> {
+        self.inner.graph_analysis(collection, analysis, direction, edge, via_edge, weight_field, opts).await
+    }
+    async fn subgraph_projected(
+        &self,
+        collection: &str,
+        seed_id: &str,
+        direction: TraverseDirection,
+        edge: Option<&str>,
+        via_edge: Option<&str>,
+        max_depth: usize,
+        fields: Option<Vec<String>>,
+    ) -> Result<serde_json::Value, AppError> {
+        self.inner.subgraph_projected(collection, seed_id, direction, edge, via_edge, max_depth, fields).await
     }
     // #87 filtered lane (see PR #93): forwards native, expiry-filtered hits.
     #[allow(clippy::too_many_arguments)]
@@ -534,12 +579,12 @@ mod tests {
         }
         async fn traverse_search(
             &self, _c: &str, _id: &str, _d: TraverseDirection, _e: Option<&str>,
-            _v: Option<&str>, _w: Option<&str>, _depth: usize, _k: usize,
+            _v: Option<&str>, _w: Option<&str>, _depth: usize, _k: usize, _o: &TraverseOptions,
         ) -> Result<Vec<PathHit>, AppError> {
             let past = now_micros() - 1_000_000;
             Ok(vec![
-                PathHit { collection: "c".into(), id: "dead".into(), depth: 1, cost: 1.0, doc: doc("dead", Some(past)) },
-                PathHit { collection: "c".into(), id: "live".into(), depth: 1, cost: 1.0, doc: doc("live", None) },
+                PathHit { collection: "c".into(), id: "dead".into(), depth: 1, cost: 1.0, doc: doc("dead", Some(past)), path: vec![], via: vec![] },
+                PathHit { collection: "c".into(), id: "live".into(), depth: 1, cost: 1.0, doc: doc("live", None), path: vec![], via: vec![] },
             ])
         }
     }
@@ -558,7 +603,7 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, "live");
         let hits = db
-            .traverse_search("pts", "a", TraverseDirection::Outgoing, None, None, None, 10, 100)
+            .traverse_search("pts", "a", TraverseDirection::Outgoing, None, None, None, 10, 100, &TraverseOptions::default())
             .await
             .unwrap();
         assert_eq!(hits.len(), 1);

@@ -385,26 +385,44 @@ impl HakoDb {
         direction: hakobackend_core::TraverseDirection,
         edge: Option<&str>,
         via_edge: Option<&str>,
+        weight_field: Option<&str>,
         max_depth: usize,
+        limit: usize,
+        opts: &hakobackend_core::TraverseOptions,
     ) -> Result<hakodb::index::traverse::TraverseSpec, AppError> {
         let dir = match direction {
             hakobackend_core::TraverseDirection::Outgoing => hakodb::index::traverse::TraverseDir::Outgoing,
             hakobackend_core::TraverseDirection::Incoming => hakodb::index::traverse::TraverseDir::Incoming,
             hakobackend_core::TraverseDirection::Both => hakodb::index::traverse::TraverseDir::Both,
         };
+        let pred = |p: &Option<(String, serde_json::Value)>| {
+            p.as_ref().map(|(f, v)| (f.clone(), json_to_value(v)))
+        };
         Ok(hakodb::index::traverse::TraverseSpec {
             direction: dir,
             edge_field: edge.map(str::to_string),
             max_depth,
-            limit: hakobackend_core::MAX_TRAVERSE_K,
+            limit,
             via_edge: via_edge.map(str::to_string),
-            weight_field: None,
-            node_match: None,
-            edge_type: None,
-            edge_match: None,
-            include_path: false,
-            include_via: false,
+            weight_field: weight_field.map(str::to_string),
+            node_match: pred(&opts.node_match),
+            edge_type: pred(&opts.edge_type),
+            edge_match: pred(&opts.edge_match),
+            include_path: opts.include_path,
+            include_via: opts.include_via,
         })
+    }
+
+    fn to_path_hit(h: hakodb::engine::TraverseHit) -> hakobackend_core::PathHit {
+        hakobackend_core::PathHit {
+            collection: h.collection.clone(),
+            id: h.id.clone(),
+            depth: h.depth as u64,
+            cost: h.cost,
+            doc: Self::to_doc(h.id.clone(), h.doc),
+            path: h.path.iter().map(|(c, i)| format!("{c}/{i}")).collect(),
+            via: h.via.clone(),
+        }
     }
 
     fn to_doc(id: String, hako: hakodb::document::hako_doc::HakoDoc) -> Doc {        // HakoDoc::to_json() -> serde_json::Value::Object; take its map directly.
@@ -1479,27 +1497,9 @@ impl Database for HakoDb {
         weight_field: Option<&str>,
         max_depth: usize,
         k: usize,
+        opts: &hakobackend_core::TraverseOptions,
     ) -> Result<Vec<hakobackend_core::PathHit>, AppError> {
-        let dir = match direction {
-            hakobackend_core::TraverseDirection::Outgoing => hakodb::index::traverse::TraverseDir::Outgoing,
-            hakobackend_core::TraverseDirection::Incoming => hakodb::index::traverse::TraverseDir::Incoming,
-            hakobackend_core::TraverseDirection::Both => hakodb::index::traverse::TraverseDir::Both,
-        };
-        let spec = hakodb::index::traverse::TraverseSpec {
-            direction: dir,
-            edge_field: edge.map(str::to_string),
-            max_depth,
-            limit: k,
-            via_edge: via_edge.map(str::to_string),
-            weight_field: weight_field.map(str::to_string),
-            // G1/F-1 additions (#168/#156): keep the v0.17 behavior — no
-            // route projections, no edge predicates, no filtered travel.
-            node_match: None,
-            edge_type: None,
-            edge_match: None,
-            include_path: false,
-            include_via: false,
-        };
+        let spec = Self::graph_spec(direction, edge, via_edge, weight_field, max_depth, k, opts)?;
         let db = self.inner.clone();
         let (c, i) = (collection.to_string(), doc_id.to_string());
         tokio::task::spawn_blocking(move || {
@@ -1513,16 +1513,7 @@ impl Database for HakoDb {
                     AppError::Internal(m)
                 }
             })?;
-            Ok::<_, AppError>(rows
-                .into_iter()
-                .map(|h| hakobackend_core::PathHit {
-                    collection: h.collection.clone(),
-                    id: h.id.clone(),
-                    depth: h.depth as u64,
-                    cost: h.cost,
-                    doc: Self::to_doc(h.id, h.doc),
-                })
-                .collect())
+            Ok::<_, AppError>(rows.into_iter().map(Self::to_path_hit).collect())
         })
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?
@@ -1784,7 +1775,7 @@ impl Database for HakoDb {
         damping: f64,
         top: usize,
     ) -> Result<Vec<hakobackend_core::PagerankRow>, AppError> {
-        let spec = Self::graph_spec(direction, edge, via_edge, hakobackend_core::MAX_TRAVERSE_DEPTH)?;
+        let spec = Self::graph_spec(direction, edge, via_edge, None, hakobackend_core::MAX_TRAVERSE_DEPTH, hakobackend_core::MAX_TRAVERSE_K, &hakobackend_core::TraverseOptions::default())?;
         // "col/id" seeds, like the FFI's seeds_json entries.
         let seed_nodes: Vec<(String, String)> = seeds
             .iter()
@@ -1815,12 +1806,115 @@ impl Database for HakoDb {
         via_edge: Option<&str>,
         max_depth: usize,
     ) -> Result<serde_json::Value, AppError> {
-        let spec = Self::graph_spec(direction, edge, via_edge, max_depth)?;
+        let spec = Self::graph_spec(direction, edge, via_edge, None, max_depth, hakobackend_core::MAX_TRAVERSE_K, &hakobackend_core::TraverseOptions::default())?;
         let db = self.inner.clone();
         let (c, s) = (collection.to_string(), seed_id.to_string());
         tokio::task::spawn_blocking(move || {
             let json = db.subgraph_json(&c, &s, &spec).map_err(|e| AppError::Internal(e.to_string()))?;
             serde_json::from_str(&json).map_err(|e| AppError::Internal(e.to_string()))
+        })
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?
+    }
+
+    async fn subgraph_projected(
+        &self,
+        collection: &str,
+        seed_id: &str,
+        direction: hakobackend_core::TraverseDirection,
+        edge: Option<&str>,
+        via_edge: Option<&str>,
+        max_depth: usize,
+        fields: Option<Vec<String>>,
+    ) -> Result<serde_json::Value, AppError> {
+        let spec = Self::graph_spec(direction, edge, via_edge, None, max_depth, hakobackend_core::MAX_TRAVERSE_K, &hakobackend_core::TraverseOptions::default())?;
+        let db = self.inner.clone();
+        let (c, s) = (collection.to_string(), seed_id.to_string());
+        tokio::task::spawn_blocking(move || {
+            let json = db
+                .subgraph_json_projected(&c, &s, &spec, fields.as_deref())
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            serde_json::from_str(&json).map_err(|e| AppError::Internal(e.to_string()))
+        })
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?
+    }
+
+    async fn simple_paths(
+        &self,
+        collection: &str,
+        doc_id: &str,
+        direction: hakobackend_core::TraverseDirection,
+        edge: Option<&str>,
+        via_edge: Option<&str>,
+        weight_field: Option<&str>,
+        max_depth: usize,
+        k: usize,
+        opts: &hakobackend_core::TraverseOptions,
+    ) -> Result<Vec<hakobackend_core::PathHit>, AppError> {
+        let spec = Self::graph_spec(direction, edge, via_edge, weight_field, max_depth, k, opts)?;
+        let db = self.inner.clone();
+        let (c, i) = (collection.to_string(), doc_id.to_string());
+        tokio::task::spawn_blocking(move || {
+            let rows = db.find_simple_paths(&c, &i, &spec).map_err(|e| {
+                let m = e.to_string();
+                if m.contains("traverse") || m.contains("create_traverse_index") {
+                    AppError::BadRequest(m)
+                } else {
+                    AppError::Internal(m)
+                }
+            })?;
+            Ok::<_, AppError>(rows.into_iter().map(Self::to_path_hit).collect())
+        })
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?
+    }
+
+    async fn graph_analysis(
+        &self,
+        collection: &str,
+        analysis: &str,
+        direction: hakobackend_core::TraverseDirection,
+        edge: Option<&str>,
+        via_edge: Option<&str>,
+        weight_field: Option<&str>,
+        opts: &hakobackend_core::TraverseOptions,
+    ) -> Result<serde_json::Value, AppError> {
+        let spec = Self::graph_spec(direction, edge, via_edge, weight_field, hakobackend_core::MAX_TRAVERSE_DEPTH, hakobackend_core::MAX_TRAVERSE_K, opts)?;
+        let db = self.inner.clone();
+        let (c, a) = (collection.to_string(), analysis.to_string());
+        tokio::task::spawn_blocking(move || {
+            let nodes = |rows: Vec<Vec<(String, String)>>| -> Vec<Vec<String>> {
+                rows.into_iter()
+                    .map(|comp| comp.into_iter().map(|(cc, id)| format!("{cc}/{id}")).collect())
+                    .collect()
+            };
+            let out: serde_json::Value = match a.as_str() {
+                "components" => serde_json::json!({ "components": nodes(db.graph_components(&c, &spec).map_err(|e| AppError::Internal(e.to_string()))?) }),
+                "communities" => serde_json::json!({ "communities": nodes(db.graph_communities(&c, &spec).map_err(|e| AppError::Internal(e.to_string()))?) }),
+                "cycle" => {
+                    let cyc = db.graph_find_cycle(&c, &spec).map_err(|e| AppError::Internal(e.to_string()))?;
+                    serde_json::json!({ "cycle": cyc.map(|path| path.into_iter().map(|(cc, id)| format!("{cc}/{id}")).collect::<Vec<_>>()) })
+                }
+                "topo_sort" | "topo" => {
+                    let ord = db.graph_topo_sort(&c, &spec).map_err(|e| AppError::Internal(e.to_string()))?;
+                    serde_json::json!({ "order": ord.map(|path| path.into_iter().map(|(cc, id)| format!("{cc}/{id}")).collect::<Vec<_>>()) })
+                }
+                "degree" => {
+                    let rows = db.graph_degree_centrality(&c, &spec).map_err(|e| AppError::Internal(e.to_string()))?;
+                    serde_json::json!({
+                        "degree": rows.into_iter().map(|((cc, id), in_d, out_d)| {
+                            serde_json::json!({ "node": format!("{cc}/{id}"), "in": in_d, "out": out_d })
+                        }).collect::<Vec<_>>()
+                    })
+                }
+                other => {
+                    return Err(AppError::BadRequest(format!(
+                        "unknown graph analysis '{other}' (components|cycle|topo_sort|degree|communities)"
+                    )));
+                }
+            };
+            Ok(out)
         })
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?
@@ -2467,7 +2561,7 @@ mod tests {
             .await
             .unwrap();
         let hits = db
-            .traverse_search("g", "a", TraverseDirection::Outgoing, None, None, None, 10, 100)
+            .traverse_search("g", "a", TraverseDirection::Outgoing, None, None, None, 10, 100, &hakobackend_core::TraverseOptions::default())
             .await
             .unwrap();
         assert_eq!(hits.len(), 2);
@@ -2477,7 +2571,7 @@ mod tests {
         assert_eq!(hits[1].depth, 2);
         assert_eq!(hits[1].collection, "g");
         // Untracked incoming is a loud 400.
-        let bad = db.traverse_search("u", "x", TraverseDirection::Incoming, None, None, None, 5, 10).await;
+        let bad = db.traverse_search("u", "x", TraverseDirection::Incoming, None, None, None, 5, 10, &hakobackend_core::TraverseOptions::default()).await;
         assert!(matches!(bad, Err(hakobackend_core::AppError::BadRequest(_))));
         // Weighted via edge docs: a -1-> b -1-> c plus a -10-> c.
         db.create_edge_index("rel").await.unwrap();
@@ -2503,7 +2597,7 @@ mod tests {
             .await
             .unwrap();
         let hits = db
-            .traverse_search("n", "a", TraverseDirection::Outgoing, None, Some("rel"), Some("w"), 10, 100)
+            .traverse_search("n", "a", TraverseDirection::Outgoing, None, Some("rel"), Some("w"), 10, 100, &hakobackend_core::TraverseOptions::default())
             .await
             .unwrap();
         assert_eq!(hits.len(), 2);
@@ -2847,6 +2941,73 @@ mod tests {
         let db = HakoDb::open_with(dir.to_string_lossy().as_ref(), Some(&knobs)).unwrap();
         db.set("t", "a", hakobackend_core::Doc { id: "a".into(), data: Default::default() }, false).await.unwrap();
         assert!(db.get("t", "a").await.unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Graph predicates + analytics (#105): node_match prunes hits,
+    /// include_path rides hits, simple_paths enumerates routes, and the
+    /// analytics bundle (components/topo/cycle/degree) answers natively.
+    #[tokio::test]
+    async fn graph_predicates_analytics_and_simple_paths() {
+        use hakobackend_core::{TraverseDirection, TraverseOptions};
+        let dir = std::env::temp_dir().join(format!("hakobackend_graph105_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = HakoDb::open(dir.to_string_lossy().as_ref()).unwrap();
+        db.create_traverse_index("g").await.unwrap();
+        let put = |id: &str, v: serde_json::Value| hakobackend_core::Doc {
+            id: id.into(),
+            data: v.as_object().unwrap().iter().map(|(k, val)| (k.clone(), val.clone())).collect(),
+        };
+        db.set("g", "a", put("a", serde_json::json!({"link": {"__ref__": "g/b"}, "cat": "keep", "secret": "s1"})), false).await.unwrap();
+        db.set("g", "b", put("b", serde_json::json!({"link": {"__ref__": "g/c"}, "cat": "skip", "secret": "s2"})), false).await.unwrap();
+        db.set("g", "c", put("c", serde_json::json!({"cat": "keep", "secret": "s3"})), false).await.unwrap();
+        db.set("g", "z", put("z", serde_json::json!({"cat": "keep"})), false).await.unwrap();
+        let inner = db.inner.clone();
+        tokio::task::spawn_blocking(move || inner.await_quiescent(std::time::Duration::from_secs(60))).await.unwrap();
+        // include_path rides the hit route.
+        let opts = TraverseOptions { include_path: true, ..Default::default() };
+        let hits = db.traverse_search("g", "a", TraverseDirection::Outgoing, None, None, None, 10, 100, &opts).await.unwrap();
+        let c = hits.iter().find(|h| h.id == "c").expect("c reachable");
+        assert_eq!(c.path, vec!["g/a".to_string(), "g/b".to_string(), "g/c".to_string()]);
+        // node_match prune: b (cat=skip) never appears as a hit.
+        let opts = TraverseOptions { node_match: Some(("cat".into(), serde_json::json!("keep"))), ..Default::default() };
+        let hits = db.traverse_search("g", "a", TraverseDirection::Outgoing, None, None, None, 10, 100, &opts).await.unwrap();
+        assert!(!hits.iter().any(|h| h.id == "b"), "node_match must exclude cat=skip: {:?}", hits.iter().map(|h| &h.id).collect::<Vec<_>>());
+        // Simple paths: c reached with a full simple route.
+        let hits = db.simple_paths("g", "a", TraverseDirection::Outgoing, None, None, None, 10, 100, &TraverseOptions { include_path: true, ..Default::default() }).await.unwrap();
+        assert!(hits.iter().any(|h| h.id == "c" && h.path.len() >= 3), "simple path to c: {:?}", hits.iter().map(|h| (&h.id, &h.path)).collect::<Vec<_>>());
+        // Analytics on the DAG.
+        let comps = db.graph_analysis("g", "components", TraverseDirection::Outgoing, None, None, None, &TraverseOptions::default()).await.unwrap();
+        let arr = comps["components"].as_array().unwrap();
+        assert!(arr.iter().any(|g| g.as_array().is_some_and(|nodes| nodes.len() == 3)), "one 3-node component: {comps}");
+        assert_eq!(arr.len(), 2, "z is its own component: {comps}");
+        let topo = db.graph_analysis("g", "topo_sort", TraverseDirection::Outgoing, None, None, None, &TraverseOptions::default()).await.unwrap();
+        let order = topo["order"].as_array().expect("DAG has topo order");
+        let pos = |n: &str| order.iter().position(|v| v == &serde_json::json!(n)).unwrap();
+        assert!(pos("g/a") < pos("g/b") && pos("g/b") < pos("g/c"), "topo order: {order:?}");
+        let cyc = db.graph_analysis("g", "cycle", TraverseDirection::Outgoing, None, None, None, &TraverseOptions::default()).await.unwrap();
+        assert_eq!(cyc["cycle"], serde_json::Value::Null);
+        let deg = db.graph_analysis("g", "degree", TraverseDirection::Outgoing, None, None, None, &TraverseOptions::default()).await.unwrap();
+        let a_row = deg["degree"].as_array().unwrap().iter().find(|r| r["node"] == serde_json::json!("g/a")).expect("degree row a");
+        assert_eq!(a_row["out"], serde_json::json!(1));
+        assert_eq!(a_row["in"], serde_json::json!(0));
+        // Close the cycle c -> a: cycle reported, topo now null.
+        db.set("g", "c", put("c", serde_json::json!({"link": {"__ref__": "g/a"}, "cat": "keep", "secret": "s3"})), false).await.unwrap();
+        let inner = db.inner.clone();
+        tokio::task::spawn_blocking(move || inner.await_quiescent(std::time::Duration::from_secs(60))).await.unwrap();
+        let cyc = db.graph_analysis("g", "cycle", TraverseDirection::Outgoing, None, None, None, &TraverseOptions::default()).await.unwrap();
+        assert!(cyc["cycle"].as_array().is_some_and(|p| !p.is_empty()), "cycle detected: {cyc}");
+        let topo = db.graph_analysis("g", "topo_sort", TraverseDirection::Outgoing, None, None, None, &TraverseOptions::default()).await.unwrap();
+        assert_eq!(topo["order"], serde_json::Value::Null);
+        // Subgraph projection strips non-listed node fields.
+        let sub = db
+            .subgraph_projected("g", "a", TraverseDirection::Outgoing, None, None, 10, Some(vec!["cat".into()]))
+            .await
+            .unwrap();
+        for node in sub["nodes"].as_array().unwrap() {
+            let doc = node["doc"].as_object().unwrap();
+            assert!(doc.keys().all(|k| k == "cat"), "projected doc keys: {doc:?}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

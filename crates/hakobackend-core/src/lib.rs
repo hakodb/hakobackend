@@ -788,8 +788,42 @@ pub trait Database: Send + Sync {
         weight_field: Option<&str>,
         max_depth: usize,
         k: usize,
+        opts: &TraverseOptions,
     ) -> Result<Vec<PathHit>, AppError> {
-        let _ = (collection, doc_id, direction, edge, via_edge, weight_field, max_depth, k);
+        let _ = (collection, doc_id, direction, edge, via_edge, weight_field, max_depth, k, opts);
+        Err(AppError::BadRequest(format!("driver {} has no graph support", self.capabilities().driver)))
+    }
+    /// Simple-paths walk (#105): every simple path to each reached node
+    /// (cost-ordered), hits carry the full `path`. Default: reject.
+    #[allow(clippy::too_many_arguments)]
+    async fn simple_paths(
+        &self,
+        collection: &str,
+        doc_id: &str,
+        direction: TraverseDirection,
+        edge: Option<&str>,
+        via_edge: Option<&str>,
+        weight_field: Option<&str>,
+        max_depth: usize,
+        k: usize,
+        opts: &TraverseOptions,
+    ) -> Result<Vec<PathHit>, AppError> {
+        let _ = (collection, doc_id, direction, edge, via_edge, weight_field, max_depth, k, opts);
+        Err(AppError::BadRequest(format!("driver {} has no graph support", self.capabilities().driver)))
+    }
+    /// Graph analytics (#105): `components` | `cycle` | `topo_sort` |
+    /// `degree` | `communities` over the spec'd adjacency. Default: reject.
+    async fn graph_analysis(
+        &self,
+        collection: &str,
+        analysis: &str,
+        direction: TraverseDirection,
+        edge: Option<&str>,
+        via_edge: Option<&str>,
+        weight_field: Option<&str>,
+        opts: &TraverseOptions,
+    ) -> Result<serde_json::Value, AppError> {
+        let _ = (collection, analysis, direction, edge, via_edge, weight_field, opts);
         Err(AppError::BadRequest(format!("driver {} has no graph support", self.capabilities().driver)))
     }
     /// Create a vector (KNN) index. Default: reject clearly (drivers
@@ -861,6 +895,24 @@ pub trait Database: Send + Sync {
     ) -> Result<serde_json::Value, AppError> {
         let _ = (collection, seed_id, direction, edge, via_edge, max_depth);
         Err(AppError::BadRequest(format!("driver {} has no graph support", self.capabilities().driver)))
+    }
+    /// Projected subgraph (#105): `fields` keeps only those node-doc
+    /// fields (raw blobs never reach graph clients). Default: delegate
+    /// to `subgraph` when unprojected, reject projection otherwise.
+    async fn subgraph_projected(
+        &self,
+        collection: &str,
+        seed_id: &str,
+        direction: TraverseDirection,
+        edge: Option<&str>,
+        via_edge: Option<&str>,
+        max_depth: usize,
+        fields: Option<Vec<String>>,
+    ) -> Result<serde_json::Value, AppError> {
+        match fields {
+            None => self.subgraph(collection, seed_id, direction, edge, via_edge, max_depth).await,
+            Some(_) => Err(AppError::BadRequest(format!("driver {} has no subgraph projection support", self.capabilities().driver))),
+        }
     }
     /// KNN search, nearest-first. Default: gateway exact scan (uniform
     /// across drivers — same rule as the sum/avg list-and-reduce
@@ -1163,9 +1215,40 @@ impl<D: Database + Send + Sync> Database for Arc<D> {
         weight_field: Option<&str>,
         max_depth: usize,
         k: usize,
+        opts: &TraverseOptions,
     ) -> Result<Vec<PathHit>, AppError> {
         self.as_ref()
-            .traverse_search(collection, doc_id, direction, edge, via_edge, weight_field, max_depth, k)
+            .traverse_search(collection, doc_id, direction, edge, via_edge, weight_field, max_depth, k, opts)
+            .await
+    }
+    async fn simple_paths(
+        &self,
+        collection: &str,
+        doc_id: &str,
+        direction: TraverseDirection,
+        edge: Option<&str>,
+        via_edge: Option<&str>,
+        weight_field: Option<&str>,
+        max_depth: usize,
+        k: usize,
+        opts: &TraverseOptions,
+    ) -> Result<Vec<PathHit>, AppError> {
+        self.as_ref()
+            .simple_paths(collection, doc_id, direction, edge, via_edge, weight_field, max_depth, k, opts)
+            .await
+    }
+    async fn graph_analysis(
+        &self,
+        collection: &str,
+        analysis: &str,
+        direction: TraverseDirection,
+        edge: Option<&str>,
+        via_edge: Option<&str>,
+        weight_field: Option<&str>,
+        opts: &TraverseOptions,
+    ) -> Result<serde_json::Value, AppError> {
+        self.as_ref()
+            .graph_analysis(collection, analysis, direction, edge, via_edge, weight_field, opts)
             .await
     }
     async fn create_vector_index(&self, collection: &str, spec: &VectorIndexSpec) -> Result<IndexInfo, AppError> {
@@ -1210,6 +1293,20 @@ impl<D: Database + Send + Sync> Database for Arc<D> {
     ) -> Result<serde_json::Value, AppError> {
         self.as_ref()
             .subgraph(collection, seed_id, direction, edge, via_edge, max_depth)
+            .await
+    }
+    async fn subgraph_projected(
+        &self,
+        collection: &str,
+        seed_id: &str,
+        direction: TraverseDirection,
+        edge: Option<&str>,
+        via_edge: Option<&str>,
+        max_depth: usize,
+        fields: Option<Vec<String>>,
+    ) -> Result<serde_json::Value, AppError> {
+        self.as_ref()
+            .subgraph_projected(collection, seed_id, direction, edge, via_edge, max_depth, fields)
             .await
     }
     async fn vector_search(
@@ -1456,6 +1553,28 @@ pub struct PathHit {
     /// Accumulated cost (BFS: hops; Dijkstra: weight sum).
     pub cost: f64,
     pub doc: Doc,
+    /// Discovery route as `"collection/id"` chain incl. both ends —
+    /// empty unless `include_path` was requested (#105).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path: Vec<String>,
+    /// Edge doc (`"edge_col/id"`) per hop, `null` for inline-ref hops —
+    /// aligned with `path` hops; empty unless `include_via` (#105).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub via: Vec<Option<String>>,
+}
+
+/// Optional traverse refinements (#105): engine `TraverseSpec`
+/// predicates + route projections. All off by default (pre-#105 shape).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TraverseOptions {
+    /// `(field, value)` the hit doc must carry (start node exempt).
+    pub node_match: Option<(String, serde_json::Value)>,
+    /// `(field, value)` edge docs must carry (via-edge hops only).
+    pub edge_match: Option<(String, serde_json::Value)>,
+    /// `(field, value)` routing predicate on edge docs (via hops only).
+    pub edge_type: Option<(String, serde_json::Value)>,
+    pub include_path: bool,
+    pub include_via: bool,
 }
 
 /// Exact metric distance: cosine in [0, 2], L2 squared (sqrt-free —
