@@ -11,7 +11,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::{agg_number, AppError, Capabilities, Change, Database, Doc, Filter, FilterOp, IndexInfo, IndexSpec, QueryOptions, RawDoc, RestoreRecord};
+use super::{agg_number, AppError, Capabilities, Change, Database, Doc, Filter, FilterOp, IndexInfo, IndexSpec, QueryOptions, RawDoc, RestoreRecord, ScoredDoc, VectorMetric};
 
 /// Expiry field: microsecond epoch. Values that are not positive integers
 /// are ignored (doc stays immortal) — fail-open on malformed stamps.
@@ -236,6 +236,31 @@ impl<D: Database + Send + Sync> Database for TtlDb<D> {
     }
     async fn create_index(&self, collection: &str, spec: &IndexSpec) -> Result<IndexInfo, AppError> {
         self.inner.create_index(collection, spec).await
+    }
+    // #87: filtered KNN forwards to the inner driver (native filtered
+    // lane); expired docs are filtered from hits exactly like `get`.
+    // (The unfiltered forward lands with #82's forwarding fix.)
+    #[allow(clippy::too_many_arguments)]
+    async fn vector_search_filtered(
+        &self,
+        collection: &str,
+        field: &str,
+        query: &[f32],
+        k: usize,
+        metric: VectorMetric,
+        filters: &QueryOptions,
+        max_distance: Option<f64>,
+    ) -> Result<Vec<ScoredDoc>, AppError> {
+        Ok(self
+            .inner
+            .vector_search_filtered(collection, field, query, k, metric, filters, max_distance)
+            .await?
+            .into_iter()
+            .filter(|h| !is_expired(&h.doc))
+            .collect())
+    }
+    async fn vector_index_ready(&self, collection: &str, field: &str) -> Result<bool, AppError> {
+        self.inner.vector_index_ready(collection, field).await
     }
     async fn list_indexes(&self, collection: &str) -> Result<Vec<IndexInfo>, AppError> {
         self.inner.list_indexes(collection).await

@@ -17,7 +17,7 @@
 //! interval (documented lag SLA, same as the cluster).
 
 use hakobackend_core::{
-    AppError, Capabilities, Change, Doc, IndexInfo, IndexSpec, QueryOptions, TxOp, TxOut,
+    AppError, Capabilities, Change, Doc, HybridDoc, IndexInfo, IndexSpec, QueryOptions, TxOp, TxOut,
     VectorIndexSpec, VectorMetric, ScoredDoc,
 };
 
@@ -236,6 +236,62 @@ impl hakobackend_core::Database for ClusterDb {
     ) -> Result<Vec<hakobackend_core::ScoredDoc>, AppError> {
         // Reads go to the writer (native when the writer is HakoDb).
         self.writer().vector_search(collection, field, query, k, metric).await
+    }
+
+    // #87: filtered lanes + hybrid delegate to the writer like the
+    // unfiltered reads above (hybrid_search itself was missing here —
+    // the trait default rejected it; delegating fixes both lanes).
+    #[allow(clippy::too_many_arguments)]
+    async fn vector_search_filtered(
+        &self,
+        collection: &str,
+        field: &str,
+        query: &[f32],
+        k: usize,
+        metric: VectorMetric,
+        filters: &QueryOptions,
+        max_distance: Option<f64>,
+    ) -> Result<Vec<ScoredDoc>, AppError> {
+        self.writer()
+            .vector_search_filtered(collection, field, query, k, metric, filters, max_distance)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn hybrid_search(
+        &self,
+        collection: &str,
+        text_field: &str,
+        text_query: &str,
+        vec_field: &str,
+        query: &[f32],
+        k: usize,
+        rrf_k: usize,
+    ) -> Result<Vec<HybridDoc>, AppError> {
+        self.writer()
+            .hybrid_search(collection, text_field, text_query, vec_field, query, k, rrf_k)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn hybrid_search_filtered(
+        &self,
+        collection: &str,
+        text_field: &str,
+        text_query: &str,
+        vec_field: &str,
+        query: &[f32],
+        k: usize,
+        rrf_k: usize,
+        filters: &QueryOptions,
+    ) -> Result<Vec<HybridDoc>, AppError> {
+        self.writer()
+            .hybrid_search_filtered(collection, text_field, text_query, vec_field, query, k, rrf_k, filters)
+            .await
+    }
+
+    async fn vector_index_ready(&self, collection: &str, field: &str) -> Result<bool, AppError> {
+        self.writer().vector_index_ready(collection, field).await
     }
 
     async fn create_traverse_index(
