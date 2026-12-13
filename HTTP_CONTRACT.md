@@ -161,7 +161,14 @@ case-insensitive), `match-prefix`, `contains` / `starts-with`
 driver serves them natively (FTS index accelerates `match`).
 **Absent-field rule (#85, engine 0.25 unified-match):** a missing field
 fails *every* value operator — `Ne`/`NotIn` included (previously true);
-a present `null` is a value and compares normally. Reference semantics:
+a present `null` is a value and compares normally.
+The remaining 0.25.x ops are contract as of #96: `between` (inclusive
+`[lo, hi]`), `is-null`/`is-not-null`/`exists` (presence ops; absent is
+never null), `like` (anchored SQL pattern), `ends-with`. The pinned
+engine (0.25.6) lacks the presence/like/ends operators natively, so the
+hako driver emulates exactly those five driver-side (identical results,
+scan-class cost); they move to the native lane when the engine releases
+them. Reference semantics:
 `hakobackend_core::conformance::{doc_matches, sort_and_limit, matches_cursor}` —
 native drivers translate, the rest emulate with the same helpers
 (identical results).

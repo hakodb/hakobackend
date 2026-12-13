@@ -342,6 +342,40 @@ impl HakoDb {
         q: &QueryOptions,
         kind: &str,
     ) -> Result<f64, AppError> {
+        // Emulated filter present (#96): list-reduce (list() serves the
+        // emulated semantics), same values as the native aggregate.
+        if has_emulated(q) {
+            let nums: Vec<f64> = self
+                .list(collection, q)
+                .await?
+                .iter()
+                .filter_map(|d| d.data.get(field).and_then(hakobackend_core::agg_number))
+                .collect();
+            return Ok(match kind {
+                "avg" => {
+                    if nums.is_empty() {
+                        0.0
+                    } else {
+                        nums.iter().sum::<f64>() / nums.len() as f64
+                    }
+                }
+                "min" => {
+                    if nums.is_empty() {
+                        0.0
+                    } else {
+                        nums.iter().copied().fold(f64::INFINITY, f64::min)
+                    }
+                }
+                "max" => {
+                    if nums.is_empty() {
+                        0.0
+                    } else {
+                        nums.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+                    }
+                }
+                _ => nums.iter().sum(),
+            });
+        }
         use hakodb::query::query::AggregateOp;
         let mut query = hakodb::query::query::Query::new(collection);
         for f in &q.filters {
@@ -434,6 +468,16 @@ fn map_filter(f: &hakobackend_core::Filter) -> Result<hakodb::query::filter::Fil
         hakobackend_core::FilterOp::StartsWith => HO::StartsWith,
         hakobackend_core::FilterOp::NotIn => HO::NotIn,
         hakobackend_core::FilterOp::ArrayAllEq => HO::ArrayAllEq,
+        hakobackend_core::FilterOp::Between => HO::Between,
+        // Emulated driver-side (see is_emulated_op) — partition callers
+        // must never route these here; loud 400 is the defensive net.
+        hakobackend_core::FilterOp::IsNull
+        | hakobackend_core::FilterOp::IsNotNull
+        | hakobackend_core::FilterOp::Exists
+        | hakobackend_core::FilterOp::Like
+        | hakobackend_core::FilterOp::EndsWith => {
+            return Err(AppError::BadRequest("operator emulated driver-side".into()));
+        }
     };
     Ok(hakodb::query::filter::Filter {
         field: f.field.clone(),
@@ -449,6 +493,19 @@ fn has_cursor(q: &QueryOptions) -> bool {
         || q.start_after.is_some()
         || q.end_at.is_some()
         || q.end_before.is_some()
+}
+
+/// Ops the contract activates ahead of the pinned engine (#96): hakodb
+/// 0.25.6's `Operator` lacks IsNull/IsNotNull/Exists/Like/EndsWith (they
+/// exist on engine main, unreleased). The adapter emulates exactly those
+/// driver-side via conformance semantics; everything else stays native.
+fn is_emulated_op(op: hakobackend_core::FilterOp) -> bool {
+    use hakobackend_core::FilterOp::*;
+    matches!(op, IsNull | IsNotNull | Exists | Like | EndsWith)
+}
+
+fn has_emulated(q: &QueryOptions) -> bool {
+    q.filters.iter().any(|f| is_emulated_op(f.op))
 }
 
 #[async_trait::async_trait]
@@ -550,6 +607,29 @@ impl Database for HakoDb {
         // direction): no limit pushdown there, then apply cursor+offset+limit
         // exactly as before.
         let cursor = has_cursor(q);
+        // Emulated ops (#96): native subset query (no limit pushdown),
+        // then conformance post-filter + sort_and_limit over the full
+        // filter set — identical results, scan-class cost (documented).
+        if has_emulated(q) {
+            let mut query = hakodb::query::query::Query::new(collection);
+            for f in q.filters.iter().filter(|f| !is_emulated_op(f.op)) {
+                let hf = map_filter(f)?;
+                query = query.where_filter(&hf.field, hf.op, hf.value);
+            }
+            let db = self.inner.clone();
+            let docs: Vec<Doc> = tokio::task::spawn_blocking(move || {
+                db.query(query)
+                    .map(|rows| rows.into_iter().map(|(id, h)| Self::to_doc(id, h)).collect())
+                    .map_err(|e| AppError::Internal(e.to_string()))
+            })
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))??;
+            let docs: Vec<Doc> = docs
+                .into_iter()
+                .filter(|d| hakobackend_core::conformance::doc_matches(d, &q.filters))
+                .collect();
+            return Ok(hakobackend_core::conformance::sort_and_limit(docs, q));
+        }
         let mut query = hakodb::query::query::Query::new(collection);
         for f in &q.filters {
             let hf = map_filter(f)?;
@@ -863,7 +943,7 @@ impl Database for HakoDb {
         // unfiltered, O(index) eq-filtered, sweep otherwise — no per-doc
         // decode/convert/transfer). Cursor shapes keep the legacy path:
         // native aggregation ignores cursor bounds, the contract counts them.
-        if has_cursor(q) {
+        if has_cursor(q) || has_emulated(q) {
             return Ok(self.list(collection, q).await?.len() as u64);
         }
         let mut query = hakodb::query::query::Query::new(collection);
@@ -1207,6 +1287,22 @@ impl Database for HakoDb {
         filters: &QueryOptions,
         max_distance: Option<f64>,
     ) -> Result<Vec<hakobackend_core::ScoredDoc>, AppError> {
+        // Emulated admission op (#96): over-fetch unfiltered native hits
+        // (contract k cap), post-filter by admission + cap, truncate.
+        if has_emulated(filters) {
+            let rows = self
+                .vector_search(collection, field, query, hakobackend_core::MAX_VECTOR_K, _metric)
+                .await?;
+            let mut hits: Vec<_> = rows
+                .into_iter()
+                .filter(|h| {
+                    hakobackend_core::conformance::doc_matches(&h.doc, &filters.filters)
+                        && max_distance.is_none_or(|cap| h.score <= cap)
+                })
+                .collect();
+            hits.truncate(k);
+            return Ok(hits);
+        }
         // Canonical engine lane (#87): admission filters ride the
         // filtered-ANN stack (applied before rank truncation) and rows
         // come back scored — exact distances, nearer first.
@@ -1288,6 +1384,19 @@ impl Database for HakoDb {
         rrf_k: usize,
         filters: &QueryOptions,
     ) -> Result<Vec<hakobackend_core::HybridDoc>, AppError> {
+        // Emulated admission op (#96): same over-fetch + post-filter
+        // shape as the vector lane (hybrid_search delegates natively).
+        if has_emulated(filters) {
+            let rows = self
+                .hybrid_search(collection, text_field, text_query, vec_field, query, hakobackend_core::MAX_VECTOR_K, rrf_k)
+                .await?;
+            let mut hits: Vec<_> = rows
+                .into_iter()
+                .filter(|h| hakobackend_core::conformance::doc_matches(&h.doc, &filters.filters))
+                .collect();
+            hits.truncate(k);
+            return Ok(hits);
+        }
         let rrf_k = if rrf_k == 0 { 60 } else { rrf_k };
         let mut ef = Vec::with_capacity(filters.filters.len());
         for f in &filters.filters {

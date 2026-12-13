@@ -185,6 +185,43 @@ fn push_filter(sql: &mut String, f: &Filter, n: &mut i32, params: &mut Vec<serde
             ));
             params.push(f.value.clone());
         }
+        // #96: 0.25.x ops. Presence is exact on jsonb (present-null is
+        // not SQL NULL); LIKE is the native dialect (case-sensitive).
+        FilterOp::Between => {
+            let bounds = f.value.as_array().filter(|b| b.len() == 2)
+                .ok_or_else(|| AppError::BadRequest("between needs [lo, hi]".into()))?;
+            if bounds.iter().any(|b| b.is_array() || b.is_object()) {
+                return Err(AppError::BadRequest("between bounds need scalars".into()));
+            }
+            sql.push_str(&format!("({col} >= {} AND {col} <= {})", ph(), ph()));
+            params.extend(bounds.iter().cloned());
+        }
+        FilterOp::IsNull => sql.push_str(&format!("{col} = 'null'::jsonb")),
+        FilterOp::IsNotNull => sql.push_str(&format!("({col} IS NOT NULL AND {col} <> 'null'::jsonb)")),
+        FilterOp::Exists => sql.push_str(&format!("{col} IS NOT NULL")),
+        FilterOp::EndsWith => {
+            let Some(s) = f.value.as_str() else {
+                return Err(AppError::BadRequest("ends-with needs a string".into()));
+            };
+            let textcol = col.replacen("#>", "#>>", 1);
+            let esc = s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+            sql.push_str(&format!(
+                "(jsonb_typeof({col}) = 'string' AND {textcol} LIKE '%' || {} ESCAPE '\\')",
+                ph()
+            ));
+            params.push(serde_json::Value::String(esc));
+        }
+        FilterOp::Like => {
+            let Some(p) = f.value.as_str() else {
+                return Err(AppError::BadRequest("like needs a string pattern".into()));
+            };
+            let textcol = col.replacen("#>", "#>>", 1);
+            sql.push_str(&format!(
+                "(jsonb_typeof({col}) = 'string' AND {textcol} LIKE {} ESCAPE '\\')",
+                ph()
+            ));
+            params.push(serde_json::Value::String(p.to_string()));
+        }
         // Word-match tokenization differs (tsvector stemming/token rules)
         // from the engine's lowercase whitespace split — refuse loudly.
         FilterOp::Match | FilterOp::MatchPrefix => {
