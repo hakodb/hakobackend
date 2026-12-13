@@ -1171,7 +1171,14 @@ limit_auth_burst = 5
 # [engine]
 # durability_mode = "interval"        # always | interval | manual | on_commit
 # query_workers = 4
-# group_commit_interval_ms = 5
+# group_commit_interval_ms = 5          # clamped 1..=30000 by the engine
+# value_blob_threshold_bytes = 1048576  # 1 MiB (engine default: 16384).
+#   Field values larger than this spill to blob storage and resolve on
+#   read. Raise it when whole documents carry large text that is read
+#   inline (e.g. blog posts ~200 KB+: inline reads beat per-value blob
+#   resolves). Keep it at/near the default when big values live in
+#   dedicated fields read via projections with manual blob resolve.
+#   Hako driver only — cluster members keep the engine default.
 # use_compression = true
 # background_maintenance = true
 # max_inlined_memory_bytes = 67108864 # 64 MiB inline/memory bound
@@ -1559,7 +1566,7 @@ mod tests {
     fn engine_table_parses_into_resolved_config() {
         let f = write_tmp(
             "hakobackend_engine_test.toml",
-            "driver = \"hako\"\n[engine]\ndurability_mode = \"always\"\nquery_workers = 2\nbackground_maintenance = false\nlazy_collections = [\"arch-*\"]\n",
+            "driver = \"hako\"\n[engine]\ndurability_mode = \"always\"\nquery_workers = 2\nbackground_maintenance = false\nlazy_collections = [\"arch-*\"]\nvalue_blob_threshold_bytes = 1048576\ngroup_commit_interval_ms = 7\n",
         );
         let mut a = args();
         a.config = Some(f.clone());
@@ -1569,6 +1576,8 @@ mod tests {
         assert_eq!(eng.query_workers, Some(2));
         assert_eq!(eng.background_maintenance, Some(false));
         assert_eq!(eng.lazy_collections.as_deref(), Some(["arch-*".to_string()].as_slice()));
+        assert_eq!(eng.value_blob_threshold_bytes, Some(1_048_576));
+        assert_eq!(eng.group_commit_interval_ms, Some(7));
         // Snapshot carries the table under `engine` and reload treats it
         // as applied (drivers reopen on reload).
         let snap = config_snapshot(&cfg);
