@@ -290,6 +290,25 @@ impl<D: Database + Send + Sync> Database for TtlDb<D> {
             .filter(|h| !is_expired(&h.doc))
             .collect())
     }
+    async fn hybrid_search_filtered(
+        &self,
+        collection: &str,
+        text_field: &str,
+        text_query: &str,
+        vec_field: &str,
+        query: &[f32],
+        k: usize,
+        rrf_k: usize,
+        filters: &QueryOptions,
+    ) -> Result<Vec<HybridDoc>, AppError> {
+        Ok(self
+            .inner
+            .hybrid_search_filtered(collection, text_field, text_query, vec_field, query, k, rrf_k, filters)
+            .await?
+            .into_iter()
+            .filter(|h| !is_expired(&h.doc))
+            .collect())
+    }
     async fn graph_pagerank(
         &self,
         collection: &str,
@@ -593,6 +612,27 @@ mod tests {
                 ScoredDoc { id: "live".into(), score: 0.2, doc: doc("live", None) },
             ])
         }
+        async fn hybrid_search_filtered(
+            &self, _c: &str, _tf: &str, _tq: &str, _vf: &str, _q: &[f32], _k: usize, _rk: usize, _f: &QueryOptions,
+        ) -> Result<Vec<HybridDoc>, AppError> {
+            let past = now_micros() - 1_000_000;
+            Ok(vec![
+                HybridDoc { id: "dead".into(), score: 0.1, doc: doc("dead", Some(past)) },
+                HybridDoc { id: "live".into(), score: 0.2, doc: doc("live", None) },
+            ])
+        }
+        async fn vector_search_filtered(
+            &self, _c: &str, _f: &str, _q: &[f32], _k: usize, _m: VectorMetric, _filters: &QueryOptions, _md: Option<f64>,
+        ) -> Result<Vec<ScoredDoc>, AppError> {
+            let past = now_micros() - 1_000_000;
+            Ok(vec![
+                ScoredDoc { id: "dead".into(), score: 0.1, doc: doc("dead", Some(past)) },
+                ScoredDoc { id: "live".into(), score: 0.2, doc: doc("live", None) },
+            ])
+        }
+        async fn vector_index_ready(&self, _c: &str, _f: &str) -> Result<bool, AppError> {
+            Ok(false)
+        }
         async fn create_traverse_index(&self, c: &str) -> Result<IndexInfo, AppError> {
             Ok(IndexInfo { name: format!("traverse({c})"), kind: IndexKind::Traverse, fields: vec![], unique: false })
         }
@@ -634,6 +674,30 @@ mod tests {
         // dispatches vector/graph calls through `Arc<Mem> as Database`.
         let shared = TtlDb::new(Arc::new(Mem { docs: std::sync::Mutex::new(HashMap::new()) }));
         assert_eq!(shared.create_traverse_index("pts").await.unwrap().name, "traverse(pts)");
+        // Filtered hybrid (#87 lane): TtlDb forwards + expiry-filters
+        // (trait default rejected); through Arc<D> it also delegates.
+        let fh = db
+            .hybrid_search_filtered("pts", "body", "q", "emb", &[1.0, 0.0], 2, 0, &QueryOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(fh.len(), 1);
+        assert_eq!(fh[0].id, "live");
+        let fh2 = shared
+            .hybrid_search_filtered("pts", "body", "q", "emb", &[1.0, 0.0], 2, 0, &QueryOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(fh2.len(), 1);
+        assert_eq!(fh2[0].id, "live");
+        // Arc<D> vector_search_filtered delegates (not the exact-scan
+        // trait default) and vector_index_ready delegates (not
+        // default-true): Mem returns false, the default returns true.
+        let vh = shared
+            .vector_search_filtered("pts", "emb", &[1.0, 0.0], 2, VectorMetric::Cosine, &QueryOptions::default(), None)
+            .await
+            .unwrap();
+        assert_eq!(vh.len(), 1);
+        assert_eq!(vh[0].id, "live");
+        assert!(!shared.vector_index_ready("pts", "emb").await.unwrap());
     }
 
     #[tokio::test]
