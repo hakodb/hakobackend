@@ -1690,16 +1690,20 @@ pub mod conformance {
         filters.iter().all(|f| filter_matches(doc, f))
     }
 
-    /// Grouped-aggregation reduce (#86): groups docs by the (possibly
-    /// dotted) `group_field` value — missing reads as `null` — in
-    /// first-encounter order, then reduces each requested op per group.
-    /// Numeric ops skip non-numeric/missing values; empty numeric sets
-    /// read as 0.0 (native `sum`/`avg`/`min`/`max` convention).
+    /// Grouped-aggregation reduce (#86/#97): groups docs by the (possibly
+    /// dotted) `group_field` value in first-encounter order. Docs where
+    /// the field is **absent** are excluded from grouping entirely
+    /// (engine unified-match rule — the native grouped lane reads index
+    /// posting lists, which carry no absent entries); a present `null`
+    /// forms the `null` group. Numeric ops skip non-numeric/missing
+    /// values; empty numeric sets read as 0.0 (native convention).
     pub fn group_reduce(docs: &[Doc], group_field: &str, ops: &[AggOp]) -> Vec<GroupAggRow> {
         let mut rows: Vec<GroupAggRow> = Vec::new();
         let mut members: Vec<Vec<usize>> = Vec::new();
         for (i, doc) in docs.iter().enumerate() {
-            let key = nested(&doc.data, group_field).cloned().unwrap_or(serde_json::Value::Null);
+            let Some(key) = nested(&doc.data, group_field).cloned() else {
+                continue;
+            };
             match rows.iter().position(|r| r.key == key) {
                 Some(pos) => members[pos].push(i),
                 None => {
@@ -1987,7 +1991,8 @@ pub mod conformance {
         for (cat, age) in [("x", 10), ("y", 5), ("x", 20)] {
             db.insert(&gcoll, mk(serde_json::json!({"cat": cat, "age": age}))).await.unwrap();
         }
-        db.insert(&gcoll, mk(serde_json::json!({"age": 7}))).await.unwrap(); // missing cat -> null group
+        db.insert(&gcoll, mk(serde_json::json!({"cat": null, "age": 7}))).await.unwrap(); // present-null -> null group
+        db.insert(&gcoll, mk(serde_json::json!({"age": 99}))).await.unwrap(); // absent cat -> excluded from grouping (#97)
         let rows = db
             .group_aggregation(
                 &gcoll,
@@ -2001,6 +2006,8 @@ pub mod conformance {
         assert_eq!(by_key(serde_json::json!("x")), vec![2.0, 30.0, 10.0, 20.0, 15.0]);
         assert_eq!(by_key(serde_json::json!("y")), vec![1.0, 5.0, 5.0, 5.0, 5.0]);
         assert_eq!(by_key(serde_json::Value::Null), vec![1.0, 7.0, 7.0, 7.0, 7.0]);
+        // Absent-cat doc (age 99) is in no group: counts sum to 4, not 5.
+        assert_eq!(rows.iter().map(|r| r.values[0]).sum::<f64>(), 4.0);
         // 5d. Word/text operators (#84): contains/starts-with (case-sensitive),
         // not-in (incl. the engine non-array quirk), array-all-eq. Match and
         // match-prefix live outside this suite — SQL drivers reject them
