@@ -125,6 +125,20 @@ pub enum FilterOp {
     /// Every element equal: non-empty doc array whose elements all equal
     /// the operand. (Engine `ArrayAllEq`; empty arrays fail closed.)
     ArrayAllEq,
+    /// Inclusive range: present value between `[lo, hi]` (operand must be
+    /// a 2-element array). (Engine `Between`.)
+    Between,
+    /// Present-and-null (operand ignored). Absent field is not null.
+    IsNull,
+    /// Present-and-not-null (operand ignored).
+    IsNotNull,
+    /// Field present, any value incl. null (operand ignored).
+    Exists,
+    /// SQL-`LIKE` pattern match: `%` any sequence, `_` one char, `\`
+    /// escapes; anchored, case-sensitive, strings only. (Engine `Like`.)
+    Like,
+    /// Case-sensitive suffix match, strings only. (Engine `EndsWith`.)
+    EndsWith,
 }
 
 impl FilterOp {
@@ -145,6 +159,12 @@ impl FilterOp {
             FilterOp::StartsWith => "starts-with",
             FilterOp::NotIn => "not-in",
             FilterOp::ArrayAllEq => "array-all-eq",
+            FilterOp::Between => "between",
+            FilterOp::IsNull => "is-null",
+            FilterOp::IsNotNull => "is-not-null",
+            FilterOp::Exists => "exists",
+            FilterOp::Like => "like",
+            FilterOp::EndsWith => "ends-with",
         }
     }
 
@@ -165,6 +185,12 @@ impl FilterOp {
             "starts-with" | "startsWith" => FilterOp::StartsWith,
             "not-in" | "notIn" => FilterOp::NotIn,
             "array-all-eq" | "arrayAllEq" => FilterOp::ArrayAllEq,
+            "between" => FilterOp::Between,
+            "is-null" | "isNull" => FilterOp::IsNull,
+            "is-not-null" | "isNotNull" => FilterOp::IsNotNull,
+            "exists" => FilterOp::Exists,
+            "like" => FilterOp::Like,
+            "ends-with" | "endsWith" => FilterOp::EndsWith,
             _ => return None,
         })
     }
@@ -179,7 +205,7 @@ impl Serialize for FilterOp {
 impl<'de> Deserialize<'de> for FilterOp {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
-        FilterOp::parse(&s).ok_or_else(|| serde::de::Error::unknown_variant(&s, &["==", "!=", ">", "<", ">=", "<=", "array-contains", "array-contains-any", "in", "match", "match-prefix", "contains", "starts-with", "not-in", "array-all-eq"]))
+        FilterOp::parse(&s).ok_or_else(|| serde::de::Error::unknown_variant(&s, &["==", "!=", ">", "<", ">=", "<=", "array-contains", "array-contains-any", "in", "match", "match-prefix", "contains", "starts-with", "not-in", "array-all-eq", "between", "is-null", "is-not-null", "exists", "like", "ends-with"]))
     }
 }
 
@@ -1458,7 +1484,8 @@ mod tests {
         // that arrive with hakodb 0.25.x (#85) stay unparseable for now.
         assert_eq!(FilterOp::parse("contains"), Some(FilterOp::Contains));
         assert_eq!(FilterOp::parse("matchPrefix"), Some(FilterOp::MatchPrefix));
-        assert!(FilterOp::parse("between").is_none());
+        assert_eq!(FilterOp::parse("between"), Some(FilterOp::Between));
+        assert!(FilterOp::parse("near").is_none(), "near stays a dedicated endpoint, not a filter op");
         // Full options JSON as sent by the old SDK.
         let q: QueryOptions = serde_json::from_str(
             r#"{"filters":[{"field":"age","op":">","value":20}],"order_by":[{"field":"age","direction":"desc"}],"limit":1}"#,
@@ -1576,6 +1603,84 @@ pub mod conformance {
                 }
                 _ => false,
             },
+            // #96 (engine 0.25 ops): between = inclusive Gte/Lte comparator
+            // pair; malformed bounds fail closed (drivers may reject louder).
+            FilterOp::Between => match (v, f.value.as_array()) {
+                (Some(x), Some(bounds)) if bounds.len() == 2 => {
+                    cmp_json(x, &bounds[0]).is_some_and(|o| o != Ordering::Less)
+                        && cmp_json(x, &bounds[1]).is_some_and(|o| o != Ordering::Greater)
+                }
+                _ => false,
+            },
+            // Presence ops decide on presence itself; operand ignored.
+            // Absent is NOT null (engine: matcher never calls comparator).
+            FilterOp::IsNull => v == Some(&serde_json::Value::Null),
+            FilterOp::IsNotNull => matches!(v, Some(x) if !x.is_null()),
+            FilterOp::Exists => v.is_some(),
+            FilterOp::EndsWith => match (v.and_then(|x| x.as_str()), f.value.as_str()) {
+                (Some(doc), Some(suffix)) => doc.ends_with(suffix),
+                _ => false,
+            },
+            FilterOp::Like => match (v.and_then(|x| x.as_str()), f.value.as_str()) {
+                (Some(doc), Some(pattern)) => like_match(doc, pattern),
+                _ => false,
+            },
+        }
+    }
+
+    /// SQL-`LIKE` pattern match (engine `like_match` port): `%` = any
+    /// sequence, `_` = one char, `\` escapes the next char (trailing `\`
+    /// is a literal backslash); anchored at both ends.
+    fn like_match(value: &str, pattern: &str) -> bool {
+        enum Tok {
+            Lit(char),
+            Seq,
+            One,
+        }
+        let mut toks: Vec<Tok> = Vec::new();
+        let mut it = pattern.chars();
+        while let Some(c) = it.next() {
+            match c {
+                '%' => toks.push(Tok::Seq),
+                '_' => toks.push(Tok::One),
+                '\\' => toks.push(Tok::Lit(it.next().unwrap_or('\\'))),
+                c => toks.push(Tok::Lit(c)),
+            }
+        }
+        let v: Vec<char> = value.chars().collect();
+        let (mut vi, mut pi) = (0usize, 0usize);
+        let (mut star, mut mark): (Option<usize>, usize) = (None, 0);
+        loop {
+            if pi < toks.len() {
+                match &toks[pi] {
+                    Tok::Seq => {
+                        star = Some(pi);
+                        mark = vi;
+                        pi += 1;
+                        continue;
+                    }
+                    Tok::One if vi < v.len() => {
+                        pi += 1;
+                        vi += 1;
+                        continue;
+                    }
+                    Tok::Lit(c) if vi < v.len() && v[vi] == *c => {
+                        pi += 1;
+                        vi += 1;
+                        continue;
+                    }
+                    _ => {}
+                }
+            } else if vi >= v.len() {
+                return true;
+            }
+            let Some(s) = star else { return false };
+            if mark >= v.len() {
+                return false;
+            }
+            mark += 1;
+            pi = s + 1;
+            vi = mark;
         }
     }
 
@@ -1931,6 +2036,42 @@ pub mod conformance {
             assert_eq!(count_f("absent", FilterOp::NotIn, serde_json::json!([1])).await, 0);
             assert_eq!(count_f("absent", FilterOp::Ne, serde_json::json!(1)).await, 0);
             assert_eq!(count_f("absent", FilterOp::Contains, serde_json::json!("x")).await, 0);
+        }
+
+        // 5e. 0.25.x ops (#96): between, presence (is-null/is-not-null/
+        // exists — absent is not null), like (anchored SQL pattern),
+        // ends-with (case-sensitive).
+        {
+            let tc = format!("{coll}_ops025");
+            for doc in [
+                serde_json::json!({"n": 5, "s": "hello world", "v": null}),
+                serde_json::json!({"n": 15, "s": "hello"}),
+                serde_json::json!({"n": 25, "s": "bye world", "v": 1}),
+            ] {
+                db.insert(&tc, mk(doc)).await.unwrap();
+            }
+            let count_f = |field: &str, op: FilterOp, value: serde_json::Value| {
+                let tc = tc.clone();
+                let field = field.to_string();
+                async move {
+                    let mut q = QueryOptions::default();
+                    q.filters.push(Filter { field, op, value });
+                    db.list(&tc, &q).await.unwrap().len()
+                }
+            };
+            assert_eq!(count_f("n", FilterOp::Between, serde_json::json!([10, 20])).await, 1);
+            assert_eq!(count_f("n", FilterOp::Between, serde_json::json!([5, 25])).await, 3);
+            assert_eq!(count_f("v", FilterOp::IsNull, serde_json::json!(null)).await, 1);
+            assert_eq!(count_f("v", FilterOp::IsNotNull, serde_json::json!(null)).await, 1);
+            assert_eq!(count_f("v", FilterOp::Exists, serde_json::json!(null)).await, 2);
+            assert_eq!(count_f("absent", FilterOp::Exists, serde_json::json!(null)).await, 0);
+            assert_eq!(count_f("absent", FilterOp::IsNull, serde_json::json!(null)).await, 0);
+            assert_eq!(count_f("s", FilterOp::Like, serde_json::json!("hello%")).await, 2);
+            assert_eq!(count_f("s", FilterOp::Like, serde_json::json!("%world")).await, 2);
+            assert_eq!(count_f("s", FilterOp::Like, serde_json::json!("h_llo")).await, 1);
+            assert_eq!(count_f("s", FilterOp::Like, serde_json::json!("HELLO%")).await, 0);
+            assert_eq!(count_f("s", FilterOp::EndsWith, serde_json::json!("world")).await, 2);
+            assert_eq!(count_f("s", FilterOp::EndsWith, serde_json::json!("World")).await, 0);
         }
 
         // 6. set merge=false replaces; merge=true shallow-merges.

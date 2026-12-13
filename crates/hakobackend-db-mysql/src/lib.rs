@@ -264,6 +264,43 @@ fn push_filter(sql: &mut String, f: &Filter, params: &mut Vec<String>) -> Result
                 params.push(f.value.to_string());
             }
         }
+        // #96: 0.25.x ops. Presence via JSON_CONTAINS_PATH (separates
+        // present-null from absent); LIKE BINARY / RIGHT+BEFORE are
+        // byte-accurate under any collation.
+        FilterOp::Between => {
+            let bounds = f.value.as_array().filter(|b| b.len() == 2)
+                .ok_or_else(|| AppError::BadRequest("between needs [lo, hi]".into()))?;
+            for b in bounds {
+                json_text(b).ok_or_else(|| AppError::BadRequest("between bounds need scalars".into()))?;
+            }
+            sql.push_str(&format!("({col} >= CAST(? AS JSON) AND {col} <= CAST(? AS JSON))"));
+            params.push(bounds[0].to_string());
+            params.push(bounds[1].to_string());
+        }
+        FilterOp::IsNull => sql.push_str(&format!("{col} = CAST('null' AS JSON)")),
+        FilterOp::IsNotNull => sql.push_str(&format!("({col} IS NOT NULL AND {col} <> CAST('null' AS JSON))")),
+        FilterOp::Exists => {
+            sql.push_str(&format!("JSON_CONTAINS_PATH(data, 'one', '{}')", jpath(&f.field).replace('\'', "''")));
+        }
+        FilterOp::EndsWith => {
+            let Some(s) = f.value.as_str() else {
+                return Err(AppError::BadRequest("ends-with needs a string".into()));
+            };
+            sql.push_str(&format!(
+                "(JSON_TYPE({col}) = 'STRING' AND RIGHT(JSON_UNQUOTE({col}), CHAR_LENGTH(?)) = BINARY ?)"
+            ));
+            params.push(s.to_string());
+            params.push(s.to_string());
+        }
+        FilterOp::Like => {
+            let Some(p) = f.value.as_str() else {
+                return Err(AppError::BadRequest("like needs a string pattern".into()));
+            };
+            sql.push_str(&format!(
+                "(JSON_TYPE({col}) = 'STRING' AND JSON_UNQUOTE({col}) LIKE BINARY ?)"
+            ));
+            params.push(p.to_string());
+        }
         // Word-match tokenization (FULLTEXT) differs from the engine's
         // lowercase whitespace split — refuse loudly, never approximate.
         FilterOp::Match | FilterOp::MatchPrefix => {

@@ -82,6 +82,12 @@ implement the text ops natively and refuse `match`/`match-prefix`
 Absent-field rule (#85): missing field fails every value op (`Ne`
 included); present `null` compares as a value. Pushdowns must not
 reintroduce `OR IS NULL` shortcuts for `Ne`/`NotIn`.
+0.25.x ops (#96): `between`, `is-null`, `is-not-null`, `exists`, `like`,
+`ends-with` are contract. The pinned hakodb 0.25.6 engine only natively
+has `between` of these — the hako adapter emulates the other five
+driver-side via `conformance::doc_matches` (partition in its `list`) and
+must switch them to the native `Operator` arms when the engine releases
+them. SQL drivers push all six down natively.
 
 ## 6. Registration (the only core touchpoint)
 

@@ -153,6 +153,26 @@ fn to_param(v: &serde_json::Value) -> Option<P> {
     }
 }
 
+/// SQL-LIKE pattern → GLOB pattern (#96): `%`→`*`, `_`→`?`, `\` escapes
+/// the next char literally; GLOB metachars in literals are bracketed.
+fn like_to_glob(pattern: &str) -> String {
+    let lit = |c: char, out: &mut String| match c {
+        '*' | '?' | '[' => out.push_str(&format!("[{c}]")),
+        c => out.push(c),
+    };
+    let mut out = String::new();
+    let mut it = pattern.chars();
+    while let Some(c) = it.next() {
+        match c {
+            '%' => out.push('*'),
+            '_' => out.push('?'),
+            '\\' => lit(it.next().unwrap_or('\\'), &mut out),
+            c => lit(c, &mut out),
+        }
+    }
+    out
+}
+
 fn push_filter(sql: &mut String, f: &Filter, params: &mut Vec<P>) -> Result<(), AppError> {
     let col = jpath(&f.field);
     match f.op {
@@ -300,6 +320,43 @@ fn push_filter(sql: &mut String, f: &Filter, params: &mut Vec<P>) -> Result<(), 
                 }
                 None => return Err(AppError::BadRequest("array-all-eq needs a scalar".into())),
             }
+        }
+        // #96: 0.25.x ops. Between = inclusive bounds; presence via
+        // json_type (separates absent from present-null); ends-with via
+        // negative substr (byte-accurate, case-sensitive).
+        FilterOp::Between => {
+            let bounds = f.value.as_array().filter(|b| b.len() == 2)
+                .ok_or_else(|| AppError::BadRequest("between needs [lo, hi]".into()))?;
+            let lo = to_param(&bounds[0]).ok_or_else(|| AppError::BadRequest("between bounds need scalars".into()))?;
+            let hi = to_param(&bounds[1]).ok_or_else(|| AppError::BadRequest("between bounds need scalars".into()))?;
+            sql.push_str(&format!("({col} >= ? AND {col} <= ?)"));
+            params.push(lo);
+            params.push(hi);
+        }
+        FilterOp::IsNull => {
+            sql.push_str(&format!("json_type(data, {}) = 'null'", jpath_str(&f.field)));
+        }
+        FilterOp::IsNotNull => {
+            let path = jpath_str(&f.field);
+            sql.push_str(&format!("(json_type(data, {path}) IS NOT NULL AND json_type(data, {path}) <> 'null')"));
+        }
+        FilterOp::Exists => {
+            sql.push_str(&format!("json_type(data, {}) IS NOT NULL", jpath_str(&f.field)));
+        }
+        FilterOp::EndsWith => {
+            let Some(s) = f.value.as_str() else {
+                return Err(AppError::BadRequest("ends-with needs a string".into()));
+            };
+            sql.push_str(&format!("(typeof({col}) = 'text' AND substr({col}, -length(?)) = ?)"));
+            params.push(P::T(s.to_string()));
+            params.push(P::T(s.to_string()));
+        }
+        FilterOp::Like => {
+            let Some(p) = f.value.as_str() else {
+                return Err(AppError::BadRequest("like needs a string pattern".into()));
+            };
+            sql.push_str(&format!("(typeof({col}) = 'text' AND {col} GLOB ?)"));
+            params.push(P::T(like_to_glob(p)));
         }
         // Word-match tokenization (FTS5) differs from the engine's
         // lowercase whitespace split — refuse loudly, never approximate.
