@@ -165,10 +165,12 @@ fn push_filter(sql: &mut String, f: &Filter, params: &mut Vec<P>) -> Result<(), 
             None if f.value.is_null() => sql.push_str(&format!("{col} IS NULL")),
             None => sql.push_str("FALSE"),
         },
-        // Contract parity: a missing field = true for Ne (SQL NULL needs an explicit OR).
+        // Absent field fails Ne too (#85: engine 0.25 unified-match) — a
+        // plain <> excludes SQL NULL (absent and present-null alike; the
+        // present-null nuance is unobservable in sqlite's typed extract).
         FilterOp::Ne => match to_param(&f.value) {
             Some(p) => {
-                sql.push_str(&format!("({col} <> ? OR {col} IS NULL)"));
+                sql.push_str(&format!("{col} <> ?"));
                 params.push(p);
             }
             None => sql.push_str(&format!("{col} IS NOT NULL")),
@@ -243,17 +245,18 @@ fn push_filter(sql: &mut String, f: &Filter, params: &mut Vec<P>) -> Result<(), 
             }
             sql.push_str(&format!("({})", parts.join(" OR ")));
         }
-        // #84: engine NotIn — non-array/empty operand matches everything;
-        // missing field matches unless null is listed (Ne-pattern parts).
+        // #84/#85: engine NotIn — absent field fails closed; present
+        // values match everything for non-array/empty operands (presence
+        // via json_type, which separates present-null from absent).
         FilterOp::NotIn => match f.value.as_array() {
-            None => sql.push_str("TRUE"),
-            Some(arr) if arr.is_empty() => sql.push_str("TRUE"),
+            None => sql.push_str(&format!("json_type(data, {}) IS NOT NULL", jpath_str(&f.field))),
+            Some(arr) if arr.is_empty() => sql.push_str(&format!("json_type(data, {}) IS NOT NULL", jpath_str(&f.field))),
             Some(arr) => {
                 let mut parts = Vec::new();
                 for v in arr {
                     match to_param(v) {
                         Some(p) => {
-                            parts.push(format!("({col} <> ? OR {col} IS NULL)"));
+                            parts.push(format!("{col} <> ?"));
                             params.push(p);
                         }
                         None => parts.push(format!("{col} IS NOT NULL")),
@@ -1001,9 +1004,9 @@ mod tests {
         let (s, p) = frag(&filter("aktif", FilterOp::Eq, serde_json::json!(true)));
         assert_eq!(p, vec!["I(1)"]);
         assert!(s.ends_with("= ?"));
-        // Ne over a missing field = true via OR IS NULL (contract parity).
+        // Ne over a missing field = false (#85 unified-match): plain <>.
         let (s, _) = frag(&filter("x", FilterOp::Ne, serde_json::json!(1)));
-        assert!(s.contains("OR") && s.contains("IS NULL"));
+        assert!(s.contains("<>") && !s.contains("OR"));
         // Eq null → IS NULL; array-contains via uniform json_each.
         let (s, _) = frag(&filter("x", FilterOp::Eq, serde_json::json!(null)));
         assert!(s.contains("IS NULL"));
@@ -1018,9 +1021,9 @@ mod tests {
         let (s, p) = frag(&filter("title", FilterOp::StartsWith, serde_json::json!("He")));
         assert!(s.contains("substr") && p == vec!["T(He)", "T(He)"]);
         let (s, _) = frag(&filter("n", FilterOp::NotIn, serde_json::json!([1, 2])));
-        assert!(s.contains("AND") && s.contains("IS NULL"));
+        assert!(s.contains("AND") && s.contains("<>") && !s.contains("IS NULL"));
         let (s, _) = frag(&filter("n", FilterOp::NotIn, serde_json::json!(5)));
-        assert_eq!(s, "TRUE");
+        assert!(s.contains("json_type") && s.contains("IS NOT NULL"), "{s}");
         let (s, p) = frag(&filter("tags", FilterOp::ArrayAllEq, serde_json::json!("x")));
         assert!(s.contains("NOT EXISTS") && p == vec!["T(x)"]);
         assert!(frag_err(&filter("title", FilterOp::Match, serde_json::json!("x"))));

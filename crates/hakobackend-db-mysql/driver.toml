@@ -19,5 +19,5 @@ drop_index = true
 nested = "Subcollections flattened (posts_revisions) + _collectionPath in JSON (stripped on read)"
 cursor = "startAt/startAfter/endAt/endBefore + offset supported (CAST(? AS JSON) type-strict)"
 compare = "JSON vs CAST(? AS JSON): type-strict across numbers/strings/bools (contract parity)"
-ne_null = "Ne over a missing field = true (contract parity) via OR ... IS NULL"
+ne_null = "Absent field fails Ne (unified-match, #85) — plain <> excludes SQL NULL"
 internal = "Collections/tables with the `__` prefix (sessions, registry) + `__fts_*` columns hidden"

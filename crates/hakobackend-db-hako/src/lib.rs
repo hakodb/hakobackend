@@ -2239,6 +2239,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+    /// Absent-field semantics on hakodb 0.25.6 (#85): every value op
+    /// fails closed on a missing field (incl. Ne/NotIn); a present null
+    /// is a value and compares normally. Locks the contract the
+    /// conformance reference and SQL drivers now mirror.
+    #[tokio::test]
+    async fn presence_semantics_absent_field() {
+        use hakobackend_core::{Filter, FilterOp, QueryOptions};
+        let dir = std::env::temp_dir().join(format!("hakobackend_probe_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = HakoDb::open(dir.to_string_lossy().as_ref()).unwrap();
+        let put = |id: &str, v: serde_json::Value| hakobackend_core::Doc {
+            id: id.into(),
+            data: if v.is_null() && id == "missing" { Default::default() } else { [("n".to_string(), v)].into_iter().collect() },
+        };
+        db.set("t", "one", put("one", serde_json::json!(1)), false).await.unwrap();
+        db.set("t", "two", put("two", serde_json::json!(2)), false).await.unwrap();
+        db.set("t", "missing", put("missing", serde_json::json!(null)), false).await.unwrap();
+        db.set("t", "nullv", put("nullv", serde_json::json!(null)), false).await.unwrap();
+        let ids = |op: FilterOp, v: serde_json::Value| {
+            let db = &db;
+            async move {
+                let mut q = QueryOptions::default();
+                q.filters.push(Filter { field: "n".into(), op, value: v });
+                let mut out: Vec<String> = db.list("t", &q).await.unwrap().iter().map(|d| d.id.clone()).collect();
+                out.sort();
+                out
+            }
+        };
+        assert_eq!(ids(FilterOp::Ne, serde_json::json!(1)).await, vec!["nullv", "two"]);
+        assert_eq!(ids(FilterOp::NotIn, serde_json::json!([1])).await, vec!["nullv", "two"]);
+        assert_eq!(ids(FilterOp::NotIn, serde_json::json!(5)).await, vec!["nullv", "one", "two"]);
+        assert_eq!(ids(FilterOp::NotIn, serde_json::json!([])).await, vec!["nullv", "one", "two"]);
+        assert_eq!(ids(FilterOp::Ne, serde_json::json!(null)).await, vec!["one", "two"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// TtlDb over native aggregation stays EXACT: well-formed expired docs
     /// are subtracted; malformed stamps (float/string/bool/<=0) are immortal
     /// and remain in the totals — exactly the convention.
@@ -2377,11 +2414,14 @@ mod tests {
         assert!(v1.is_some(), "counter version after write");
         assert!(db.doc_version("t", "nope").await.unwrap().is_none());
         drop(db);
-        // Reopen: version map is memory-only, so the counter is gone and
-        // the pre-check stays cold — but get_json still ETags from the
-        // view's logical time (free, already in hand).
+        // Reopen: hakodb 0.25.6 keeps a version available across reopen
+        // (the 0.21 memory-only map returned None) — the exact value is
+        // time-derived and may differ; the contract only needs monotonic
+        // + stable within a session (equality ⇒ unchanged).
         let db2 = HakoDb::open(&p).unwrap();
-        assert!(db2.doc_version("t", "v1").await.unwrap().is_none());
+        let reopened = db2.doc_version("t", "v1").await.unwrap();
+        assert!(reopened.is_some(), "version available after reopen on 0.25.6");
+        assert_eq!(db2.doc_version("t", "v1").await.unwrap(), reopened);
         let raw = db2.get_json("t", "v1").await.unwrap().unwrap();
         let v2 = raw.version;
         assert!(v2.is_some(), "time ETag post-fetch");

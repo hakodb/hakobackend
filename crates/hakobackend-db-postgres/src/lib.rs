@@ -129,17 +129,20 @@ fn push_filter(sql: &mut String, f: &Filter, n: &mut i32, params: &mut Vec<serde
             sql.push_str(&format!("({})", parts.join(" OR ")));
             params.extend(arr.iter().cloned());
         }
-        // #84: engine NotIn — non-array/empty operand matches everything.
+        // #84/#85: engine NotIn — absent field (SQL NULL here) fails
+        // closed; present values match everything for non-array/empty
+        // operands (jsonb present-null is not SQL NULL, so the presence
+        // guard stays exact on postgres).
         FilterOp::NotIn => match f.value.as_array() {
-            None => sql.push_str("TRUE"),
-            Some(arr) if arr.is_empty() => sql.push_str("TRUE"),
+            None => sql.push_str(&format!("{col} IS NOT NULL")),
+            Some(arr) if arr.is_empty() => sql.push_str(&format!("{col} IS NOT NULL")),
             Some(arr) => {
                 let mut parts = Vec::new();
                 for v in arr {
                     if v.is_null() {
                         parts.push(format!("{col} IS NOT NULL"));
                     } else {
-                        parts.push(format!("({col} <> {} OR {col} IS NULL)", ph()));
+                        parts.push(format!("{col} <> {}", ph()));
                         params.push(v.clone());
                     }
                 }
@@ -895,7 +898,7 @@ mod tests {
         let (s, _) = frag(&filter("title", FilterOp::StartsWith, serde_json::json!("He")));
         assert!(s.contains("LIKE $1 || '%'"));
         let (s, _) = frag(&filter("n", FilterOp::NotIn, serde_json::json!([1, 2])));
-        assert!(s.contains("AND") && s.contains("IS NULL"));
+        assert!(s.contains("AND") && s.contains("<>") && !s.contains("IS NULL"));
         let (s, _) = frag(&filter("tags", FilterOp::ArrayAllEq, serde_json::json!("x")));
         assert!(s.contains("IS DISTINCT FROM"));
         assert!(frag_err(&filter("title", FilterOp::Match, serde_json::json!("x"))));
