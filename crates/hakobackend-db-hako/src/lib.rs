@@ -470,9 +470,9 @@ impl HakoDb {
         q: &QueryOptions,
         kind: &str,
     ) -> Result<f64, AppError> {
-        // Emulated filter present (#96): list-reduce (list() serves the
-        // emulated semantics), same values as the native aggregate.
-        if has_emulated(q) {
+        // Emulated/complex filter present (#96/#104): list-reduce
+        // (list() serves those semantics), same values as native.
+        if has_emulated(q) || q.has_complex() {
             let nums: Vec<f64> = self
                 .list(collection, q)
                 .await?
@@ -735,10 +735,11 @@ impl Database for HakoDb {
         // direction): no limit pushdown there, then apply cursor+offset+limit
         // exactly as before.
         let cursor = has_cursor(q);
-        // Emulated ops (#96): native subset query (no limit pushdown),
-        // then conformance post-filter + sort_and_limit over the full
-        // filter set — identical results, scan-class cost (documented).
-        if has_emulated(q) {
+        // Driver-side shapes (#96/#104): emulated ops, not-groups, and
+        // empty elemMatch clauses (fail-closed, never vacuous) run as
+        // native-subset query + conformance post-filter (full options
+        // predicate) + sort_and_limit — identical results, scan cost.
+        if has_emulated(q) || !q.not_groups.is_empty() || q.elem_match.iter().any(|em| em.filters.is_empty()) {
             let mut query = hakodb::query::query::Query::new(collection);
             for f in q.filters.iter().filter(|f| !is_emulated_op(f.op)) {
                 let hf = map_filter(f)?;
@@ -754,7 +755,7 @@ impl Database for HakoDb {
             .map_err(|e| AppError::Internal(e.to_string()))??;
             let docs: Vec<Doc> = docs
                 .into_iter()
-                .filter(|d| hakobackend_core::conformance::doc_matches(d, &q.filters))
+                .filter(|d| hakobackend_core::conformance::doc_matches_options(d, q))
                 .collect();
             return Ok(hakobackend_core::conformance::sort_and_limit(docs, q));
         }
@@ -762,6 +763,24 @@ impl Database for HakoDb {
         for f in &q.filters {
             let hf = map_filter(f)?;
             query = query.where_filter(&hf.field, hf.op, hf.value);
+        }
+        // Or-groups + elemMatch translate natively (#104): engine or
+        // semantics are flattened-any, exactly the contract's.
+        for group in &q.or_groups {
+            for f in group {
+                let hf = map_filter(f)?;
+                query = query.or_where(&hf.field, hf.op, hf.value);
+            }
+        }
+        for em in &q.elem_match {
+            if em.filters.is_empty() {
+                return Err(AppError::BadRequest("elem_match needs at least one sub-filter".into()));
+            }
+            let mut subs = Vec::with_capacity(em.filters.len());
+            for f in &em.filters {
+                subs.push(map_filter(f)?);
+            }
+            query = query.elem_match(&em.field, subs);
         }
         for o in &q.order_by {
             query = query.order_by(&o.field, matches!(o.direction, hakobackend_core::Direction::Asc));
@@ -1076,7 +1095,7 @@ impl Database for HakoDb {
     ) -> Result<Vec<hakobackend_core::GroupAggRow>, AppError> {
         use hakobackend_core::AggOp;
         let count_only = ops.len() == 1 && matches!(ops[0], AggOp::Count);
-        let native_ok = count_only && !has_cursor(q) && !has_emulated(q) && q.filters.is_empty();
+        let native_ok = count_only && !has_cursor(q) && !has_emulated(q) && !q.has_complex() && q.filters.is_empty();
         if native_ok {
             let db = self.inner.clone();
             let (c, gf) = (collection.to_string(), group_field.to_string());
@@ -1113,7 +1132,7 @@ impl Database for HakoDb {
         // unfiltered, O(index) eq-filtered, sweep otherwise — no per-doc
         // decode/convert/transfer). Cursor shapes keep the legacy path:
         // native aggregation ignores cursor bounds, the contract counts them.
-        if has_cursor(q) || has_emulated(q) {
+        if has_cursor(q) || has_emulated(q) || q.has_complex() {
             return Ok(self.list(collection, q).await?.len() as u64);
         }
         let mut query = hakodb::query::query::Query::new(collection);
@@ -1614,16 +1633,16 @@ impl Database for HakoDb {
         filters: &QueryOptions,
         max_distance: Option<f64>,
     ) -> Result<Vec<hakobackend_core::ScoredDoc>, AppError> {
-        // Emulated admission op (#96): over-fetch unfiltered native hits
-        // (contract k cap), post-filter by admission + cap, truncate.
-        if has_emulated(filters) {
+        // Emulated/complex admission (#96/#104): over-fetch unfiltered
+        // native hits (contract k cap), post-filter, truncate.
+        if has_emulated(filters) || filters.has_complex() {
             let rows = self
                 .vector_search(collection, field, query, hakobackend_core::MAX_VECTOR_K, _metric)
                 .await?;
             let mut hits: Vec<_> = rows
                 .into_iter()
                 .filter(|h| {
-                    hakobackend_core::conformance::doc_matches(&h.doc, &filters.filters)
+                    hakobackend_core::conformance::doc_matches_options(&h.doc, filters)
                         && max_distance.is_none_or(|cap| h.score <= cap)
                 })
                 .collect();
@@ -1711,15 +1730,15 @@ impl Database for HakoDb {
         rrf_k: usize,
         filters: &QueryOptions,
     ) -> Result<Vec<hakobackend_core::HybridDoc>, AppError> {
-        // Emulated admission op (#96): same over-fetch + post-filter
-        // shape as the vector lane (hybrid_search delegates natively).
-        if has_emulated(filters) {
+        // Emulated/complex admission (#96/#104): same over-fetch +
+        // post-filter shape as the vector lane.
+        if has_emulated(filters) || filters.has_complex() {
             let rows = self
                 .hybrid_search(collection, text_field, text_query, vec_field, query, hakobackend_core::MAX_VECTOR_K, rrf_k)
                 .await?;
             let mut hits: Vec<_> = rows
                 .into_iter()
-                .filter(|h| hakobackend_core::conformance::doc_matches(&h.doc, &filters.filters))
+                .filter(|h| hakobackend_core::conformance::doc_matches_options(&h.doc, filters))
                 .collect();
             hits.truncate(k);
             return Ok(hits);
