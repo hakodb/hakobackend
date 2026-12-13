@@ -220,7 +220,7 @@ pub fn matches_group(table: &str, target: &str) -> bool {
 }
 
 fn matches_full(doc: &Doc, q: &QueryOptions) -> bool {
-    hakobackend_core::conformance::doc_matches(doc, &q.filters) && hakobackend_core::conformance::matches_cursor(doc, q)
+    hakobackend_core::conformance::doc_matches_options(doc, q) && hakobackend_core::conformance::matches_cursor(doc, q)
 }
 
 /// Options for snapshot: filters only (no limit/cursor/offset — diff needs the universe).

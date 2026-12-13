@@ -644,6 +644,13 @@ impl Database for MysqlDb {
     }
 
     async fn list(&self, collection: &str, q: &QueryOptions) -> Result<Vec<Doc>, AppError> {
+        // Complex shape (#104): or/not/elemMatch + composite cursors ride
+        // conformance filtering (SQL bounds are single-field only).
+        if q.has_complex() || q.has_composite_cursor() {
+            let all = self.list(collection, &QueryOptions::default()).await?;
+            let docs: Vec<Doc> = all.into_iter().filter(|d| hakobackend_core::conformance::doc_matches_options(d, q)).collect();
+            return Ok(hakobackend_core::conformance::sort_and_limit(docs, q));
+        }
         let table = hakobackend_core::flat_table_name(collection);
         self.ensure_table(&table).await?;
         let (where_, mut params) = build_where(collection, q)?;

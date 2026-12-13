@@ -479,7 +479,7 @@ impl Database for RethinkDb {
         let docs: Vec<Doc> = rows
             .into_iter()
             .filter_map(from_rethink)
-            .filter(|d| doc_matches(d, &q.filters) && matches_cursor(d, q))
+            .filter(|d| hakobackend_core::conformance::doc_matches_options(d, q) && matches_cursor(d, q))
             .collect();
         Ok(sort_and_limit(docs, q))
     }

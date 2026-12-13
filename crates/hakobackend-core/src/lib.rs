@@ -237,10 +237,31 @@ pub enum Direction {
 /// List/query options — parsed from `?options=<json>` exactly like the legacy server.
 /// Legacy camelCase keys (`orderBy`, `startAt`, …) are accepted via alias.
 /// `offset` is a new capability (legacy lacked it; HakoDB/Firestore-style).
+/// One elemMatch clause (#104): the stored field must be an array
+/// containing an element where ALL sub-filters hold. Sub-filter fields
+/// are element-relative paths (`""` = the element value itself).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ElemMatch {
+    pub field: String,
+    #[serde(default)]
+    pub filters: Vec<Filter>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct QueryOptions {
     #[serde(default)]
     pub filters: Vec<Filter>,
+    /// OR groups (#104): the doc matches when ANY filter in ANY group
+    /// matches (engine flattened-any semantics), ANDed with `filters`.
+    #[serde(default)]
+    pub or_groups: Vec<Vec<Filter>>,
+    /// NOT groups (#104): the doc matches when NO group fully matches
+    /// (every filter in the group), ANDed with everything else.
+    #[serde(default)]
+    pub not_groups: Vec<Vec<Filter>>,
+    /// elemMatch clauses (#104), ANDed with everything else.
+    #[serde(default)]
+    pub elem_match: Vec<ElemMatch>,
     #[serde(default)]
     pub fields: Vec<String>,
     #[serde(default, alias = "orderBy")]
@@ -255,6 +276,25 @@ pub struct QueryOptions {
     pub end_at: Option<serde_json::Value>,
     #[serde(default, alias = "endBefore")]
     pub end_before: Option<serde_json::Value>,
+}
+
+impl QueryOptions {
+    /// Or/not/elemMatch shape present (#104) — drivers that cannot push
+    /// the full shape down fall back to conformance filtering.
+    pub fn has_complex(&self) -> bool {
+        !self.or_groups.is_empty() || !self.not_groups.is_empty() || !self.elem_match.is_empty()
+    }
+    /// Composite (tuple) cursor bound present (#104): any bound is an
+    /// array matching a multi-field `order_by`. SQL drivers push scalar
+    /// cursors into WHERE; tuple bounds ride the in-memory path.
+    pub fn has_composite_cursor(&self) -> bool {
+        if self.order_by.len() <= 1 {
+            return false;
+        }
+        [&self.start_at, &self.start_after, &self.end_at, &self.end_before]
+            .iter()
+            .any(|b| b.as_ref().and_then(|v| v.as_array()).is_some_and(|a| a.len() == self.order_by.len()))
+    }
 }
 
 // --- Path: even/odd rules (server.ts:getPathInfo) ---
@@ -1866,6 +1906,56 @@ pub mod conformance {
         filters.iter().all(|f| filter_matches(doc, f))
     }
 
+    /// One elemMatch sub-filter against one array element (#104):
+    /// empty field compares the element itself; a non-empty path
+    /// requires a Map element (fail-closed, engine semantics).
+    fn elem_filter_matches(elem: &serde_json::Value, f: &Filter) -> bool {
+        if f.field.is_empty() {
+            let tmp = Doc { id: String::new(), data: [("_".to_string(), elem.clone())].into_iter().collect() };
+            return filter_matches(&tmp, &Filter { field: "_".into(), op: f.op, value: f.value.clone() });
+        }
+        match elem.as_object() {
+            Some(obj) => {
+                let tmp = Doc {
+                    id: String::new(),
+                    data: obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                };
+                filter_matches(&tmp, f)
+            }
+            None => false,
+        }
+    }
+
+    /// Full-options predicate (#104): main filters AND (any or-group
+    /// filter matches) AND (no not-group fully matches) AND (every
+    /// elemMatch clause has a matching element). Empty elemMatch
+    /// sub-filters fail closed (engine refuses the clause at plan time).
+    pub fn doc_matches_options(doc: &Doc, q: &QueryOptions) -> bool {
+        if !doc_matches(doc, &q.filters) {
+            return false;
+        }
+        if !q.or_groups.is_empty()
+            && !q.or_groups.iter().any(|g| g.iter().any(|f| filter_matches(doc, f)))
+        {
+            return false;
+        }
+        if q.not_groups.iter().any(|g| g.iter().all(|f| filter_matches(doc, f))) {
+            return false;
+        }
+        for em in &q.elem_match {
+            if em.filters.is_empty() {
+                return false;
+            }
+            let hit = nested(&doc.data, &em.field)
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| arr.iter().any(|e| em.filters.iter().all(|f| elem_filter_matches(e, f))));
+            if !hit {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Grouped-aggregation reduce (#86/#97): groups docs by the (possibly
     /// dotted) `group_field` value in first-encounter order. Docs where
     /// the field is **absent** are excluded from grouping entirely
@@ -1923,17 +2013,46 @@ pub mod conformance {
     /// startAt `>=`, startAfter `>`, endAt `<=`, endBefore `<` on the reference field.
     /// Bound present + missing/null/incomparable value = false.
     /// Sort direction is IGNORED (legacy parity).
-    pub fn matches_cursor(doc: &Doc, q: &QueryOptions) -> bool {
-        // "id" is not part of data — support it as the fallback reference field.
-        let owned;
-        let v = match nested(&doc.data, cursor_field(q)) {
+    /// One order-field component value for cursor comparison ("id"
+    /// lives outside data — synthesized like the single-field path).
+    fn cursor_component<'a>(doc: &'a Doc, field: &str, owned: &'a mut Option<serde_json::Value>) -> Option<&'a serde_json::Value> {
+        match nested(&doc.data, field) {
             Some(v) => Some(v),
-            None if cursor_field(q) == "id" => {
-                owned = serde_json::Value::String(doc.id.clone());
-                Some(&owned)
+            None if field == "id" => {
+                *owned = Some(serde_json::Value::String(doc.id.clone()));
+                owned.as_ref()
             }
             None => None,
-        };
+        }
+    }
+
+    /// Doc-vs-bound ordering for one cursor bound (#104): an array bound
+    /// whose length matches a multi-field `order_by` compares
+    /// lexicographically over the tuple; anything else is the legacy
+    /// single-reference-field comparison. Direction is ignored for
+    /// both (legacy parity — sort direction never flips bounds).
+    fn bound_ordering(doc: &Doc, q: &QueryOptions, bound: &serde_json::Value) -> Option<Ordering> {
+        if q.order_by.len() > 1 {
+            if let Some(items) = bound.as_array() {
+                if items.len() == q.order_by.len() {
+                    for (o, item) in q.order_by.iter().zip(items.iter()) {
+                        let mut owned = None;
+                        let x = cursor_component(doc, &o.field, &mut owned)?;
+                        match cmp_json(x, item)? {
+                            Ordering::Equal => continue,
+                            ord => return Some(ord),
+                        }
+                    }
+                    return Some(Ordering::Equal);
+                }
+            }
+        }
+        let mut owned = None;
+        let x = cursor_component(doc, cursor_field(q), &mut owned)?;
+        cmp_json(x, bound)
+    }
+
+    pub fn matches_cursor(doc: &Doc, q: &QueryOptions) -> bool {
         let checks: [(Option<&serde_json::Value>, fn(Ordering) -> bool); 4] = [
             (q.start_at.as_ref(), |o| o != Ordering::Less),
             (q.start_after.as_ref(), |o| o == Ordering::Greater),
@@ -1942,8 +2061,7 @@ pub mod conformance {
         ];
         for (bound, ok) in checks {
             let Some(b) = bound else { continue };
-            let Some(x) = v else { return false };
-            let Some(o) = cmp_json(x, b) else { return false };
+            let Some(o) = bound_ordering(doc, q, b) else { return false };
             if !ok(o) {
                 return false;
             }
@@ -2283,6 +2401,49 @@ pub mod conformance {
             assert_eq!(n, 0, "no-match patch is a no-op");
         }
 
+        // 5g. Query shape (#104): or-groups (flattened-any), not-groups
+        // (no group fully matches), elemMatch (per-element AND), and
+        // composite (tuple) cursors over multi-field order_by.
+        {
+            let gc = format!("{coll}_q104");
+            for doc in [
+                serde_json::json!({"name": "a", "age": 30, "tags": [{"sku": "x1", "qty": 2}, {"sku": "y1", "qty": 1}]}),
+                serde_json::json!({"name": "b", "age": 20, "tags": [{"sku": "x2", "qty": 5}]}),
+                serde_json::json!({"name": "c", "age": 10, "tags": []}),
+            ] {
+                db.insert(&gc, mk(doc)).await.unwrap();
+            }
+            let cnt = |build: &dyn Fn(&mut QueryOptions)| {
+                let gc = gc.clone();
+                let mut q = QueryOptions::default();
+                build(&mut q);
+                async move { db.list(&gc, &q).await.unwrap().len() }
+            };
+            let gt = |field: &str, v: i64| Filter { field: field.into(), op: FilterOp::Gt, value: serde_json::json!(v) };
+            let eq = |field: &str, v: &str| Filter { field: field.into(), op: FilterOp::Eq, value: serde_json::json!(v) };
+            assert_eq!(cnt(&|q: &mut QueryOptions| q.or_groups = vec![vec![gt("age", 25)], vec![eq("name", "b")]]).await, 2);
+            assert_eq!(cnt(&|q: &mut QueryOptions| q.not_groups = vec![vec![Filter { field: "age".into(), op: FilterOp::Gte, value: serde_json::json!(20) }]]).await, 1);
+            assert_eq!(cnt(&|q: &mut QueryOptions| q.elem_match = vec![ElemMatch { field: "tags".into(), filters: vec![eq("sku", "x1")] }]).await, 1);
+            assert_eq!(cnt(&|q: &mut QueryOptions| q.elem_match = vec![ElemMatch { field: "tags".into(), filters: vec![gt("qty", 4)] }]).await, 1);
+            assert_eq!(cnt(&|q: &mut QueryOptions| q.elem_match = vec![ElemMatch { field: "tags".into(), filters: vec![eq("sku", "x1"), gt("qty", 4)] }]).await, 0);
+            assert_eq!(cnt(&|q: &mut QueryOptions| q.elem_match = vec![ElemMatch { field: "tags".into(), filters: vec![] }]).await, 0);
+            // Composite cursor: order (age asc, name asc) -> c(10), b(20), a(30).
+            let names = |build: &dyn Fn(&mut QueryOptions)| {
+                let gc = gc.clone();
+                let mut q = QueryOptions::default();
+                q.order_by = vec![
+                    OrderBy { field: "age".into(), direction: Direction::Asc },
+                    OrderBy { field: "name".into(), direction: Direction::Asc },
+                ];
+                build(&mut q);
+                async move {
+                    db.list(&gc, &q).await.unwrap().iter().map(|d| d.data.get("name").cloned()).collect::<Vec<_>>()
+                }
+            };
+            assert_eq!(names(&|q: &mut QueryOptions| q.start_after = Some(serde_json::json!([20, "b"]))).await, vec![Some(serde_json::json!("a"))]);
+            assert_eq!(names(&|q: &mut QueryOptions| q.end_before = Some(serde_json::json!([20, "b"]))).await, vec![Some(serde_json::json!("c"))]);
+        }
+
         // 6. set merge=false replaces; merge=true shallow-merges.
         db.set(&coll, &d.id, mk(serde_json::json!({"name": "a2"})), false)
             .await
@@ -2555,7 +2716,7 @@ pub mod conformance {
                 .lock()
                 .unwrap()
                 .get(collection)
-                .map(|t| t.values().filter(|d| doc_matches(d, &q.filters)).cloned().collect())
+                .map(|t| t.values().filter(|d| doc_matches_options(d, q)).cloned().collect())
                 .unwrap_or_default();
             Ok(sort_and_limit(docs, q))
         }

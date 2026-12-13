@@ -148,8 +148,13 @@ Every create stamps `createdAt` + `updatedAt` (user values win); every
 rewrite preserves `createdAt` and refreshes `updatedAt` (ISO-8601 UTC).
 
 ## 5. Universal query (`?options=` JSON)
-`filters[]` (`field`, `op`, `value`), `fields[]`, `orderBy[]`, `limit`, `offset` (new, HakoDB-style),
-`startAt/startAfter/endAt/endBefore`. Wire operators = legacy symbolic
+`filters[]` (`field`, `op`, `value`), `or_groups[]`/`not_groups[]`
+(groups of filters: or = any filter in any group matches; not = no group
+fully matches), `elem_match[]` (`{field, filters}` — some array element
+matches all sub-filters; `""` sub-field = the element itself), `fields[]`,
+`orderBy[]`, `limit`, `offset` (new, HakoDB-style),
+`startAt/startAfter/endAt/endBefore` (array bounds = composite tuple
+cursors over multi-field `orderBy`, lexicographic). Wire operators = legacy symbolic
 (`== != > < >= <= array-contains array-contains-any in`) — word forms
 (`eq gt …`) also accepted. Cursors = bound values on `orderBy[0]` (or `id`);
 sort direction ignored (legacy parity); missing field + cursor = dropped.
