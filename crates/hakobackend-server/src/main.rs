@@ -838,6 +838,8 @@ fn build_router(state: AppState, allowed_hosts: Vec<String>, compress_cfg: bool)
         // them exactly like direct calls.
         .route("/api/vector-index", post(vector_index_create).get(vector_index_status))
         .route("/api/vector-search/{*path}", post(vector_search))
+        .route("/api/vector-search-batch/{*path}", post(vector_search_batch))
+        .route("/api/explain/{*path}", post(explain_handler))
         // Hybrid retrieval (#193): FTS + KNN fused with RRF; native-only.
         .route("/api/hybrid-search/{*path}", post(hybrid_search))
         // Graph BFS (issue #53): same static-path rule as vector.
@@ -5423,6 +5425,113 @@ async fn vector_search(
     }
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct VectorSearchBatchBody {
+    field: String,
+    queries: Vec<Vec<f64>>,
+    #[serde(default)]
+    k: Option<usize>,
+    #[serde(default)]
+    metric: Option<String>,
+}
+
+/// Batch KNN (#106): one hit list per query vector, input order.
+async fn vector_search_batch(
+    State(s): State<AppState>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Path(path): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    Json(body): Json<VectorSearchBatchBody>,
+) -> impl IntoResponse {
+    let collection = path.trim_matches('/').to_string();
+    if collection.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "vector-search-batch needs a collection path");
+    }
+    if denied_internal(&collection).is_some() {
+        return err(StatusCode::FORBIDDEN, "reserved __ prefix");
+    }
+    if let Some(r) = valid_names(&collection, None) {
+        return r;
+    }
+    if body.field.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "field required");
+    }
+    if body.queries.iter().any(|v| v.is_empty() || v.iter().any(|f| !f.is_finite())) {
+        return err(StatusCode::BAD_REQUEST, "each query needs >= 1 finite floats");
+    }
+    let k = body.k.unwrap_or(10);
+    if k == 0 || k > hakobackend_core::MAX_VECTOR_K {
+        return err(StatusCode::BAD_REQUEST, format!("k out of range 1..={}", hakobackend_core::MAX_VECTOR_K));
+    }
+    let metric = match parse_vector_metric(body.metric.as_deref()) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let dbname = match resolve_db_name(&q) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let hot = s.hot().await;
+    let dbh = match hot.db_for(&dbname) {
+        Ok(h) => h,
+        Err(r) => return r,
+    };
+    let pol = dotted(&dbname, &collection);
+    if !hot.policy.allow(auth.as_ref(), &pol, Method::List, None) {
+        return forbidden();
+    }
+    let stored = stored(&collection);
+    let queries: Vec<Vec<f32>> = body.queries.iter().map(|v| v.iter().map(|f| *f as f32).collect()).collect();
+    match dbh.vector_search_batch(&stored, &body.field, &queries, k, metric).await {
+        Ok(hits) => Json(serde_json::json!(hits)).into_response(),
+        Err(e) => err_code(StatusCode::from_u16(e.status_code()).unwrap(), e.to_string(), e.code()),
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ExplainBody {
+    #[serde(default)]
+    options: QueryOptions,
+}
+
+/// Query plan introspection (#106): driver explain report as JSON.
+async fn explain_handler(
+    State(s): State<AppState>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Path(path): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    Json(body): Json<ExplainBody>,
+) -> impl IntoResponse {
+    let collection = path.trim_matches('/').to_string();
+    if collection.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "explain needs a collection path");
+    }
+    if denied_internal(&collection).is_some() {
+        return err(StatusCode::FORBIDDEN, "reserved __ prefix");
+    }
+    if let Some(r) = valid_names(&collection, None) {
+        return r;
+    }
+    let dbname = match resolve_db_name(&q) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let hot = s.hot().await;
+    let dbh = match hot.db_for(&dbname) {
+        Ok(h) => h,
+        Err(r) => return r,
+    };
+    let pol = dotted(&dbname, &collection);
+    if !hot.policy.allow(auth.as_ref(), &pol, Method::List, None) {
+        return forbidden();
+    }
+    let stored = stored(&collection);
+    match dbh.engine_explain(&stored, &body.options).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => driver_err(e),
+    }
+}
+
 // --- Graph traversal: uniform contract, native-only serving ---
 //
 // Only the hako driver serves walks (backlink index); other drivers
@@ -7920,6 +8029,76 @@ mod tests {
             let keys: Vec<&str> = node["doc"].as_object().unwrap().keys().map(|k| k.as_str()).collect();
             assert!(keys.iter().all(|k| *k == "cat"), "projected keys: {keys:?}");
         }
+    }
+
+    /// Batch vector search + explain over HTTP (#106).
+    #[tokio::test]
+    async fn vector_batch_explain_http() {
+        use tower::ServiceExt;
+        async fn call(
+            app: Router,
+            method: &str,
+            uri: &str,
+            body: Option<serde_json::Value>,
+        ) -> (StatusCode, Vec<u8>) {
+            let b = Request::builder().method(method).uri(uri);
+            let req = match body {
+                Some(v) => b
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(v.to_string()))
+                    .unwrap(),
+                None => b.body(axum::body::Body::empty()).unwrap(),
+            };
+            let res = app.oneshot(req).await.unwrap();
+            let status = res.status();
+            let body = axum::body::to_bytes(res.into_body(), 8 * 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec();
+            (status, body)
+        }
+        let dir = std::env::temp_dir().join(format!("hakobackend_rbw_vbatch106_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pol = dir.join("policy.toml");
+        std::fs::write(&pol, "[defaults]\nread = \"public\"\nwrite = \"public\"\n").unwrap();
+        let raw: Arc<dyn Database> =
+            Arc::new(HakoDb::open(dir.join("h.ub").to_string_lossy().as_ref()).unwrap());
+        let policy_hot = Arc::new(PolicyHot::new(Some(pol.to_string_lossy().into_owned())));
+        let chain_root: Arc<AuthChain> =
+            Arc::new(open_chain(&AuthSpec::Off, None, None).expect("off chain builds"));
+        let dbs: HashMap<String, Arc<dyn Database>> =
+            HashMap::from([("default".to_string(), raw.clone())]);
+        let st = finish_state(raw.clone(), dbs, policy_hot, chain_root, dir).await;
+        let app = build_router(st.clone(), vec![], false);
+        let (s, b) = call(app.clone(), "POST", "/api/vector-index",
+            Some(serde_json::json!({"collection": "pts", "field": "emb", "dim": 2}))).await;
+        assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        for (id, emb) in [("a", "[1.0,0.0]"), ("b", "[0.0,1.0]")] {
+            let (s, _) = call(app.clone(), "PUT", &format!("/api/collections/pts/{id}"),
+                Some(serde_json::json!({"n": 1, "emb": serde_json::from_str::<serde_json::Value>(emb).unwrap()}))).await;
+            assert_eq!(s, StatusCode::OK);
+        }
+        // Poll readiness then batch.
+        for _ in 0..60 {
+            let (s, b) = call(app.clone(), "GET", "/api/vector-index?collection=pts&field=emb", None).await;
+            if s == StatusCode::OK && serde_json::from_slice::<serde_json::Value>(&b).map(|v| v["ready"] == serde_json::json!(true)).unwrap_or(false) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+        let (s, b) = call(app.clone(), "POST", "/api/vector-search-batch/pts",
+            Some(serde_json::json!({"field": "emb", "queries": [[1.0, 0.0], [0.0, 1.0]], "k": 1}))).await;
+        assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v[0][0]["id"], "a");
+        assert_eq!(v[1][0]["id"], "b");
+        let (s, b) = call(app.clone(), "POST", "/api/explain/pts",
+            Some(serde_json::json!({"options": {"filters": [{"field": "n", "op": "==", "value": 1}]}}))).await;
+        assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["collection"], serde_json::json!("pts"));
+        assert!(v["scan"].as_str().is_some_and(|s| !s.is_empty()), "explain: {v}");
     }
 
     /// GraphRAG HTTP loop (hako native): pagerank over the ref chain,

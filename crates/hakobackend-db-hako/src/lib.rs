@@ -1672,6 +1672,88 @@ impl Database for HakoDb {
         Ok(self.inner.vector_index_complete(collection, field))
     }
 
+    async fn vector_search_batch(
+        &self,
+        collection: &str,
+        field: &str,
+        queries: &[Vec<f32>],
+        k: usize,
+        _metric: hakobackend_core::VectorMetric,
+    ) -> Result<Vec<Vec<hakobackend_core::ScoredDoc>>, AppError> {
+        let db = self.inner.clone();
+        let (c, f) = (collection.to_string(), field.to_string());
+        let qs: Vec<Vec<f32>> = queries.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let metric = db.vector_metric(&c, &f).unwrap_or(hakodb::index::vector::Metric::Cosine);
+            let refs: Vec<&[f32]> = qs.iter().map(|v| v.as_slice()).collect();
+            let rows = db.find_near_batch(&c, &f, &refs, k).map_err(|e| {
+                let m = e.to_string();
+                if m.contains("dim mismatch") {
+                    AppError::BadRequest(m)
+                } else {
+                    AppError::Internal(m)
+                }
+            })?;
+            Ok::<_, AppError>(rows
+                .into_iter()
+                .zip(qs.iter())
+                .map(|(hits, q)| {
+                    hits.into_iter()
+                        .map(|(id, doc)| {
+                            let score = match doc.get(&f) {
+                                Some(hakodb::document::value::Value::Binary(b)) => {
+                                    hakodb::index::vector::decode_f32s(b)
+                                        .ok()
+                                        .filter(|v| v.len() == q.len())
+                                        .map(|v| hakodb::index::vector::distance(metric, q, &v))
+                                        .unwrap_or(f64::INFINITY)
+                                }
+                                _ => f64::INFINITY,
+                            };
+                            hakobackend_core::ScoredDoc { id: id.clone(), score, doc: Self::to_doc(id, doc) }
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect())
+        })
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?
+    }
+
+    async fn engine_explain(&self, collection: &str, q: &QueryOptions) -> Result<serde_json::Value, AppError> {
+        if has_emulated(q) || q.has_complex() {
+            return Err(AppError::BadRequest("explain does not support emulated/complex shapes on the hako driver".into()));
+        }
+        let mut query = hakodb::query::query::Query::new(collection);
+        for f in &q.filters {
+            let hf = map_filter(f)?;
+            query = query.where_filter(&hf.field, hf.op, hf.value);
+        }
+        for o in &q.order_by {
+            query = query.order_by(&o.field, matches!(o.direction, hakobackend_core::Direction::Asc));
+        }
+        if let Some(n) = q.limit { query = query.limit(n); }
+        if let Some(n) = q.offset { query = query.offset(n); }
+        query.projection = q.fields.clone();
+        let bound = |b: &Option<serde_json::Value>| -> Option<Vec<hakodb::document::value::Value>> {
+            b.as_ref().map(|v| match v {
+                serde_json::Value::Array(items) => items.iter().map(json_to_value).collect(),
+                other => vec![json_to_value(other)],
+            })
+        };
+        query.start_at = bound(&q.start_at);
+        query.start_after = bound(&q.start_after);
+        query.end_at = bound(&q.end_at);
+        query.end_before = bound(&q.end_before);
+        let db = self.inner.clone();
+        tokio::task::spawn_blocking(move || {
+            let report = db.explain_report(query).map_err(|e| AppError::Internal(e.to_string()))?;
+            serde_json::to_value(&report).map_err(|e| AppError::Internal(e.to_string()))
+        })
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?
+    }
+
     async fn hybrid_search(
         &self,
         collection: &str,
@@ -3008,6 +3090,52 @@ mod tests {
             let doc = node["doc"].as_object().unwrap();
             assert!(doc.keys().all(|k| k == "cat"), "projected doc keys: {doc:?}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Batch KNN + explain (#106): batch equals per-query singles;
+    /// explain returns the engine plan report; emulated shapes reject.
+    #[tokio::test]
+    async fn vector_batch_and_explain() {
+        use hakobackend_core::{Filter, FilterOp, QueryOptions, VectorIndexSpec, VectorMetric};
+        let dir = std::env::temp_dir().join(format!("hakobackend_vbatch106_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = HakoDb::open(dir.to_string_lossy().as_ref()).unwrap();
+        db.create_vector_index(
+            "pts",
+            &VectorIndexSpec { field: "emb".into(), dim: 2, metric: VectorMetric::Cosine, binary_stage1: false, m: None, ef_construction: None, ef_search: None },
+        )
+        .await
+        .unwrap();
+        let put = |id: &str, n: i64, emb: serde_json::Value| hakobackend_core::Doc {
+            id: id.into(),
+            data: [("n".to_string(), serde_json::json!(n)), ("emb".to_string(), emb)].into_iter().collect(),
+        };
+        db.set("pts", "a", put("a", 1, serde_json::json!([1.0, 0.0])), false).await.unwrap();
+        db.set("pts", "b", put("b", 2, serde_json::json!([0.0, 1.0])), false).await.unwrap();
+        db.set("pts", "c", put("c", 3, serde_json::json!([1.0, 1.0])), false).await.unwrap();
+        let inner = db.inner.clone();
+        tokio::task::spawn_blocking(move || inner.await_quiescent(std::time::Duration::from_secs(60))).await.unwrap();
+        let queries = vec![vec![1.0f32, 0.0], vec![0.0, 1.0]];
+        let batch = db.vector_search_batch("pts", "emb", &queries, 1, VectorMetric::Cosine).await.unwrap();
+        assert_eq!(batch.len(), 2);
+        let single0 = db.vector_search("pts", "emb", &queries[0], 1, VectorMetric::Cosine).await.unwrap();
+        let single1 = db.vector_search("pts", "emb", &queries[1], 1, VectorMetric::Cosine).await.unwrap();
+        assert_eq!(batch[0].iter().map(|h| &h.id).collect::<Vec<_>>(), single0.iter().map(|h| &h.id).collect::<Vec<_>>());
+        assert_eq!(batch[1].iter().map(|h| &h.id).collect::<Vec<_>>(), single1.iter().map(|h| &h.id).collect::<Vec<_>>());
+        assert_eq!(batch[0][0].id, "a");
+        assert_eq!(batch[1][0].id, "b");
+        // Explain: shaped report over a filtered query.
+        let mut q = QueryOptions::default();
+        q.filters.push(Filter { field: "n".into(), op: FilterOp::Eq, value: serde_json::json!(1) });
+        let report = db.engine_explain("pts", &q).await.unwrap();
+        assert_eq!(report["collection"], serde_json::json!("pts"));
+        assert!(report["scan"].as_str().is_some_and(|s| !s.is_empty()), "scan: {report}");
+        assert_eq!(report["collection_rows"], serde_json::json!(3));
+        // Emulated shapes reject loudly instead of explaining a lie.
+        let mut q2 = QueryOptions::default();
+        q2.filters.push(Filter { field: "n".into(), op: FilterOp::IsNull, value: serde_json::json!(null) });
+        assert!(matches!(db.engine_explain("pts", &q2).await, Err(AppError::BadRequest(_))));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1002,6 +1002,28 @@ pub trait Database: Send + Sync {
             .map(|(score, doc)| ScoredDoc { id: doc.id.clone(), score, doc })
             .collect())
     }
+    /// Batch KNN (#106): one hit list per query vector, same order.
+    /// Default loops `vector_search`; native drivers override.
+    async fn vector_search_batch(
+        &self,
+        collection: &str,
+        field: &str,
+        queries: &[Vec<f32>],
+        k: usize,
+        metric: VectorMetric,
+    ) -> Result<Vec<Vec<ScoredDoc>>, AppError> {
+        let mut out = Vec::with_capacity(queries.len());
+        for q in queries {
+            out.push(self.vector_search(collection, field, q, k, metric).await?);
+        }
+        Ok(out)
+    }
+    /// Query plan introspection (#106): engine explain report as JSON.
+    /// Default: unsupported (501) — plans are driver-internal.
+    async fn engine_explain(&self, collection: &str, q: &QueryOptions) -> Result<serde_json::Value, AppError> {
+        let _ = (collection, q);
+        Err(AppError::Unsupported("explain".into()))
+    }
     /// Is `field`'s vector index built and searchable (#87)? Default
     /// true: drivers serving exact scans are always searchable. Native
     /// drivers override with their backfill status so clients can poll
@@ -1318,6 +1340,19 @@ impl<D: Database + Send + Sync> Database for Arc<D> {
         metric: VectorMetric,
     ) -> Result<Vec<ScoredDoc>, AppError> {
         self.as_ref().vector_search(collection, field, query, k, metric).await
+    }
+    async fn vector_search_batch(
+        &self,
+        collection: &str,
+        field: &str,
+        queries: &[Vec<f32>],
+        k: usize,
+        metric: VectorMetric,
+    ) -> Result<Vec<Vec<ScoredDoc>>, AppError> {
+        self.as_ref().vector_search_batch(collection, field, queries, k, metric).await
+    }
+    async fn engine_explain(&self, collection: &str, q: &QueryOptions) -> Result<serde_json::Value, AppError> {
+        self.as_ref().engine_explain(collection, q).await
     }
     async fn list_indexes(&self, collection: &str) -> Result<Vec<IndexInfo>, AppError> {
         self.as_ref().list_indexes(collection).await
