@@ -46,7 +46,14 @@ data = "./data/hako.ub"
 # [engine]
 # durability_mode = "interval"        # always | interval | manual | on_commit
 # query_workers = 4
-# group_commit_interval_ms = 5
+# group_commit_interval_ms = 5          # clamped 1..=30000 by the engine
+# value_blob_threshold_bytes = 1048576  # 1 MiB (engine default: 16384).
+#   Field values larger than this spill to blob storage and resolve on
+#   read. Raise it when whole documents carry large text that is read
+#   inline (e.g. blog posts ~200 KB+: inline reads beat per-value blob
+#   resolves). Keep it at/near the default when big values live in
+#   dedicated fields read via projections with manual blob resolve.
+#   Hako driver only — cluster members keep the engine default.
 # use_compression = true
 # background_maintenance = true
 # max_inlined_memory_bytes = 67108864 # 64 MiB inline/memory bound

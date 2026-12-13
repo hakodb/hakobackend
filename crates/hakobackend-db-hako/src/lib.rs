@@ -9,6 +9,12 @@ use hakobackend_core::{AppError, Change, Database, Doc, QueryOptions};
 
 pub struct HakoDb {
     inner: Arc<hakodb::Hako>,
+    /// Resolved `value_blob_threshold_bytes` at open. The engine exposes
+    /// no config getter and omits the threshold from its
+    /// effective_config, so the adapter retains it to report the value
+    /// actually in force (`from_db` — cluster members — sees the engine
+    /// default, which is what cluster members run with).
+    blob_threshold: usize,
     // ponytail: one broadcast per collection created lazily; most
     // collections are never watched, so don't allocate up front.
     channels: tokio::sync::Mutex<std::collections::HashMap<String, tokio::sync::broadcast::Sender<Change>>>,
@@ -165,8 +171,11 @@ impl HakoDb {
             Some(k) => k.to_hako_config()?,
             None => hakodb::config::HakoConfig::default(),
         };
+        let blob_threshold = cfg.value_blob_threshold_bytes;
         let db = hakodb::Hako::open(path, cfg).map_err(|e| AppError::Internal(e.to_string()))?;
-        Ok(Self::from_db(Arc::new(db)))
+        let mut this = Self::from_db(Arc::new(db));
+        this.blob_threshold = blob_threshold;
+        Ok(this)
     }
 
     /// Wrap an already-open engine (cluster members share their Arcs —
@@ -174,6 +183,7 @@ impl HakoDb {
     pub fn from_db(db: Arc<hakodb::Hako>) -> Self {
         let this = Self {
             inner: db,
+            blob_threshold: hakodb::config::HakoConfig::default().value_blob_threshold_bytes,
             channels: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             unique: std::sync::Mutex::new(std::collections::HashMap::new()),
             vector_fields: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -1189,7 +1199,16 @@ impl Database for HakoDb {
     }
 
     async fn effective_config(&self) -> Result<serde_json::Value, AppError> {
-        Ok(self.inner.effective_config())
+        let mut v = self.inner.effective_config();
+        // Engine omits the blob threshold; report the resolved open-time
+        // value so operators can verify a [engine] override took effect.
+        if let Some(o) = v.as_object_mut() {
+            o.insert(
+                "value_blob_threshold_bytes".to_string(),
+                serde_json::json!(self.blob_threshold),
+            );
+        }
+        Ok(v)
     }
 
     async fn indexes_ready(&self) -> Result<bool, AppError> {
@@ -3009,9 +3028,13 @@ mod tests {
             query_workers: Some(2),
             background_maintenance: Some(false),
             lazy_collections: Some(vec!["arch-*".into()]),
+            value_blob_threshold_bytes: Some(1_048_576),
+            group_commit_interval_ms: Some(7),
             ..Default::default()
         };
         let cfg = knobs.to_hako_config().unwrap();
+        assert_eq!(cfg.value_blob_threshold_bytes, 1_048_576);
+        assert_eq!(cfg.group_commit_interval_ms, 7);
         assert!(matches!(cfg.durability_mode, hakodb::config::DurabilityMode::Always));
         assert_eq!(cfg.query_workers, 2);
         assert!(!cfg.background_maintenance);
@@ -3023,7 +3046,21 @@ mod tests {
         let db = HakoDb::open_with(dir.to_string_lossy().as_ref(), Some(&knobs)).unwrap();
         db.set("t", "a", hakobackend_core::Doc { id: "a".into(), data: Default::default() }, false).await.unwrap();
         assert!(db.get("t", "a").await.unwrap().is_some());
+        // Effective config surfaces the resolved blob threshold (engine
+        // omits it); the interval rides the engine report natively.
+        let ec = db.effective_config().await.unwrap();
+        assert_eq!(ec["value_blob_threshold_bytes"], serde_json::json!(1_048_576));
+        assert_eq!(ec["group_commit_interval_ms"], serde_json::json!(7));
         let _ = std::fs::remove_dir_all(&dir);
+        // Defaults: no [engine] table = engine default threshold (16 KiB).
+        let dir2 = std::env::temp_dir().join(format!("hakobackend_knobsdef_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir2);
+        let db2 = HakoDb::open_with(dir2.to_string_lossy().as_ref(), None).unwrap();
+        assert_eq!(
+            db2.effective_config().await.unwrap()["value_blob_threshold_bytes"],
+            serde_json::json!(hakodb::config::HakoConfig::default().value_blob_threshold_bytes)
+        );
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 
     /// Graph predicates + analytics (#105): node_match prunes hits,
