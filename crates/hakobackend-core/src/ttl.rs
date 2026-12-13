@@ -397,6 +397,25 @@ impl<D: Database + Send + Sync> Database for TtlDb<D> {
             .filter(|h| !is_expired(&h.doc))
             .collect())
     }
+    async fn vector_search_batch(
+        &self,
+        collection: &str,
+        field: &str,
+        queries: &[Vec<f32>],
+        k: usize,
+        metric: VectorMetric,
+    ) -> Result<Vec<Vec<ScoredDoc>>, AppError> {
+        Ok(self
+            .inner
+            .vector_search_batch(collection, field, queries, k, metric)
+            .await?
+            .into_iter()
+            .map(|hits| hits.into_iter().filter(|h| !is_expired(&h.doc)).collect())
+            .collect())
+    }
+    async fn engine_explain(&self, collection: &str, q: &QueryOptions) -> Result<serde_json::Value, AppError> {
+        self.inner.engine_explain(collection, q).await
+    }
     async fn vector_index_ready(&self, collection: &str, field: &str) -> Result<bool, AppError> {
         self.inner.vector_index_ready(collection, field).await
     }

@@ -290,6 +290,21 @@ impl hakobackend_core::Database for ClusterDb {
             .await
     }
 
+    async fn vector_search_batch(
+        &self,
+        collection: &str,
+        field: &str,
+        queries: &[Vec<f32>],
+        k: usize,
+        metric: VectorMetric,
+    ) -> Result<Vec<Vec<ScoredDoc>>, AppError> {
+        self.writer().vector_search_batch(collection, field, queries, k, metric).await
+    }
+
+    async fn engine_explain(&self, collection: &str, q: &QueryOptions) -> Result<serde_json::Value, AppError> {
+        self.writer().engine_explain(collection, q).await
+    }
+
     async fn vector_index_ready(&self, collection: &str, field: &str) -> Result<bool, AppError> {
         self.writer().vector_index_ready(collection, field).await
     }

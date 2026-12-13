@@ -69,6 +69,8 @@ writes. Result shapes: batch → every op `{id, success}`; transaction →
 | `POST /api/collections/<coll>/index {name, fields}` (legacy) | Update | `create_index` | 200 `{success: true}` |
 | `POST /api/vector-index {collection, field, dim, metric?}` | Update | `create_vector_index` | 200 `{success, index}` / 400 |
 | `POST /api/vector-search/{collection} {field, query[], k?, metric?}` | List | `vector_search` | 200 `[{id, score, doc}]` / 400 |
+| `POST /api/vector-search-batch/{collection} {field, queries[][], k?, metric?}` | List | `vector_search_batch` (one hit list per query) | 200 `[[…], […]]` / 400 |
+| `POST /api/explain/{collection} {options}` | List | `engine_explain` (driver plan report JSON) | 200 / 400 / 501 (no native explain) |
 | `POST /api/traverse-index {collection}` | Update | `create_traverse_index` | 200 `{success, index}` / 400 |
 | `POST /api/traverse-search/{collection} {start_id, direction?, edge?, max_depth?, k?, via?, weight?}` | List | `traverse_search` | 200 `[{collection, id, depth, cost, doc}]` / 400 |
 | `POST /api/edge-index {collection}` | Update | `create_edge_index` | 200 `{success, index}` / 400 |
