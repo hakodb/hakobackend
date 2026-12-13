@@ -60,6 +60,15 @@ data = "./data/hako.ub"
 # wal_reserve_bytes = 4194304         # 4 MiB WAL headroom (cloud disks)
 # lazy_collections = ["archive-*"]
 # encrypted_cols = ["secrets"]        # requires UB_HAKO_ENCRYPTION_KEY
+# Server-side text embedding (#130): external embed-srv (hakomemory-
+# embed-srv protocol: GET /dim + POST /embed). When url is set the
+# /api/vector-search-text + /api/hybrid-search-text endpoints go live;
+# token comes from UB_EMBED_TOKEN env only. dim is probed from /dim
+# when unset; a configured dim disagreeing with the service fails boot.
+# [embed]
+# url = "http://127.0.0.1:7416"
+# dim = 384
+# timeout_ms = 5000
 # Co-located postgres/mysql: unix socket instead of TCP (measured
 # +65-140% gateway RPS on weak CPUs — TCP stack is the cost, not the
 # engine). Share the socket dir into the backend container, e.g.

@@ -1471,6 +1471,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "mime",
+ "reqwest",
  "rustls",
  "serde",
  "serde_json",
