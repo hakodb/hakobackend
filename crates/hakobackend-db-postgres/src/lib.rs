@@ -151,7 +151,10 @@ fn push_filter(sql: &mut String, f: &Filter, n: &mut i32, params: &mut Vec<serde
         },
         // #84: case-sensitive LIKE on the JSON text extraction, guarded by
         // jsonb_typeof so non-string doc values never match; the needle's
-        // LIKE metachars are escaped in Rust before binding.
+        // LIKE metachars are escaped in Rust before binding. Params bind
+        // as jsonb (Value), so the pattern is unquoted via #>> '{}' —
+        // same treatment as the path-scope param in build_where (#115
+        // live-CI fix: bare $n here made PG parse the pattern as JSON).
         FilterOp::Contains => {
             let Some(s) = f.value.as_str() else {
                 return Err(AppError::BadRequest("contains needs a string".into()));
@@ -159,7 +162,7 @@ fn push_filter(sql: &mut String, f: &Filter, n: &mut i32, params: &mut Vec<serde
             let textcol = col.replacen("#>", "#>>", 1);
             let esc = s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
             sql.push_str(&format!(
-                "(jsonb_typeof({col}) = 'string' AND {textcol} LIKE '%' || {} || '%' ESCAPE '\\')",
+                "(jsonb_typeof({col}) = 'string' AND {textcol} LIKE '%' || ({} #>> '{{}}') || '%' ESCAPE '\\')",
                 ph()
             ));
             params.push(serde_json::Value::String(esc));
@@ -171,7 +174,7 @@ fn push_filter(sql: &mut String, f: &Filter, n: &mut i32, params: &mut Vec<serde
             let textcol = col.replacen("#>", "#>>", 1);
             let esc = s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
             sql.push_str(&format!(
-                "(jsonb_typeof({col}) = 'string' AND {textcol} LIKE {} || '%' ESCAPE '\\')",
+                "(jsonb_typeof({col}) = 'string' AND {textcol} LIKE ({} #>> '{{}}') || '%' ESCAPE '\\')",
                 ph()
             ));
             params.push(serde_json::Value::String(esc));
@@ -206,7 +209,7 @@ fn push_filter(sql: &mut String, f: &Filter, n: &mut i32, params: &mut Vec<serde
             let textcol = col.replacen("#>", "#>>", 1);
             let esc = s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
             sql.push_str(&format!(
-                "(jsonb_typeof({col}) = 'string' AND {textcol} LIKE '%' || {} ESCAPE '\\')",
+                "(jsonb_typeof({col}) = 'string' AND {textcol} LIKE '%' || ({} #>> '{{}}') ESCAPE '\\')",
                 ph()
             ));
             params.push(serde_json::Value::String(esc));
@@ -217,7 +220,7 @@ fn push_filter(sql: &mut String, f: &Filter, n: &mut i32, params: &mut Vec<serde
             };
             let textcol = col.replacen("#>", "#>>", 1);
             sql.push_str(&format!(
-                "(jsonb_typeof({col}) = 'string' AND {textcol} LIKE {} ESCAPE '\\')",
+                "(jsonb_typeof({col}) = 'string' AND {textcol} LIKE ({} #>> '{{}}') ESCAPE '\\')",
                 ph()
             ));
             params.push(serde_json::Value::String(p.to_string()));
@@ -955,7 +958,7 @@ mod tests {
         assert_eq!(p.len(), 2);
         // #84 word/text ops: typeof-guarded LIKE on #>> text, escaped needle.
         let (s, p) = frag(&filter("title", FilterOp::Contains, serde_json::json!("a%b")));
-        assert!(s.contains("jsonb_typeof") && s.contains("#>>") && s.contains("LIKE '%' || $1 || '%' ESCAPE '\\'"));
+        assert!(s.contains("jsonb_typeof") && s.contains("#>>") && s.contains("LIKE '%' || ($1 #>> '{}') || '%' ESCAPE '\\'"));
         assert_eq!(p, vec![serde_json::json!("a\\%b")]);
         let (s, _) = frag(&filter("title", FilterOp::StartsWith, serde_json::json!("He")));
         assert!(s.contains("LIKE $1 || '%'"));
@@ -995,9 +998,13 @@ mod tests {
 
     /// Full conformance needs live Postgres — via env UB_PG_DSN, ignored by default.
     #[tokio::test]
-    #[ignore = "needs live Postgres (UB_PG_DSN)"]
     async fn conformance_pg() {
-        let dsn = std::env::var("UB_PG_DSN").expect("UB_PG_DSN");
+        // Live-server suite (#115): runs wherever UB_PG_DSN is set (ci-quick
+        // service containers); plain `cargo test` without a DSN skips.
+        let Ok(dsn) = std::env::var("UB_PG_DSN") else {
+            eprintln!("skipping conformance_pg: UB_PG_DSN not set");
+            return;
+        };
         let db = PgDb::open(&dsn).await.unwrap();
         hakobackend_core::conformance::run_conformance_suite(&db).await;
         hakobackend_core::conformance::run_index_suite(&db).await;
