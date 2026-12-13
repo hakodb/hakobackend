@@ -58,10 +58,114 @@ fn uniq_key(v: &serde_json::Value) -> Option<String> {
     }
 }
 
+/// Operator-facing engine knobs (#33): the `[engine]` config table,
+/// mapped 1:1 onto `HakoConfig` at open. Every field is optional —
+/// absent = engine default. `page_size` / `doc_format_v6` are excluded
+/// (on-disk format decisions, not runtime knobs). The encryption key is
+/// deliberately NOT a field: it comes from `UB_HAKO_ENCRYPTION_KEY` env
+/// only, so it never lands in config files or admin snapshots.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct EngineKnobs {
+    /// `always` | `interval` | `manual` | `on_commit`.
+    pub durability_mode: Option<String>,
+    /// `legacy` | `strict_time`.
+    pub commit_trigger_mode: Option<String>,
+    pub group_commit_interval_ms: Option<u64>,
+    pub group_commit_max_ops: Option<usize>,
+    pub query_workers: Option<usize>,
+    pub auto_compaction_threshold_bytes: Option<usize>,
+    pub mmap_size: Option<usize>,
+    pub page_cache_capacity: Option<usize>,
+    pub max_inlined_memory_bytes: Option<usize>,
+    pub wal_reserve_bytes: Option<u64>,
+    pub use_compression: Option<bool>,
+    pub compression_level: Option<i32>,
+    pub value_blob_threshold_bytes: Option<usize>,
+    pub background_maintenance: Option<bool>,
+    pub columnar_sidecar: Option<bool>,
+    pub enable_audit_log: Option<bool>,
+    pub audit_log_path: Option<String>,
+    /// Collections encrypted at rest (requires the env key).
+    pub encrypted_cols: Option<Vec<String>>,
+    pub replication_collections: Option<Vec<String>>,
+    pub sync_excluded: Option<Vec<String>>,
+    pub lazy_collections: Option<Vec<String>>,
+    pub soft_delete_retention_secs: Option<u64>,
+    pub soft_delete_sweep_interval_secs: Option<u64>,
+    pub soft_delete_max_bytes: Option<u64>,
+    pub soft_delete_max_count: Option<u64>,
+}
+
+impl EngineKnobs {
+    /// Build the engine config: defaults overridden by every `Some`.
+    /// Unknown enum strings are loud errors (boot fails, never silently
+    /// defaults a durability contract).
+    pub fn to_hako_config(&self) -> Result<hakodb::config::HakoConfig, AppError> {
+        use hakodb::config::{CommitTriggerMode, DurabilityMode};
+        let mut cfg = hakodb::config::HakoConfig::default();
+        if let Some(s) = &self.durability_mode {
+            cfg.durability_mode = match s.trim().to_ascii_lowercase().as_str() {
+                "always" => DurabilityMode::Always,
+                "interval" => DurabilityMode::Interval,
+                "manual" => DurabilityMode::Manual,
+                "on_commit" | "oncommit" => DurabilityMode::OnCommit,
+                other => return Err(AppError::BadRequest(format!("engine.durability_mode '{other}' (always|interval|manual|on_commit)"))),
+            };
+        }
+        if let Some(s) = &self.commit_trigger_mode {
+            cfg.commit_trigger_mode = match s.trim().to_ascii_lowercase().as_str() {
+                "legacy" => CommitTriggerMode::Legacy,
+                "strict_time" | "stricttime" => CommitTriggerMode::StrictTime,
+                other => return Err(AppError::BadRequest(format!("engine.commit_trigger_mode '{other}' (legacy|strict_time)"))),
+            };
+        }
+        if let Some(v) = self.group_commit_interval_ms { cfg.group_commit_interval_ms = v; }
+        if let Some(v) = self.group_commit_max_ops { cfg.group_commit_max_ops = v; }
+        if let Some(v) = self.query_workers { cfg.query_workers = v; }
+        if let Some(v) = self.auto_compaction_threshold_bytes { cfg.auto_compaction_threshold_bytes = v; }
+        if let Some(v) = self.mmap_size { cfg.mmap_size = v; }
+        if let Some(v) = self.page_cache_capacity { cfg.page_cache_capacity = v; }
+        if let Some(v) = self.max_inlined_memory_bytes { cfg.max_inlined_memory_bytes = v; }
+        if let Some(v) = self.wal_reserve_bytes { cfg.wal_reserve_bytes = v; }
+        if let Some(v) = self.use_compression { cfg.use_compression = v; }
+        if let Some(v) = self.compression_level { cfg.compression_level = v; }
+        if let Some(v) = self.value_blob_threshold_bytes { cfg.value_blob_threshold_bytes = v; }
+        if let Some(v) = self.background_maintenance { cfg.background_maintenance = v; }
+        if let Some(v) = self.columnar_sidecar { cfg.columnar_sidecar = v; }
+        if let Some(v) = self.enable_audit_log { cfg.enable_audit_log = v; }
+        if let Some(v) = &self.audit_log_path { cfg.audit_log_path = Some(v.clone()); }
+        if let Some(cols) = &self.encrypted_cols {
+            cfg.encrypted_cols = Some(cols.iter().cloned().collect());
+        }
+        if let Some(v) = &self.replication_collections { cfg.replication_collections = Some(v.clone()); }
+        if let Some(v) = &self.sync_excluded { cfg.sync_excluded = v.clone(); }
+        if let Some(v) = &self.lazy_collections { cfg.lazy_collections = v.clone(); }
+        if let Some(v) = self.soft_delete_retention_secs { cfg.soft_delete_retention_secs = v; }
+        if let Some(v) = self.soft_delete_sweep_interval_secs { cfg.soft_delete_sweep_interval_secs = v; }
+        if let Some(v) = self.soft_delete_max_bytes { cfg.soft_delete_max_bytes = v; }
+        if let Some(v) = self.soft_delete_max_count { cfg.soft_delete_max_count = v; }
+        // Encryption key: env only (UB_HAKO_ENCRYPTION_KEY), never config.
+        if let Ok(key) = std::env::var("UB_HAKO_ENCRYPTION_KEY") {
+            if !key.is_empty() {
+                cfg.encryption_key = Some(key);
+            }
+        }
+        Ok(cfg)
+    }
+}
+
 impl HakoDb {
     pub fn open(path: &str) -> Result<Self, AppError> {
-        let db = hakodb::Hako::open(path, hakodb::config::HakoConfig::default())
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+        Self::open_with(path, None)
+    }
+
+    /// Open with operator knobs (#33) — `None` = engine defaults.
+    pub fn open_with(path: &str, knobs: Option<&EngineKnobs>) -> Result<Self, AppError> {
+        let cfg = match knobs {
+            Some(k) => k.to_hako_config()?,
+            None => hakodb::config::HakoConfig::default(),
+        };
+        let db = hakodb::Hako::open(path, cfg).map_err(|e| AppError::Internal(e.to_string()))?;
         Ok(Self::from_db(Arc::new(db)))
     }
 

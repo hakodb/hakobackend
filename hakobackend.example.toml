@@ -27,6 +27,20 @@ data = "./data/hako.ub"
 # room_key = "shared-secret"
 # server_url = "ws://hub:8080"   # client mode
 # bind_addr = "0.0.0.0:8080"     # server mode
+# Engine knobs (#33, hako driver only; absent = engine defaults).
+# Applied at open; POST /api/admin/reload reopens drivers, so edits
+# take effect there. Encryption key is env-only
+# (UB_HAKO_ENCRYPTION_KEY), never a config value.
+# [engine]
+# durability_mode = "interval"        # always | interval | manual | on_commit
+# query_workers = 4
+# group_commit_interval_ms = 5
+# use_compression = true
+# background_maintenance = true
+# max_inlined_memory_bytes = 67108864 # 64 MiB inline/memory bound
+# wal_reserve_bytes = 4194304         # 4 MiB WAL headroom (cloud disks)
+# lazy_collections = ["archive-*"]
+# encrypted_cols = ["secrets"]        # requires UB_HAKO_ENCRYPTION_KEY
 # Co-located postgres/mysql: unix socket instead of TCP (measured
 # +65-140% gateway RPS on weak CPUs — TCP stack is the cost, not the
 # engine). Share the socket dir into the backend container, e.g.
