@@ -1365,6 +1365,7 @@ dependencies = [
  "async-trait",
  "hakobackend-core",
  "hakodb",
+ "serde",
  "serde_json",
  "tokio",
 ]

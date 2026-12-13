@@ -235,6 +235,10 @@ pub struct UbConfig {
     /// boot-time). At most one lane; the cluster open enforces the rest
     /// (unix-only, feature transport, exclusive lanes).
     pub cluster_tailer: Option<ClusterTailer>,
+    /// Engine knobs (#33): `[engine]` table, hako driver only (cluster
+    /// members keep engine defaults). Applied at open; reload reopens
+    /// drivers, so edits take effect there. Encryption key is env-only.
+    pub engine: Option<hakobackend_db_hako::EngineKnobs>,
     pub public_url: Option<String>,
     pub limit_global: (u32, u32),
     pub limit_auth: (u32, u32),
@@ -499,6 +503,10 @@ struct FileConfig {
     /// database's cluster only. See `ClusterTailerMesh/Cloud`.
     #[serde(default)]
     cluster: ClusterFile,
+    /// `[engine]` knobs (#33): hako-driver engine config (see
+    /// `hakobackend_db_hako::EngineKnobs`); absent = engine defaults.
+    #[serde(default)]
+    engine: Option<hakobackend_db_hako::EngineKnobs>,
     sync_serve: Option<String>,
     #[serde(default)]
     sync_peer: Vec<String>,
@@ -776,6 +784,7 @@ pub fn resolve(args: &Args) -> UbConfig {
             v.extend(args.sync_peer.clone());
             v
         },
+        engine: file.engine.clone(),
         cluster_tailer: match (&file.cluster.tailer_mesh, &file.cluster.tailer_cloud) {
             (None, None) => None,
             (Some(m), None) => Some(ClusterTailer::Mesh {
@@ -1100,6 +1109,20 @@ limit_auth_burst = 5
 # room_key = "shared-secret"
 # server_url = "ws://hub:8080"   # client mode
 # bind_addr = "0.0.0.0:8080"     # server mode
+# Engine knobs (#33, hako driver only; absent = engine defaults).
+# Applied at open; POST /api/admin/reload reopens drivers, so edits
+# take effect there. Encryption key is env-only
+# (UB_HAKO_ENCRYPTION_KEY), never a config value.
+# [engine]
+# durability_mode = "interval"        # always | interval | manual | on_commit
+# query_workers = 4
+# group_commit_interval_ms = 5
+# use_compression = true
+# background_maintenance = true
+# max_inlined_memory_bytes = 67108864 # 64 MiB inline/memory bound
+# wal_reserve_bytes = 4194304         # 4 MiB WAL headroom (cloud disks)
+# lazy_collections = ["archive-*"]
+# encrypted_cols = ["secrets"]        # requires UB_HAKO_ENCRYPTION_KEY
 # Realtime guards for small boxes: per-subscription snapshot doc cap
 # (over-budget subscribes 400, never silent drops), deliveries per
 # sub per second (overflow resyncs, never queues), shared poller
@@ -1214,6 +1237,7 @@ pub const RELOADABLE: &[&str] = &[
     "sync_peer",
     "ttl_sweep_secs",
     "cluster_tailer",
+    "engine",
     "auth",
     "audit_level",
     "limit_global",
@@ -1339,6 +1363,7 @@ pub fn config_snapshot(cfg: &UbConfig) -> serde_json::Value {
         "sync_serve": cfg.sync_serve,
         "sync_peer": cfg.sync_peer,
         "cluster_tailer": tailer,
+        "engine": serde_json::to_value(&cfg.engine).unwrap_or(serde_json::Value::Null),
         "public_url": cfg.public_url,
         "limit_global": cfg.limit_global,
         "limit_auth": cfg.limit_auth,
@@ -1471,6 +1496,28 @@ mod tests {
         let p = std::env::temp_dir().join(name);
         std::fs::write(&p, content).unwrap();
         p.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn engine_table_parses_into_resolved_config() {
+        let f = write_tmp(
+            "hakobackend_engine_test.toml",
+            "driver = \"hako\"\n[engine]\ndurability_mode = \"always\"\nquery_workers = 2\nbackground_maintenance = false\nlazy_collections = [\"arch-*\"]\n",
+        );
+        let mut a = args();
+        a.config = Some(f.clone());
+        let cfg = resolve(&a);
+        let eng = cfg.engine.clone().expect("[engine] must resolve");
+        assert_eq!(eng.durability_mode.as_deref(), Some("always"));
+        assert_eq!(eng.query_workers, Some(2));
+        assert_eq!(eng.background_maintenance, Some(false));
+        assert_eq!(eng.lazy_collections.as_deref(), Some(["arch-*".to_string()].as_slice()));
+        // Snapshot carries the table under `engine` and reload treats it
+        // as applied (drivers reopen on reload).
+        let snap = config_snapshot(&cfg);
+        assert_eq!(snap["engine"]["durability_mode"], serde_json::json!("always"));
+        assert!(RELOADABLE.contains(&"engine"));
+        let _ = std::fs::remove_file(&f);
     }
 
     #[test]
