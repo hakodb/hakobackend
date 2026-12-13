@@ -830,7 +830,7 @@ pub struct Capabilities {
     pub supports_composite: bool,
     /// Full-text search (when false → reject clearly).
     pub supports_fts: bool,
-    /// Drop index (when false → reject clearly; e.g. HakoDB has no drop API).
+    /// Drop index (when false → reject clearly).
     pub supports_drop_index: bool,
     /// Unique constraint (when false → reject clearly; e.g. HakoDB).
     pub supports_unique: bool,

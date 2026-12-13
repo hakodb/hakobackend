@@ -440,8 +440,9 @@ impl Database for HakoDb {
             supports_transactions: true,
             supports_composite: true,
             supports_fts: true,
-            // HakoDB has no drop-index API — reject clearly.
-            supports_drop_index: false,
+            // Engine drop_* family (secondary/fts/vector/composite/
+            // traverse/edge) — see drop_index.
+            supports_drop_index: true,
             // Unique via shadow registry + serializable tx (see SCHEMA_COLLECTION).
             supports_unique: true,
             // HakoDB doesn't store custom names — always auto (documented).
@@ -1281,8 +1282,104 @@ impl Database for HakoDb {
         .map_err(|e| AppError::Internal(e.to_string()))?
     }
 
-    async fn drop_index(&self, _collection: &str, _name: &str) -> Result<(), AppError> {
-        Err(AppError::BadRequest("hako driver has no drop-index API".into()))
+    async fn drop_index(&self, collection: &str, name: &str) -> Result<(), AppError> {
+        use hakobackend_core::IndexKind;
+        let db = self.inner.clone();
+        let c = collection.to_string();
+        // `edge(coll)` is the create-time logical name; list_indexes
+        // surfaces edge collections only as traverse(coll), so resolve
+        // the edge form before the list match.
+        if name == format!("edge({collection})") {
+            tokio::task::spawn_blocking(move || {
+                db.drop_edge_index(&c).map_err(|e| AppError::Internal(e.to_string()))
+            })
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))??;
+            return Ok(());
+        }
+        // Resolve the adapter-visible name (or its single field) to a kind
+        // via list_indexes — custom create-time names are logical-only on
+        // this driver and never persisted, so canonical names are the
+        // droppable surface (same rule as listing).
+        let infos = self.list_indexes(collection).await?;
+        let info = infos
+            .iter()
+            .find(|i| i.name == name || (i.fields.len() == 1 && i.fields[0] == name))
+            .cloned()
+            .ok_or_else(|| AppError::NotFound)?;
+        let fields = info.fields.clone();
+        let db = self.inner.clone();
+        let c = collection.to_string();
+        let drop_fields = fields.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), AppError> {
+            match info.kind {
+                IndexKind::Simple => db.drop_index(&c, &drop_fields[0]).map_err(|e| AppError::Internal(e.to_string())),
+                IndexKind::FullText => db.drop_fts_index(&c, &drop_fields[0]).map_err(|e| AppError::Internal(e.to_string())),
+                IndexKind::Vector => db.drop_vector_index(&c, &drop_fields[0]).map_err(|e| AppError::Internal(e.to_string())),
+                IndexKind::Composite => {
+                    let id = db
+                        .list_indexes(Some(c.as_str()))
+                        .composite
+                        .iter()
+                        .find(|comp| comp.fields.iter().map(|f| f.field.as_str()).collect::<Vec<_>>() == drop_fields.iter().map(|f| f.as_str()).collect::<Vec<_>>())
+                        .map(|comp| comp.id)
+                        .ok_or_else(|| AppError::NotFound)?;
+                    db.drop_composite_index(&c, id).map_err(|e| AppError::Internal(e.to_string()))
+                }
+                IndexKind::Traverse => db.drop_traverse_index(&c).map_err(|e| AppError::Internal(e.to_string())),
+            }
+        })
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))??;
+        // Adapter-side registries must not outlive the engine index:
+        // unique enforcement (shadow registry doc + in-RAM map) and the
+        // vector write-path encoding map.
+        if info.unique {
+            let field = fields[0].clone();
+            let remaining: Vec<String> = self
+                .unique
+                .lock()
+                .unwrap()
+                .get(collection)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|f| f != &field)
+                .collect();
+            if remaining.is_empty() {
+                self.unique.lock().unwrap().remove(collection);
+                let db2 = self.inner.clone();
+                let reg_id = format!("uniq:{collection}");
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = db2.delete_force(SCHEMA_COLLECTION, &reg_id);
+                })
+                .await;
+            } else {
+                self.unique.lock().unwrap().insert(collection.to_string(), remaining.clone());
+                let mut doc = hakodb::document::hako_doc::HakoDoc::default();
+                doc.insert(
+                    "fields",
+                    hakodb::document::value::Value::Array(
+                        remaining
+                            .into_iter()
+                            .map(|f| hakodb::document::value::Value::String(f.into()))
+                            .collect(),
+                    ),
+                );
+                let db2 = self.inner.clone();
+                let reg_id = format!("uniq:{collection}");
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = db2.put(SCHEMA_COLLECTION, &reg_id, &doc);
+                })
+                .await;
+            }
+        }
+        if info.kind == IndexKind::Vector {
+            if let Some(entries) = self.vector_fields.lock().unwrap().get_mut(collection) {
+                entries.retain(|(f, _)| f != &fields[0]);
+            }
+        }
+        Ok(())
     }
 
     async fn run_transaction(&self, ops: Vec<hakobackend_core::TxOp>) -> Result<Vec<hakobackend_core::TxOut>, AppError> {
@@ -1750,6 +1847,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Drop roundtrip (#83): every creatable kind drops through the
+    /// adapter-visible name and disappears from listing; dropping a
+    /// unique index clears enforcement; unknown names are 404.
+    #[tokio::test]
+    async fn drop_index_roundtrip() {
+        use hakobackend_core::{IndexKind, IndexSpec, VectorIndexSpec, VectorMetric};
+        let dir = std::env::temp_dir().join(format!("hakobackend_drop_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = HakoDb::open(dir.to_string_lossy().as_ref()).unwrap();
+        let spec = |fields: Vec<&str>, kind: IndexKind| IndexSpec {
+            name: None,
+            fields: fields.into_iter().map(Into::into).collect(),
+            unique: false,
+            kind,
+        };
+        db.create_index("c", &spec(vec!["title"], IndexKind::Simple)).await.unwrap();
+        db.create_index("c", &spec(vec!["body"], IndexKind::FullText)).await.unwrap();
+        db.create_index("c", &spec(vec!["a", "b"], IndexKind::Composite)).await.unwrap();
+        db.create_vector_index("c", &VectorIndexSpec { field: "emb".into(), dim: 2, metric: VectorMetric::Cosine, binary_stage1: false })
+            .await
+            .unwrap();
+        db.create_traverse_index("c").await.unwrap();
+        db.create_edge_index("rel").await.unwrap();
+        let names: Vec<String> = db.list_indexes("c").await.unwrap().iter().map(|i| i.name.clone()).collect();
+        for want in ["title", "fts(body)", "composite(a+b)", "vector(emb)", "traverse(c)"] {
+            assert!(names.iter().any(|n| n == want), "listed: {names:?}");
+        }
+        for gone in ["title", "fts(body)", "composite(a+b)", "vector(emb)", "traverse(c)"] {
+            db.drop_index("c", gone).await.unwrap();
+            assert!(
+                db.list_indexes("c").await.unwrap().iter().all(|i| i.name != gone),
+                "{gone} still listed after drop"
+            );
+        }
+        db.drop_index("rel", "edge(rel)").await.unwrap();
+        let rel_left = db.list_indexes("rel").await.unwrap();
+        assert!(rel_left.iter().all(|i| i.name != "traverse(rel)"), "edge drop left traverse: {rel_left:?}");
+        assert!(rel_left.iter().all(|i| i.fields.iter().all(|f| f != "_from" && f != "_to")), "edge drop left secondaries: {rel_left:?}");
+        assert!(db.drop_index("c", "missing").await.is_err());
+        // Unique drop clears enforcement (shadow registry + in-RAM map).
+        let uspec = IndexSpec { name: None, fields: vec!["email".into()], unique: true, kind: IndexKind::Simple };
+        db.create_index("users", &uspec).await.unwrap();
+        let d = |id: &str| hakobackend_core::Doc {
+            id: id.into(),
+            data: [("email".to_string(), serde_json::json!("a@x.id"))].into_iter().collect(),
+        };
+        db.set("users", "u1", d("u1"), false).await.unwrap();
+        assert!(matches!(db.set("users", "u2", d("u2"), false).await, Err(AppError::AlreadyExists)));
+        db.drop_index("users", "email").await.unwrap();
+        db.set("users", "u2", d("u2"), false).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// TtlDb over native aggregation stays EXACT: well-formed expired docs
     /// are subtracted; malformed stamps (float/string/bool/<=0) are immortal
     /// and remain in the totals — exactly the convention.
@@ -1801,7 +1951,7 @@ mod tests {
     async fn conformance_hako() {        let dir = std::env::temp_dir().join(format!("hakobackend_conform_{}", std::process::id()));
         let db = HakoDb::open(dir.to_string_lossy().as_ref()).unwrap();
         hakobackend_core::conformance::run_conformance_suite(&db).await;
-        // Drop is unsupported by hako → the index suite asserts its clear rejection.
+        // supports_drop_index=true → the index suite asserts real drop behavior.
         hakobackend_core::conformance::run_index_suite(&db).await;
         let _ = std::fs::remove_dir_all(dir);
     }
