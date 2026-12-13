@@ -42,7 +42,7 @@ literally (`akademik.posts/*/revisions` is a valid pattern).
 | `POST /api/batch {operations[]}` | per-op (see §8) | one `run_transaction` (atomic) | 200 / 400 / 500 `{error}` |
 | `POST /api/transaction {operations[]}` | per-op (see §8) | one `run_transaction` (atomic) | 200 / 400 / mapped `{error, code}` |
 | `GET /api/collectionGroup/:name?options=` | List + per-doc Get | fan-out over matching collections | 200 / 400 |
-| `POST /api/aggregate/{collection} {options?, group_by?, aggregations[]}` | List | native count/sum/avg/min/max where supported; `group_by` → gateway grouped reduce, rows `[{key, <agg>: value}]` (50k guard on reduce paths only) | 200 / 400 |
+| `POST /api/aggregate/{collection} {options?, group_by?, aggregations[]}` | List | native count/sum/avg/min/max where supported; `group_by` → rows `[{key, <agg>: value}]` (docs absent the group field are excluded; present `null` groups under `null`; hako COUNT-only rides the native grouped lane, other shapes gateway-reduce behind the 50k guard) | 200 / 400 |
 | Any method `/api/alias/...` (see §14) | TARGET's slot | redispatch to target, same driver call | target's statuses / 404 (no match) |
 | Error | — | `AppError::status_code` (403/404/400/500) + `code()` | body `{error}` (`{error, code}` on writes) |
 

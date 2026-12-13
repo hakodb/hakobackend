@@ -933,10 +933,52 @@ impl Database for HakoDb {
         self.aggregate_op(collection, field, q, "max").await
     }
 
-    // NOTE (#86): no group_aggregation override yet — pinned hakodb 0.21
-    // has no grouped-aggregation engine path (arrives in 0.25
-    // `execute_grouped_aggregation`, after the #85 bump). The trait
-    // default (gateway list-reduce) serves hako correctly until then.
+    // #97: native grouped COUNT via the engine's stage-1 grouped path
+    // (0.25.x: COUNT-only, no filters, needs a secondary index on the
+    // group field — posting lists exclude absent fields, matching the
+    // contract). Every other shape (sum/avg/min/max ops, filters,
+    // cursor, emulated ops, missing index) falls back to the exact
+    // gateway reduce over `list`.
+    async fn group_aggregation(
+        &self,
+        collection: &str,
+        group_field: &str,
+        ops: &[hakobackend_core::AggOp],
+        q: &QueryOptions,
+    ) -> Result<Vec<hakobackend_core::GroupAggRow>, AppError> {
+        use hakobackend_core::AggOp;
+        let count_only = ops.len() == 1 && matches!(ops[0], AggOp::Count);
+        let native_ok = count_only && !has_cursor(q) && !has_emulated(q) && q.filters.is_empty();
+        if native_ok {
+            let db = self.inner.clone();
+            let (c, gf) = (collection.to_string(), group_field.to_string());
+            let rows = tokio::task::spawn_blocking(move || {
+                let query = hakodb::query::query::Query::new(&c)
+                    .group_by(&gf)
+                    .aggregate(hakodb::query::query::AggregateOp::Count);
+                db.execute_grouped_aggregation(query)
+            })
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+            match rows {
+                Ok(rows) => {
+                    return Ok(rows
+                        .into_iter()
+                        .map(|r| {
+                            let key = r.key.first().map(|(_, v)| v.to_json()).unwrap_or(serde_json::Value::Null);
+                            let count = r.values.get("count").copied().unwrap_or(0.0);
+                            hakobackend_core::GroupAggRow { key, values: vec![count] }
+                        })
+                        .collect());
+                }
+                // No secondary index on the group field (stage-1 shape
+                // requirement): fall through to the exact reduce below.
+                Err(_) => {}
+            }
+        }
+        let docs = self.list(collection, q).await?;
+        Ok(hakobackend_core::conformance::group_reduce(&docs, group_field, ops))
+    }
 
     async fn count(&self, collection: &str, q: &QueryOptions) -> Result<u64, AppError> {
         // ponytail: native aggregation instead of fetch-all + len (O(1)
@@ -2382,6 +2424,52 @@ mod tests {
         assert_eq!(ids(FilterOp::NotIn, serde_json::json!(5)).await, vec!["nullv", "one", "two"]);
         assert_eq!(ids(FilterOp::NotIn, serde_json::json!([])).await, vec!["nullv", "one", "two"]);
         assert_eq!(ids(FilterOp::Ne, serde_json::json!(null)).await, vec!["one", "two"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    /// Grouped native lane (#97): COUNT-only requests ride the engine
+    /// stage-1 grouped path (secondary-index posting lists — absent
+    /// group field excluded, present-null grouped); every other shape
+    /// (sum ops, unindexed group field) falls back to the exact reduce.
+    /// Both lanes must agree with conformance group_reduce semantics.
+    #[tokio::test]
+    async fn group_native_count_and_fallbacks() {
+        use hakobackend_core::{AggOp, QueryOptions};
+        let dir = std::env::temp_dir().join(format!("hakobackend_grp97_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = HakoDb::open(dir.to_string_lossy().as_ref()).unwrap();
+        let put = |id: &str, v: serde_json::Value| hakobackend_core::Doc {
+            id: id.into(),
+            data: v.as_object().unwrap().iter().map(|(k, val)| (k.clone(), val.clone())).collect(),
+        };
+        db.set("t", "a", put("a", serde_json::json!({"cat": "x", "n": 10})), false).await.unwrap();
+        db.set("t", "b", put("b", serde_json::json!({"cat": "y", "n": 20})), false).await.unwrap();
+        db.set("t", "c", put("c", serde_json::json!({"cat": null, "n": 7})), false).await.unwrap();
+        db.set("t", "d", put("d", serde_json::json!({"n": 99})), false).await.unwrap();
+        db.create_index("t", &hakobackend_core::IndexSpec { name: None, fields: vec!["cat".into()], unique: false, kind: hakobackend_core::IndexKind::Simple })
+            .await
+            .unwrap();
+        let inner = db.inner.clone();
+        tokio::task::spawn_blocking(move || inner.await_quiescent(std::time::Duration::from_secs(60))).await.unwrap();
+        let q = QueryOptions::default();
+        let by_key = |rows: &[hakobackend_core::GroupAggRow], k: serde_json::Value| {
+            rows.iter().find(|r| r.key == k).map(|r| r.values.clone())
+        };
+        // COUNT-only → native stage-1 lane (absent d excluded, null grouped).
+        let rows = db.group_aggregation("t", "cat", &[AggOp::Count], &q).await.unwrap();
+        assert_eq!(rows.len(), 3, "rows: {rows:?}");
+        assert_eq!(by_key(&rows, serde_json::json!("x")), Some(vec![1.0]));
+        assert_eq!(by_key(&rows, serde_json::json!("y")), Some(vec![1.0]));
+        assert_eq!(by_key(&rows, serde_json::Value::Null), Some(vec![1.0]));
+        // SUM → stage-1 cannot serve it: exact reduce fallback.
+        let rows = db.group_aggregation("t", "cat", &[AggOp::Sum("n".into())], &q).await.unwrap();
+        assert_eq!(by_key(&rows, serde_json::json!("x")), Some(vec![10.0]));
+        assert_eq!(by_key(&rows, serde_json::Value::Null), Some(vec![7.0]));
+        assert_eq!(rows.iter().map(|r| r.values[0]).sum::<f64>(), 37.0, "absent n=99 never counted");
+        // Unindexed group field (count-only) → engine errors, reduce serves.
+        let rows = db.group_aggregation("t", "n", &[AggOp::Count], &q).await.unwrap();
+        assert_eq!(rows.iter().map(|r| r.values[0]).sum::<f64>(), 4.0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

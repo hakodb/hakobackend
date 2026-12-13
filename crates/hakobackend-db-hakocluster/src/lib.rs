@@ -294,6 +294,18 @@ impl hakobackend_core::Database for ClusterDb {
         self.writer().vector_index_ready(collection, field).await
     }
 
+    async fn group_aggregation(
+        &self,
+        collection: &str,
+        group_field: &str,
+        ops: &[hakobackend_core::AggOp],
+        q: &QueryOptions,
+    ) -> Result<Vec<hakobackend_core::GroupAggRow>, AppError> {
+        // Writer is source of truth for aggregates (exactness rule); its
+        // HakoDb override takes the native COUNT lane when eligible.
+        self.writer().group_aggregation(collection, group_field, ops, q).await
+    }
+
     async fn create_traverse_index(
         &self,
         collection: &str,
