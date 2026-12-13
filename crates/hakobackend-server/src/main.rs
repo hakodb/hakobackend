@@ -846,6 +846,17 @@ fn build_router(state: AppState, allowed_hosts: Vec<String>, compress_cfg: bool)
         .route("/api/admin/restore", post(restore_doc))
         .route("/api/admin/delete-queue", get(delete_queue_list))
         .route("/api/admin/sweep", post(sweep_now_run))
+        .route("/api/admin/engine/stats", get(admin_engine_stats))
+        .route("/api/admin/engine/effective-config", get(admin_effective_config))
+        .route("/api/admin/engine/indexes-ready", get(admin_indexes_ready))
+        .route("/api/admin/collection-stats", get(admin_collection_stats))
+        .route("/api/admin/collection/drop", post(admin_collection_drop))
+        .route("/api/admin/collection/rename", post(admin_collection_rename))
+        .route("/api/admin/collection/reset", post(admin_collection_reset))
+        .route("/api/admin/backup", post(admin_backup))
+        .route("/api/admin/compact", post(admin_compact))
+        .route("/api/admin/vacuum", post(admin_vacuum))
+        .route("/api/admin/flush", post(admin_flush))
         .route("/ws", get(ws_handler))
         .route("/api/stream/{*path}", get(sse_handler));
     let api = api_routes
@@ -2191,6 +2202,277 @@ async fn sweep_now_run(
         }
     }
     (StatusCode::OK, Json(serde_json::json!({ "purged": purged }))).into_response()
+}
+
+/// Resolve the `?db=` driver for admin handlers (#100).
+async fn admin_engine_db(s: &AppState, q: &HashMap<String, String>) -> Result<Arc<dyn Database>, Response> {
+    let dbname = resolve_db_name(q)?;
+    s.hot().await.db_for(&dbname)
+}
+
+/// Engine admin (#100): stats / config / readiness / lifecycle /
+/// maintenance. All gated by `admin_uids` (no policy slots), `?db=`
+/// selects the database like every other route.
+async fn admin_engine_stats(
+    State(s): State<AppState>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    if !is_admin(auth.as_ref(), &s.admin_uids) {
+        return forbidden();
+    }
+    let dbh = match admin_engine_db(&s, &q).await {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    match dbh.engine_stats().await {
+        Ok(v) => Json(serde_json::json!({ "stats": v })).into_response(),
+        Err(e) => driver_err(e),
+    }
+}
+
+async fn admin_effective_config(
+    State(s): State<AppState>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    if !is_admin(auth.as_ref(), &s.admin_uids) {
+        return forbidden();
+    }
+    let dbh = match admin_engine_db(&s, &q).await {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    match dbh.effective_config().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => driver_err(e),
+    }
+}
+
+async fn admin_indexes_ready(
+    State(s): State<AppState>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    if !is_admin(auth.as_ref(), &s.admin_uids) {
+        return forbidden();
+    }
+    let dbh = match admin_engine_db(&s, &q).await {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    match dbh.indexes_ready().await {
+        Ok(ready) => Json(serde_json::json!({ "ready": ready })).into_response(),
+        Err(e) => driver_err(e),
+    }
+}
+
+async fn admin_collection_stats(
+    State(s): State<AppState>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    if !is_admin(auth.as_ref(), &s.admin_uids) {
+        return forbidden();
+    }
+    let collection = q.get("collection").cloned().unwrap_or_default();
+    if collection.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "collection query param required");
+    }
+    let dbh = match admin_engine_db(&s, &q).await {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    match dbh.collection_stats(&collection).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => driver_err(e),
+    }
+}
+
+/// Shared collection-name extraction/validation for lifecycle bodies.
+fn admin_collection_name(body: &serde_json::Value) -> Result<String, Response> {
+    let collection = body.get("collection").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    if collection.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "body must include {\"collection\": string}"));
+    }
+    if let Some(r) = denied_internal(&collection) {
+        return Err(r);
+    }
+    if let Some(r) = valid_names(&collection, None) {
+        return Err(r);
+    }
+    Ok(collection)
+}
+
+async fn admin_collection_drop(
+    State(s): State<AppState>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Query(q): Query<HashMap<String, String>>,
+    Json(body): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    if !is_admin(auth.as_ref(), &s.admin_uids) {
+        return forbidden();
+    }
+    let collection = match admin_collection_name(&body) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let dbh = match admin_engine_db(&s, &q).await {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    match dbh.drop_collection(&collection).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => driver_err(e),
+    }
+}
+
+async fn admin_collection_rename(
+    State(s): State<AppState>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Query(q): Query<HashMap<String, String>>,
+    Json(body): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    if !is_admin(auth.as_ref(), &s.admin_uids) {
+        return forbidden();
+    }
+    let collection = match admin_collection_name(&body) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let new_name = body.get("new").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    if new_name.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "body must include {\"new\": string}");
+    }
+    if let Some(r) = denied_internal(&new_name) {
+        return r;
+    }
+    if let Some(r) = valid_names(&new_name, None) {
+        return r;
+    }
+    let dbh = match admin_engine_db(&s, &q).await {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    match dbh.rename_collection(&collection, &new_name).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => driver_err(e),
+    }
+}
+
+async fn admin_collection_reset(
+    State(s): State<AppState>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Query(q): Query<HashMap<String, String>>,
+    Json(body): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    if !is_admin(auth.as_ref(), &s.admin_uids) {
+        return forbidden();
+    }
+    let collection = match admin_collection_name(&body) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let dbh = match admin_engine_db(&s, &q).await {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    match dbh.reset_collection(&collection).await {
+        Ok(n) => Json(serde_json::json!({ "purged": n })).into_response(),
+        Err(e) => driver_err(e),
+    }
+}
+
+async fn admin_backup(
+    State(s): State<AppState>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Query(q): Query<HashMap<String, String>>,
+    Json(body): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    if !is_admin(auth.as_ref(), &s.admin_uids) {
+        return forbidden();
+    }
+    let dest = body.get("dest").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    if dest.is_empty() || dest.contains('\0') {
+        return err(StatusCode::BAD_REQUEST, "body must include {\"dest\": string}");
+    }
+    let dbh = match admin_engine_db(&s, &q).await {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    match dbh.engine_backup(&dest).await {
+        Ok(()) => Json(serde_json::json!({ "success": true, "dest": dest })).into_response(),
+        Err(e) => driver_err(e),
+    }
+}
+
+async fn admin_compact(
+    State(s): State<AppState>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Query(q): Query<HashMap<String, String>>,
+    Json(body): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    if !is_admin(auth.as_ref(), &s.admin_uids) {
+        return forbidden();
+    }
+    let collection = body.get("collection").and_then(|v| v.as_str()).map(str::to_string);
+    if let Some(c) = &collection {
+        if let Some(r) = denied_internal(c) {
+            return r;
+        }
+        if let Some(r) = valid_names(c, None) {
+            return r;
+        }
+    }
+    let dbh = match admin_engine_db(&s, &q).await {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    match dbh.engine_compact(collection.as_deref()).await {
+        Ok(()) => Json(serde_json::json!({ "success": true })).into_response(),
+        Err(e) => driver_err(e),
+    }
+}
+
+async fn admin_vacuum(
+    State(s): State<AppState>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Query(q): Query<HashMap<String, String>>,
+    Json(body): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    if !is_admin(auth.as_ref(), &s.admin_uids) {
+        return forbidden();
+    }
+    let collection = match admin_collection_name(&body) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let dbh = match admin_engine_db(&s, &q).await {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    match dbh.engine_vacuum(&collection).await {
+        Ok(()) => Json(serde_json::json!({ "success": true })).into_response(),
+        Err(e) => driver_err(e),
+    }
+}
+
+async fn admin_flush(
+    State(s): State<AppState>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    if !is_admin(auth.as_ref(), &s.admin_uids) {
+        return forbidden();
+    }
+    let dbh = match admin_engine_db(&s, &q).await {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    match dbh.engine_flush().await {
+        Ok(()) => Json(serde_json::json!({ "success": true })).into_response(),
+        Err(e) => driver_err(e),
+    }
 }
 
 /// Claim strips applied to final write data (anti-escalation without
@@ -8649,6 +8931,69 @@ mod tests {
         let a = db.get("m", "a").await.unwrap().unwrap();
         assert_eq!(a.data.get("u"), Some(&serde_json::json!(7)));
         assert_eq!(a.data.get("w"), Some(&serde_json::json!(9)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Engine admin endpoints (#100): admin-gated handlers called
+    /// directly (gate is `is_admin` in-handler, like __backend).
+    #[tokio::test]
+    async fn engine_admin_endpoints_gate_and_ops() {
+        use axum::response::IntoResponse as _;
+        let dir = std::env::temp_dir().join(format!("hakobackend_engadm_http_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pol = dir.join("policy.toml");
+        std::fs::write(&pol, "[defaults]\nread = \"public\"\nwrite = \"public\"\n").unwrap();
+        let raw: Arc<dyn Database> =
+            Arc::new(HakoDb::open(dir.join("h.ub").to_string_lossy().as_ref()).unwrap());
+        let policy_hot = Arc::new(PolicyHot::new(Some(pol.to_string_lossy().into_owned())));
+        let chain_root: Arc<AuthChain> =
+            Arc::new(open_chain(&AuthSpec::Off, None, None).expect("off chain builds"));
+        let dbs: HashMap<String, Arc<dyn Database>> =
+            HashMap::from([("default".to_string(), raw.clone())]);
+        let mut st = finish_state(raw.clone(), dbs, policy_hot, chain_root, dir.clone()).await;
+        st.admin_uids = Arc::new(vec!["local:root".into()]);
+        let admin = || Some(AuthContext { uid: "local:root".into(), extra: Default::default() });
+        let peer = || Some(AuthContext { uid: "local:peer".into(), extra: Default::default() });
+        let q: HashMap<String, String> = HashMap::new();
+        // Non-admin rejected everywhere.
+        let res = admin_engine_stats(State(st.clone()), Extension(peer()), Query(q.clone())).await;
+        assert_eq!(res.into_response().status(), StatusCode::FORBIDDEN);
+        let res = admin_collection_drop(
+            State(st.clone()), Extension(peer()), Query(q.clone()),
+            Json(serde_json::json!({ "collection": "t" })),
+        ).await;
+        assert_eq!(res.into_response().status(), StatusCode::FORBIDDEN);
+        // Seed + admin happy paths.
+        raw.set("t", "a", Doc { id: "a".into(), data: [("n".to_string(), serde_json::json!(1))].into_iter().collect() }, false).await.unwrap();
+        let res = admin_engine_stats(State(st.clone()), Extension(admin()), Query(q.clone())).await;
+        assert_eq!(res.into_response().status(), StatusCode::OK);
+        let res = admin_indexes_ready(State(st.clone()), Extension(admin()), Query(q.clone())).await;
+        assert_eq!(res.into_response().status(), StatusCode::OK);
+        let mut qc = q.clone();
+        qc.insert("collection".into(), "t".into());
+        let res = admin_collection_stats(State(st.clone()), Extension(admin()), Query(qc.clone())).await;
+        assert_eq!(res.into_response().status(), StatusCode::OK);
+        // Drop via handler empties the collection.
+        let res = admin_collection_drop(
+            State(st.clone()), Extension(admin()), Query(q.clone()),
+            Json(serde_json::json!({ "collection": "t" })),
+        ).await;
+        assert_eq!(res.into_response().status(), StatusCode::OK);
+        assert_eq!(raw.list("t", &QueryOptions::default()).await.unwrap().len(), 0);
+        // Backup lands on disk (dest outside the data dir — see adapter).
+        let dest = dir.parent().unwrap().join(format!("hakobackend_engadm_http_backup_{}", std::process::id())).to_string_lossy().into_owned();
+        let _ = std::fs::remove_dir_all(&dest);
+        let res = admin_backup(
+            State(st.clone()), Extension(admin()), Query(q.clone()),
+            Json(serde_json::json!({ "dest": dest })),
+        ).await;
+        assert_eq!(res.into_response().status(), StatusCode::OK);
+        assert!(std::path::Path::new(&dest).exists());
+        let _ = std::fs::remove_dir_all(&dest);
+        // Missing collection param = 400 even for admin.
+        let res = admin_collection_stats(State(st.clone()), Extension(admin()), Query(q.clone())).await;
+        assert_eq!(res.into_response().status(), StatusCode::BAD_REQUEST);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

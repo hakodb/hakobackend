@@ -75,6 +75,9 @@ Endpoints (same as the legacy backend):
 - `POST /api/admin/restore {collection, id}` — undo a soft delete
 - `GET /api/admin/delete-queue?collection=` — what the next sweep will purge
 - `POST /api/admin/sweep` — run one retention sweep pass now
+- Engine admin (admin-gated): `GET /api/admin/engine/stats|effective-config|indexes-ready`,
+  `GET /api/admin/collection-stats?collection=`, `POST /api/admin/collection/drop|rename|reset`,
+  `POST /api/admin/backup|compact|vacuum|flush` (see HTTP_CONTRACT §6)
 - `POST /api/indexes {collection, fields[], name?, unique?, kind?}` — create index
 - `GET /api/indexes?collection=` — list indexes
 - `DELETE /api/indexes?collection=&name=` — drop index
