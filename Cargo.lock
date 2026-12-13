@@ -1378,6 +1378,8 @@ dependencies = [
  "hakobackend-core",
  "hakobackend-db-hako",
  "hakocluster",
+ "hakodb",
+ "serde",
  "serde_json",
  "tokio",
 ]

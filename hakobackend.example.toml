@@ -12,6 +12,18 @@ data = "./data/hako.ub"
 # Socket peering with sibling backends (hako only, unix only, single-db):
 # sync_serve = "/run/hakobackend/hako.sock"
 # sync_peer = ["/run/other/hako.sock"]
+# Cluster knobs (#32, hakocluster driver only; absent = defaults).
+# manual durability requires manual_rotation stagger (and warns:
+# unflushed writes are invisible to replicas). The lag guard only runs
+# when refresh_health() is driven — the gateway does not tick it.
+# [cluster]
+# durability_mode = "interval"     # always | interval | manual | oncommit
+# group_commit_interval_ms = 5     # clamped 1..=30000
+# stagger = "staggered"            # staggered | per_instance | manual_rotation
+# stagger_offset_ms = 1            # staggered only
+# per_instance_intervals = [5, 7]  # per_instance only (len == members)
+# max_replica_lag_versions = 5000000  # 0 disables the guard
+# sock_dir = "/run/hakobackend/cluster.socks"
 # Cluster N+1 sync tailer (hakocluster driver only, default database
 # only, file-only, boot-time). At most one lane; the cluster open
 # re-validates (unix-only, exclusive lanes).

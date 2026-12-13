@@ -21,6 +21,110 @@ use hakobackend_core::{
     VectorIndexSpec, VectorMetric, ScoredDoc,
 };
 
+/// Cluster-level knobs (#32): the `[cluster]` config table scalars,
+/// mapped onto `hakocluster::ClusterConfig` at open. Every field is
+/// optional — absent = cluster-config default. Unknown enum strings are
+/// loud errors (never silently defaulted), matching the FFI validation.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct ClusterKnobs {
+    /// `always` | `interval` | `manual` | `oncommit`.
+    pub durability_mode: Option<String>,
+    /// Group-commit window (clamped 1..=30000 by the engine helper).
+    pub group_commit_interval_ms: Option<u64>,
+    /// `staggered` | `per_instance` | `manual_rotation`.
+    pub stagger: Option<String>,
+    /// Offset for the staggered policy (ms).
+    pub stagger_offset_ms: Option<u64>,
+    /// Per-instance intervals for the per_instance policy (len must
+    /// equal the member count).
+    pub per_instance_intervals: Option<Vec<u64>>,
+    /// Lag guard threshold in versions; `0` disables the guard.
+    /// NOTE: the guard only runs when something drives
+    /// `refresh_health()` — the gateway does not tick it (#37).
+    pub max_replica_lag_versions: Option<u64>,
+    /// Socket dir override (default: `<first-dir>.sync` sibling).
+    pub sock_dir: Option<String>,
+}
+
+impl ClusterKnobs {
+    /// Build the cluster config: defaults overridden by every `Some`.
+    /// `manual` durability requires the `manual_rotation` stagger (and
+    /// vice versa) — the same validation the FFI path performs.
+    pub fn to_cluster_config(
+        &self,
+        sock_dir: std::path::PathBuf,
+        member_count: usize,
+        member_engine: Option<&hakobackend_db_hako::EngineKnobs>,
+    ) -> Result<hakocluster::ClusterConfig, AppError> {
+        let mut cfg = hakocluster::ClusterConfig::default();
+        cfg.sock_dir = sock_dir;
+        if let Some(s) = &self.durability_mode {
+            cfg.durability_mode = match s.trim().to_ascii_lowercase().as_str() {
+                "always" => hakodb::config::DurabilityMode::Always,
+                "interval" => hakodb::config::DurabilityMode::Interval,
+                "manual" => hakodb::config::DurabilityMode::Manual,
+                "oncommit" | "on_commit" => hakodb::config::DurabilityMode::OnCommit,
+                other => {
+                    return Err(AppError::BadRequest(format!(
+                        "cluster.durability_mode '{other}' (always|interval|manual|oncommit)"
+                    )))
+                }
+            };
+        }
+        if let Some(ms) = self.group_commit_interval_ms {
+            cfg.group_commit_interval_ms = hakodb::config::clamp_group_commit_interval_ms(ms);
+        }
+        if let Some(s) = &self.stagger {
+            cfg.stagger = match s.trim().to_ascii_lowercase().as_str() {
+                "staggered" => hakocluster::StaggerPolicy::StaggeredStart {
+                    offset_ms: self.stagger_offset_ms.unwrap_or(1),
+                },
+                "per_instance" => {
+                    let iv = self.per_instance_intervals.clone().unwrap_or_default();
+                    if iv.len() != member_count {
+                        return Err(AppError::BadRequest(format!(
+                            "cluster.per_instance_intervals has {} entries for {member_count} members",
+                            iv.len()
+                        )));
+                    }
+                    hakocluster::StaggerPolicy::PerInstance(iv)
+                }
+                "manual_rotation" => hakocluster::StaggerPolicy::ManualRotation,
+                other => {
+                    return Err(AppError::BadRequest(format!(
+                        "cluster.stagger '{other}' (staggered|per_instance|manual_rotation)"
+                    )))
+                }
+            };
+        } else if self.stagger_offset_ms.is_some() {
+            cfg.stagger = hakocluster::StaggerPolicy::StaggeredStart { offset_ms: self.stagger_offset_ms.unwrap() };
+        }
+        let manual = matches!(cfg.durability_mode, hakodb::config::DurabilityMode::Manual);
+        let rotation = matches!(cfg.stagger, hakocluster::StaggerPolicy::ManualRotation);
+        if manual != rotation {
+            return Err(AppError::BadRequest(
+                "cluster: manual durability requires manual_rotation stagger (and vice versa)".into(),
+            ));
+        }
+        if manual {
+            eprintln!(
+                "[hakocluster] WARN: durability_mode=manual — the socket tailer reads the WAL file, \
+                 so unflushed writes are invisible to replicas until flush; lag grows without a flush tick"
+            );
+        }
+        if let Some(n) = self.max_replica_lag_versions {
+            cfg.max_replica_lag_versions = if n == 0 { None } else { Some(n) };
+        }
+        if let Some(sd) = &self.sock_dir {
+            cfg.sock_dir = std::path::PathBuf::from(sd);
+        }
+        if let Some(eng) = member_engine {
+            cfg.member_config = Some(eng.to_hako_config()?);
+        }
+        Ok(cfg)
+    }
+}
+
 pub struct ClusterDb {
     cluster: hakocluster::Cluster,
     members: Vec<hakobackend_db_hako::HakoDb>,
@@ -40,6 +144,20 @@ impl ClusterDb {
         tailer_mesh: Option<hakocluster::TailerMesh>,
         tailer_cloud: Option<hakocluster::TailerCloud>,
     ) -> Result<Self, AppError> {
+        Self::open_with_full(dirs, tailer_mesh, tailer_cloud, None, None)
+    }
+
+    /// Full open (#32): cluster knobs + member engine knobs (#33) ride
+    /// `ClusterConfig` (`member_config` reaches every member engine;
+    /// cluster-level durability/group-commit override per-member per
+    /// the hakocluster contract). `None` knobs = defaults.
+    pub fn open_with_full(
+        dirs: &str,
+        tailer_mesh: Option<hakocluster::TailerMesh>,
+        tailer_cloud: Option<hakocluster::TailerCloud>,
+        knobs: Option<&ClusterKnobs>,
+        member_engine: Option<&hakobackend_db_hako::EngineKnobs>,
+    ) -> Result<Self, AppError> {
         let paths: Vec<&str> = dirs
             .split(',')
             .map(str::trim)
@@ -55,8 +173,17 @@ impl ClusterDb {
         let sock_dir = std::path::PathBuf::from(
             format!("{}.sync", paths[0].trim_end_matches('/')),
         );
-        let mut cfg = hakocluster::ClusterConfig::default();
-        cfg.sock_dir = sock_dir;
+        let mut cfg = match knobs {
+            Some(k) => k.to_cluster_config(sock_dir, paths.len(), member_engine)?,
+            None => {
+                let mut c = hakocluster::ClusterConfig::default();
+                c.sock_dir = sock_dir;
+                if let Some(eng) = member_engine {
+                    c.member_config = Some(eng.to_hako_config()?);
+                }
+                c
+            }
+        };
         cfg.tailer_mesh = tailer_mesh;
         cfg.tailer_cloud = tailer_cloud;
         let cluster = hakocluster::Cluster::open_with_config(&paths, cfg)
@@ -507,6 +634,46 @@ mod tests {
         let mut data = std::collections::HashMap::new();
         data.insert("v".to_string(), serde_json::json!(id));
         Doc { id: id.to_string(), data }
+    }
+
+    #[test]
+    fn cluster_knobs_mapping_and_validation() {
+        let sd = std::path::PathBuf::from("/tmp/x.sync");
+        // Defaults ride through untouched.
+        let cfg = ClusterKnobs::default().to_cluster_config(sd.clone(), 2, None).unwrap();
+        assert!(matches!(cfg.durability_mode, hakodb::config::DurabilityMode::Interval));
+        // Full mapping incl. clamp + lag-disable + member config.
+        let knobs = ClusterKnobs {
+            durability_mode: Some("always".into()),
+            group_commit_interval_ms: Some(999_999),
+            stagger: Some("per_instance".into()),
+            per_instance_intervals: Some(vec![5, 7]),
+            max_replica_lag_versions: Some(0),
+            ..Default::default()
+        };
+        let eng = hakobackend_db_hako::EngineKnobs { query_workers: Some(2), ..Default::default() };
+        let cfg = knobs.to_cluster_config(sd.clone(), 2, Some(&eng)).unwrap();
+        assert!(matches!(cfg.durability_mode, hakodb::config::DurabilityMode::Always));
+        assert_eq!(cfg.group_commit_interval_ms, 30_000, "engine clamp applies");
+        assert!(matches!(cfg.stagger, hakocluster::StaggerPolicy::PerInstance(ref v) if v == &vec![5, 7]));
+        assert_eq!(cfg.max_replica_lag_versions, None, "0 disables the guard");
+        assert_eq!(cfg.member_config.expect("member config").query_workers, 2);
+        // Loud rejections: unknown enums, per-instance count mismatch,
+        // manual<->rotation mismatch (both directions).
+        let bad = ClusterKnobs { durability_mode: Some("turbo".into()), ..Default::default() };
+        assert!(bad.to_cluster_config(sd.clone(), 2, None).is_err());
+        let bad = ClusterKnobs { stagger: Some("per_instance".into()), per_instance_intervals: Some(vec![5]), ..Default::default() };
+        assert!(bad.to_cluster_config(sd.clone(), 2, None).is_err());
+        let bad = ClusterKnobs { durability_mode: Some("manual".into()), ..Default::default() };
+        assert!(bad.to_cluster_config(sd.clone(), 2, None).is_err(), "manual needs manual_rotation");
+        let bad = ClusterKnobs { stagger: Some("manual_rotation".into()), ..Default::default() };
+        assert!(bad.to_cluster_config(sd.clone(), 2, None).is_err(), "manual_rotation needs manual");
+        let ok = ClusterKnobs {
+            durability_mode: Some("manual".into()),
+            stagger: Some("manual_rotation".into()),
+            ..Default::default()
+        };
+        assert!(ok.to_cluster_config(sd, 2, None).is_ok());
     }
 
     #[test]

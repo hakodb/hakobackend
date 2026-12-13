@@ -239,6 +239,10 @@ pub struct UbConfig {
     /// members keep engine defaults). Applied at open; reload reopens
     /// drivers, so edits take effect there. Encryption key is env-only.
     pub engine: Option<hakobackend_db_hako::EngineKnobs>,
+    /// Cluster knobs (#32): `[cluster]` scalars for the hakocluster
+    /// driver (durability/stagger/lag guard/sock dir). Reloadable via
+    /// driver reopen like `engine`.
+    pub cluster: Option<hakobackend_db_hakocluster::ClusterKnobs>,
     pub public_url: Option<String>,
     pub limit_global: (u32, u32),
     pub limit_auth: (u32, u32),
@@ -329,6 +333,22 @@ struct ClusterTailerCloudFile {
 
 #[derive(Debug, Default, Clone, serde::Deserialize)]
 struct ClusterFile {
+    // Cluster knobs (#32): scalars under [cluster] alongside the
+    // tailer subtables; absent = hakocluster defaults.
+    #[serde(default)]
+    durability_mode: Option<String>,
+    #[serde(default)]
+    group_commit_interval_ms: Option<u64>,
+    #[serde(default)]
+    stagger: Option<String>,
+    #[serde(default)]
+    stagger_offset_ms: Option<u64>,
+    #[serde(default)]
+    per_instance_intervals: Option<Vec<u64>>,
+    #[serde(default)]
+    max_replica_lag_versions: Option<u64>,
+    #[serde(default)]
+    sock_dir: Option<String>,
     #[serde(default)]
     tailer_mesh: Option<ClusterTailerMeshFile>,
     #[serde(default)]
@@ -785,6 +805,29 @@ pub fn resolve(args: &Args) -> UbConfig {
             v
         },
         engine: file.engine.clone(),
+        cluster: {
+            let c = &file.cluster;
+            if c.durability_mode.is_some()
+                || c.group_commit_interval_ms.is_some()
+                || c.stagger.is_some()
+                || c.stagger_offset_ms.is_some()
+                || c.per_instance_intervals.is_some()
+                || c.max_replica_lag_versions.is_some()
+                || c.sock_dir.is_some()
+            {
+                Some(hakobackend_db_hakocluster::ClusterKnobs {
+                    durability_mode: c.durability_mode.clone(),
+                    group_commit_interval_ms: c.group_commit_interval_ms,
+                    stagger: c.stagger.clone(),
+                    stagger_offset_ms: c.stagger_offset_ms,
+                    per_instance_intervals: c.per_instance_intervals.clone(),
+                    max_replica_lag_versions: c.max_replica_lag_versions,
+                    sock_dir: c.sock_dir.clone(),
+                })
+            } else {
+                None
+            }
+        },
         cluster_tailer: match (&file.cluster.tailer_mesh, &file.cluster.tailer_cloud) {
             (None, None) => None,
             (Some(m), None) => Some(ClusterTailer::Mesh {
@@ -1093,6 +1136,18 @@ limit_auth_burst = 5
 # drivers (hako/sqlite) refuse this section (default only).
 # [databases]
 # app2 = "./data/app2.ub"
+# Cluster knobs (#32, hakocluster driver only; absent = defaults).
+# manual durability requires manual_rotation stagger (and warns:
+# unflushed writes are invisible to replicas). The lag guard only runs
+# when refresh_health() is driven — the gateway does not tick it.
+# [cluster]
+# durability_mode = "interval"     # always | interval | manual | oncommit
+# group_commit_interval_ms = 5     # clamped 1..=30000
+# stagger = "staggered"            # staggered | per_instance | manual_rotation
+# stagger_offset_ms = 1            # staggered only
+# per_instance_intervals = [5, 7]  # per_instance only (len == members)
+# max_replica_lag_versions = 5000000  # 0 disables the guard
+# sock_dir = "/run/hakobackend/cluster.socks"
 # Cluster N+1 sync tailer (issue hakocluster#23; all commented = off).
 # File-only, boot-time, default database + hakocluster driver only.
 # At most one lane; the cluster open re-validates (unix-only,
@@ -1238,6 +1293,7 @@ pub const RELOADABLE: &[&str] = &[
     "ttl_sweep_secs",
     "cluster_tailer",
     "engine",
+    "cluster",
     "auth",
     "audit_level",
     "limit_global",
@@ -1364,6 +1420,7 @@ pub fn config_snapshot(cfg: &UbConfig) -> serde_json::Value {
         "sync_peer": cfg.sync_peer,
         "cluster_tailer": tailer,
         "engine": serde_json::to_value(&cfg.engine).unwrap_or(serde_json::Value::Null),
+        "cluster": serde_json::to_value(&cfg.cluster).unwrap_or(serde_json::Value::Null),
         "public_url": cfg.public_url,
         "limit_global": cfg.limit_global,
         "limit_auth": cfg.limit_auth,
@@ -1517,6 +1574,28 @@ mod tests {
         let snap = config_snapshot(&cfg);
         assert_eq!(snap["engine"]["durability_mode"], serde_json::json!("always"));
         assert!(RELOADABLE.contains(&"engine"));
+        let _ = std::fs::remove_file(&f);
+    }
+
+    #[test]
+    fn cluster_table_parses_into_resolved_config() {
+        let f = write_tmp(
+            "hakobackend_cluster_test.toml",
+            "driver = \"hakocluster\"\ndata = \"./a.ub,./b.ub\"\n[cluster]\ndurability_mode = \"always\"\ngroup_commit_interval_ms = 9\nstagger = \"per_instance\"\nper_instance_intervals = [5, 7]\nmax_replica_lag_versions = 0\nsock_dir = \"/tmp/cluster.socks\"\n",
+        );
+        let mut a = args();
+        a.config = Some(f.clone());
+        let cfg = resolve(&a);
+        let knobs = cfg.cluster.clone().expect("[cluster] must resolve");
+        assert_eq!(knobs.durability_mode.as_deref(), Some("always"));
+        assert_eq!(knobs.group_commit_interval_ms, Some(9));
+        assert_eq!(knobs.stagger.as_deref(), Some("per_instance"));
+        assert_eq!(knobs.per_instance_intervals.as_deref(), Some([5, 7].as_slice()));
+        assert_eq!(knobs.max_replica_lag_versions, Some(0));
+        assert_eq!(knobs.sock_dir.as_deref(), Some("/tmp/cluster.socks"));
+        let snap = config_snapshot(&cfg);
+        assert_eq!(snap["cluster"]["durability_mode"], serde_json::json!("always"));
+        assert!(RELOADABLE.contains(&"cluster"));
         let _ = std::fs::remove_file(&f);
     }
 

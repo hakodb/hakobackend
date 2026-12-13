@@ -667,6 +667,7 @@ async fn open_driver(
     ttl_sweep_secs: u64,
     tailer: Option<crate::config::ClusterTailer>,
     engine: Option<&hakobackend_db_hako::EngineKnobs>,
+    cluster: Option<&hakobackend_db_hakocluster::ClusterKnobs>,
 ) -> Result<Arc<dyn Database>, String> {
     use hakobackend_core::ttl::TtlDb;
     // Every driver is wrapped once: TTL expiry filters uniformly, and the
@@ -683,10 +684,9 @@ async fn open_driver(
             Arc::new(TtlDb::new(hako)) as Arc<dyn Database>
         }
         "hakocluster" => {
-            // NOTE (#33): [engine] knobs do not reach cluster members —
-            // their HakoConfig is built inside the hakocluster crate
-            // (member-config plumbing is hakocluster-side follow-up).
-            let _ = engine;
+            // #33/#32: [engine] knobs reach members via
+            // ClusterConfig.member_config; [cluster] knobs shape the
+            // mesh itself (both threaded through open_with_full).
             // In-process cluster: comma-separated Hako dirs, mesh + fan-out
             // inside one backend process. Sync flags are refused here —
             // peering is the cluster's own business (its default sock dir),
@@ -730,7 +730,7 @@ async fn open_driver(
                     }),
                 ),
             };
-            let cluster = hakobackend_db_hakocluster::ClusterDb::open_with_tailer(path, mesh, cloud)
+            let cluster = hakobackend_db_hakocluster::ClusterDb::open_with_full(path, mesh, cloud, cluster, engine)
                 .map_err(|e| e.to_string())?;
             Arc::new(TtlDb::new(cluster)) as Arc<dyn Database>
         }
@@ -780,18 +780,19 @@ async fn open_dbs(
     ttl_sweep_secs: u64,
     tailer: Option<crate::config::ClusterTailer>,
     engine: Option<&hakobackend_db_hako::EngineKnobs>,
+    cluster: Option<&hakobackend_db_hakocluster::ClusterKnobs>,
 ) -> Result<std::collections::HashMap<String, Arc<dyn Database>>, String> {
     let mut m = std::collections::HashMap::new();
     m.insert(
         "default".to_string(),
-        open_driver(driver, data, sync_serve.clone(), sync_peer.clone(), ttl_sweep_secs, tailer, engine).await?,
+        open_driver(driver, data, sync_serve.clone(), sync_peer.clone(), ttl_sweep_secs, tailer, engine, cluster).await?,
     );
     let mut names: Vec<&String> = extra.keys().collect();
     names.sort();
     for n in names {
         m.insert(
             n.clone(),
-            open_driver(driver, &extra[n], sync_serve.clone(), sync_peer.clone(), ttl_sweep_secs, None, engine)
+            open_driver(driver, &extra[n], sync_serve.clone(), sync_peer.clone(), ttl_sweep_secs, None, engine, cluster)
                 .await
                 .map_err(|e| format!("database `{n}`: {e}"))?,
         );
@@ -997,7 +998,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // Fail closed before opening anything (useless/broken issuance shapes).
     validate_local_modes(&cfg).map_err(|e| format!("[ub] {e}"))?;
-    let dbs_map = open_dbs(&cfg.driver, &cfg.data, &cfg.databases, cfg.sync_serve.clone(), cfg.sync_peer.clone(), cfg.ttl_sweep_secs, cfg.cluster_tailer.clone(), cfg.engine.as_ref()).await.expect("open database");
+    let dbs_map = open_dbs(&cfg.driver, &cfg.data, &cfg.databases, cfg.sync_serve.clone(), cfg.sync_peer.clone(), cfg.ttl_sweep_secs, cfg.cluster_tailer.clone(), cfg.engine.as_ref(), cfg.cluster.as_ref()).await.expect("open database");
     let db: Arc<dyn Database> = dbs_map["default"].clone();
     println!("[ub] driver={} data={} config={} databases=[{}]", cfg.driver, cfg.data, if cfg.source.is_empty() { "(default+flag)" } else { &cfg.source }, {
         let mut n: Vec<&String> = dbs_map.keys().collect();
@@ -2745,7 +2746,7 @@ async fn reload(State(s): State<AppState>, Extension(auth): Extension<Option<Aut
             std::env::set_var("UB_PUBLIC_URL", p);
         }
     }
-    let dbs_map = match open_dbs(&cfg.driver, &cfg.data, &cfg.databases, cfg.sync_serve.clone(), cfg.sync_peer.clone(), cfg.ttl_sweep_secs, cfg.cluster_tailer.clone(), cfg.engine.as_ref()).await {
+    let dbs_map = match open_dbs(&cfg.driver, &cfg.data, &cfg.databases, cfg.sync_serve.clone(), cfg.sync_peer.clone(), cfg.ttl_sweep_secs, cfg.cluster_tailer.clone(), cfg.engine.as_ref(), cfg.cluster.as_ref()).await {
         Ok(m) => m,
         Err(e) => {
             audit::reload(&admin, &ip, false, &e);
