@@ -390,6 +390,10 @@ impl<D: Database + Send + Sync> Database for TtlDb<D> {
     async fn engine_backup(&self, dest: &str) -> Result<(), AppError> {
         self.inner.engine_backup(dest).await
     }
+    // Bulk mutation (#103): intentionally NOT forwarded — the trait
+    // default (list + transaction) runs over this decorator's
+    // expiry-filtered list, so expired matches are neither mutated nor
+    // counted. Native lanes serve direct-driver callers.
     async fn list_indexes(&self, collection: &str) -> Result<Vec<IndexInfo>, AppError> {
         self.inner.list_indexes(collection).await
     }

@@ -310,6 +310,21 @@ impl hakobackend_core::Database for ClusterDb {
     // fan-out only where definitions must exist on every member —
     // backup/flush/compact are per-member storage ops; the writer is
     // the source of truth, so they route there like reads).
+    async fn patch_where(
+        &self,
+        collection: &str,
+        filters: &[hakobackend_core::Filter],
+        patch: &serde_json::Value,
+    ) -> Result<u64, AppError> {
+        self.writer().patch_where(collection, filters, patch).await
+    }
+    async fn delete_where(
+        &self,
+        collection: &str,
+        filters: &[hakobackend_core::Filter],
+    ) -> Result<u64, AppError> {
+        self.writer().delete_where(collection, filters).await
+    }
     async fn engine_stats(&self) -> Result<serde_json::Value, AppError> {
         self.writer().engine_stats().await
     }

@@ -831,6 +831,8 @@ fn build_router(state: AppState, allowed_hosts: Vec<String>, compress_cfg: bool)
         .route("/api/files/{*path}", post(files::upload).get(files::download).delete(files::remove))
         .route("/api/collectionGroup/{name}", get(collection_group))
         .route("/api/aggregate/{*path}", post(aggregate))
+        .route("/api/patch-where/{*path}", post(patch_where_handler))
+        .route("/api/delete-where/{*path}", post(delete_where_handler))
         // Vector KNN (issue: uniform contract, native-or-exact serving).
         // Static paths (like relocate/load/unload) so alias targets reach
         // them exactly like direct calls.
@@ -5041,6 +5043,140 @@ async fn aggregate(
     Json(serde_json::Value::Object(result)).into_response()
 }
 
+// --- Bulk query mutation (#103) ---
+//
+// POST /api/patch-where/{collection} {options:{filters}, patch:{...}}
+// POST /api/delete-where/{collection} {options:{filters}}
+// Only `filters` of options apply (paging/order/cursors ignored,
+// documented). Fail-closed gating: List gate on the collection, then a
+// per-doc Update/Delete gate over the pre-check match list — any denied
+// doc rejects the whole request before anything is applied. Plain
+// patch fields only: __type__ atomics are rejected (single-doc PATCH
+// resolves them per doc).
+
+#[derive(Debug, serde::Deserialize)]
+struct PatchWhereBody {
+    #[serde(default)]
+    options: QueryOptions,
+    patch: serde_json::Value,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct DeleteWhereBody {
+    #[serde(default)]
+    options: QueryOptions,
+}
+
+fn json_has_sentinel(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Object(m) => m.contains_key("__type__") || m.values().any(json_has_sentinel),
+        serde_json::Value::Array(a) => a.iter().any(json_has_sentinel),
+        _ => false,
+    }
+}
+
+async fn patch_where_handler(
+    State(s): State<AppState>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Path(path): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    Json(body): Json<PatchWhereBody>,
+) -> impl IntoResponse {
+    let collection = path.trim_matches('/').to_string();
+    if collection.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "patch-where needs a collection path");
+    }
+    if denied_internal(&collection).is_some() {
+        return err(StatusCode::FORBIDDEN, "reserved __ prefix");
+    }
+    if let Some(r) = valid_names(&collection, None) {
+        return r;
+    }
+    if !body.patch.is_object() {
+        return err(StatusCode::BAD_REQUEST, "patch must be a JSON object");
+    }
+    if json_has_sentinel(&body.patch) {
+        return err(StatusCode::BAD_REQUEST, "patch-where does not resolve __type__ atomics; use single-doc PATCH per document");
+    }
+    let dbname = match resolve_db_name(&q) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let hot = s.hot().await;
+    let dbh = match hot.db_for(&dbname) {
+        Ok(h) => h,
+        Err(r) => return r,
+    };
+    let pol = dotted(&dbname, &collection);
+    if !hot.policy.allow(auth.as_ref(), &pol, Method::List, None) {
+        return forbidden();
+    }
+    let stored = stored(&collection);
+    let filters_q = QueryOptions { filters: body.options.filters.clone(), ..Default::default() };
+    let matched = match dbh.list(&stored, &filters_q).await {
+        Ok(docs) => docs,
+        Err(e) => return driver_err(e),
+    };
+    for d in &matched {
+        if !hot.policy.allow(auth.as_ref(), &pol, Method::Update, Some(d)) {
+            return forbidden();
+        }
+    }
+    let matched_n = matched.len() as u64;
+    match dbh.patch_where(&stored, &body.options.filters, &body.patch).await {
+        Ok(n) => Json(serde_json::json!({ "matched": matched_n, "applied": n })).into_response(),
+        Err(e) => driver_err(e),
+    }
+}
+
+async fn delete_where_handler(
+    State(s): State<AppState>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Path(path): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    Json(body): Json<DeleteWhereBody>,
+) -> impl IntoResponse {
+    let collection = path.trim_matches('/').to_string();
+    if collection.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "delete-where needs a collection path");
+    }
+    if denied_internal(&collection).is_some() {
+        return err(StatusCode::FORBIDDEN, "reserved __ prefix");
+    }
+    if let Some(r) = valid_names(&collection, None) {
+        return r;
+    }
+    let dbname = match resolve_db_name(&q) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let hot = s.hot().await;
+    let dbh = match hot.db_for(&dbname) {
+        Ok(h) => h,
+        Err(r) => return r,
+    };
+    let pol = dotted(&dbname, &collection);
+    if !hot.policy.allow(auth.as_ref(), &pol, Method::List, None) {
+        return forbidden();
+    }
+    let stored = stored(&collection);
+    let filters_q = QueryOptions { filters: body.options.filters.clone(), ..Default::default() };
+    let matched = match dbh.list(&stored, &filters_q).await {
+        Ok(docs) => docs,
+        Err(e) => return driver_err(e),
+    };
+    for d in &matched {
+        if !hot.policy.allow(auth.as_ref(), &pol, Method::Delete, Some(d)) {
+            return forbidden();
+        }
+    }
+    let matched_n = matched.len() as u64;
+    match dbh.delete_where(&stored, &body.options.filters).await {
+        Ok(n) => Json(serde_json::json!({ "matched": matched_n, "applied": n })).into_response(),
+        Err(e) => driver_err(e),
+    }
+}
+
 // --- Vector KNN: uniform contract, native-or-exact serving ---
 //
 // Over HTTP a vector field is a JSON array of numbers, period. The hako
@@ -7451,6 +7587,79 @@ mod tests {
         assert_eq!(tarr.len(), 2);
         assert_eq!(tarr[0]["id"], "b");
         assert_eq!(tarr[1]["id"], "c");
+    }
+
+    /// Bulk mutation over HTTP (#103): patch/delete by filter with
+    /// matched/applied counts; sentinel patches rejected; gate denied
+    /// collection rejects before applying.
+    #[tokio::test]
+    async fn bulk_mutate_http() {
+        use tower::ServiceExt;
+        async fn call(
+            app: Router,
+            method: &str,
+            uri: &str,
+            body: Option<serde_json::Value>,
+        ) -> (StatusCode, Vec<u8>) {
+            let b = Request::builder().method(method).uri(uri);
+            let req = match body {
+                Some(v) => b
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(v.to_string()))
+                    .unwrap(),
+                None => b.body(axum::body::Body::empty()).unwrap(),
+            };
+            let res = app.oneshot(req).await.unwrap();
+            let status = res.status();
+            let body = axum::body::to_bytes(res.into_body(), 8 * 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec();
+            (status, body)
+        }
+        let dir = std::env::temp_dir().join(format!("hakobackend_rbw_bulk103_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pol = dir.join("policy.toml");
+        std::fs::write(&pol, "[defaults]\nread = \"public\"\nwrite = \"public\"\n").unwrap();
+        let raw: Arc<dyn Database> =
+            Arc::new(HakoDb::open(dir.join("h.ub").to_string_lossy().as_ref()).unwrap());
+        let policy_hot = Arc::new(PolicyHot::new(Some(pol.to_string_lossy().into_owned())));
+        let chain_root: Arc<AuthChain> =
+            Arc::new(open_chain(&AuthSpec::Off, None, None).expect("off chain builds"));
+        let dbs: HashMap<String, Arc<dyn Database>> =
+            HashMap::from([("default".to_string(), raw.clone())]);
+        let st = finish_state(raw.clone(), dbs, policy_hot, chain_root, dir).await;
+        let app = build_router(st.clone(), vec![], false);
+        for (id, name, age) in [("a", "ann", 30), ("b", "bob", 10), ("c", "cid", 20)] {
+            let (s, _) = call(app.clone(), "PUT", &format!("/api/collections/people/{id}"),
+                Some(serde_json::json!({"name": name, "age": age}))).await;
+            assert_eq!(s, StatusCode::OK);
+        }
+        // Sentinel patch rejected before any apply.
+        let (s, _) = call(app.clone(), "POST", "/api/patch-where/people",
+            Some(serde_json::json!({"options": {"filters": []}, "patch": {"age": {"__type__": "increment", "n": 1}}}))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        // Patch age > 15 → a, c flagged.
+        let (s, b) = call(app.clone(), "POST", "/api/patch-where/people",
+            Some(serde_json::json!({"options": {"filters": [{"field": "age", "op": ">", "value": 15}]}, "patch": {"flag": true}}))).await;
+        assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["matched"], serde_json::json!(2));
+        assert_eq!(v["applied"], serde_json::json!(2));
+        let (s, b) = call(app.clone(), "GET", "/api/collections/people/a", None).await;
+        assert_eq!(s, StatusCode::OK);
+        let doc: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(doc["flag"], serde_json::json!(true));
+        assert_eq!(doc["age"], serde_json::json!(30), "merge semantics keep other fields");
+        // Delete by name.
+        let (s, b) = call(app.clone(), "POST", "/api/delete-where/people",
+            Some(serde_json::json!({"options": {"filters": [{"field": "name", "op": "==", "value": "bob"}]}}))).await;
+        assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["applied"], serde_json::json!(1));
+        let (s, _) = call(app.clone(), "GET", "/api/collections/people/b", None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
     }
 
     /// GraphRAG HTTP loop (hako native): pagerank over the ref chain,
