@@ -414,6 +414,12 @@ fn map_filter(f: &hakobackend_core::Filter) -> Result<hakodb::query::filter::Fil
         hakobackend_core::FilterOp::ArrayContains => HO::ArrayContains,
         hakobackend_core::FilterOp::ArrayContainsAny => HO::ArrayContainsAny,
         hakobackend_core::FilterOp::In => HO::In,
+        hakobackend_core::FilterOp::Match => HO::Match,
+        hakobackend_core::FilterOp::MatchPrefix => HO::MatchPrefix,
+        hakobackend_core::FilterOp::Contains => HO::Contains,
+        hakobackend_core::FilterOp::StartsWith => HO::StartsWith,
+        hakobackend_core::FilterOp::NotIn => HO::NotIn,
+        hakobackend_core::FilterOp::ArrayAllEq => HO::ArrayAllEq,
     };
     Ok(hakodb::query::filter::Filter {
         field: f.field.clone(),
@@ -1747,6 +1753,58 @@ mod tests {
         // Non-simple unique stays rejected.
         let bad = IndexSpec { name: None, fields: vec!["a".into(), "b".into()], unique: true, kind: IndexKind::Composite };
         assert!(db.create_index("users", &bad).await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Word/text ops (#84) on the native engine: FTS-backed `match` /
+    /// `match-prefix` (whole-word / word-prefix, case-insensitive) and
+    /// case-sensitive `contains` — engine semantics, not approximations.
+    #[tokio::test]
+    async fn word_match_ops_native() {
+        use hakobackend_core::{Filter, FilterOp, IndexKind, IndexSpec, QueryOptions};
+        let dir = std::env::temp_dir().join(format!("hakobackend_match84_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = HakoDb::open(dir.to_string_lossy().as_ref()).unwrap();
+        for (id, body) in [("d1", "The Quick Brown Fox"), ("d2", "quick red panda"), ("d3", "unrelated text")] {
+            db.set(
+                "posts",
+                id,
+                hakobackend_core::Doc {
+                    id: id.into(),
+                    data: [("body".to_string(), serde_json::json!(body))].into_iter().collect(),
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        }
+        db.create_index(
+            "posts",
+            &IndexSpec { name: None, fields: vec!["body".into()], unique: false, kind: IndexKind::FullText },
+        )
+        .await
+        .unwrap();
+        let inner = db.inner.clone();
+        tokio::task::spawn_blocking(move || inner.await_quiescent(std::time::Duration::from_secs(60)))
+            .await
+            .unwrap();
+        let hits = |op: FilterOp, v: &str| {
+            let db = &db;
+            let v = v.to_string();
+            async move {
+                let mut q = QueryOptions::default();
+                q.filters.push(Filter { field: "body".into(), op, value: serde_json::json!(v) });
+                let mut ids: Vec<String> = db.list("posts", &q).await.unwrap().iter().map(|d| d.id.clone()).collect();
+                ids.sort();
+                ids
+            }
+        };
+        assert_eq!(hits(FilterOp::Match, "quick fox").await, vec!["d1"]);
+        assert_eq!(hits(FilterOp::Match, "QUICK").await, vec!["d1", "d2"]);
+        assert_eq!(hits(FilterOp::MatchPrefix, "qui bro").await, vec!["d1"]);
+        assert_eq!(hits(FilterOp::Contains, "Quick").await, vec!["d1"]);
+        assert_eq!(hits(FilterOp::Contains, "quick").await, vec!["d2"]);
+        assert_eq!(hits(FilterOp::StartsWith, "The").await, vec!["d1"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

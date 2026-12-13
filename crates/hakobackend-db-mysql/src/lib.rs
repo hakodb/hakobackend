@@ -206,6 +206,67 @@ fn push_filter(sql: &mut String, f: &Filter, params: &mut Vec<String>) -> Result
             }
             sql.push_str(&format!("({})", parts.join(" OR ")));
         }
+        // #84: engine NotIn — non-array/empty operand matches everything.
+        FilterOp::NotIn => match f.value.as_array() {
+            None => sql.push_str("TRUE"),
+            Some(arr) if arr.is_empty() => sql.push_str("TRUE"),
+            Some(arr) => {
+                let mut parts = Vec::new();
+                for v in arr {
+                    match json_text(v) {
+                        Some(_) => {
+                            parts.push(format!("({col} <> CAST(? AS JSON) OR {col} IS NULL)"));
+                            params.push(v.to_string());
+                        }
+                        None => parts.push(format!("{col} IS NOT NULL")),
+                    }
+                }
+                sql.push_str(&format!("({})", parts.join(" AND ")));
+            }
+        },
+        // #84: LOCATE under BINARY is byte-accurate (collation-proof,
+        // case-sensitive); JSON_TYPE guard keeps non-strings out.
+        FilterOp::Contains => {
+            let Some(s) = f.value.as_str() else {
+                return Err(AppError::BadRequest("contains needs a string".into()));
+            };
+            sql.push_str(&format!(
+                "(JSON_TYPE({col}) = 'STRING' AND LOCATE(BINARY ?, BINARY JSON_UNQUOTE({col})) > 0)"
+            ));
+            params.push(s.to_string());
+        }
+        FilterOp::StartsWith => {
+            let Some(s) = f.value.as_str() else {
+                return Err(AppError::BadRequest("starts-with needs a string".into()));
+            };
+            sql.push_str(&format!(
+                "(JSON_TYPE({col}) = 'STRING' AND LEFT(JSON_UNQUOTE({col}), CHAR_LENGTH(?)) = BINARY ?)"
+            ));
+            params.push(s.to_string());
+            params.push(s.to_string());
+        }
+        // #84: every element equal; empty/non-array never matches.
+        // JSON_TABLE expands the array (MySQL 8 / MariaDB 10.6+).
+        FilterOp::ArrayAllEq => {
+            if f.value.is_null() {
+                sql.push_str(&format!(
+                    "(JSON_TYPE({col}) = 'ARRAY' AND JSON_LENGTH({col}) > 0 AND NOT EXISTS (SELECT 1 FROM JSON_TABLE({col}, '$[*]' COLUMNS (v JSON PATH '$')) t WHERE t.v IS NOT NULL))"
+                ));
+            } else {
+                json_text(&f.value).ok_or_else(|| AppError::BadRequest("array-all-eq needs a scalar".into()))?;
+                sql.push_str(&format!(
+                    "(JSON_TYPE({col}) = 'ARRAY' AND JSON_LENGTH({col}) > 0 AND NOT EXISTS (SELECT 1 FROM JSON_TABLE({col}, '$[*]' COLUMNS (v JSON PATH '$')) t WHERE t.v IS NULL OR t.v <> CAST(? AS JSON)))"
+                ));
+                params.push(f.value.to_string());
+            }
+        }
+        // Word-match tokenization (FULLTEXT) differs from the engine's
+        // lowercase whitespace split — refuse loudly, never approximate.
+        FilterOp::Match | FilterOp::MatchPrefix => {
+            return Err(AppError::BadRequest(
+                "match/match-prefix need the hako driver (native word matching); mysql FULLTEXT tokenization differs".into(),
+            ));
+        }
     }
     Ok(())
 }
@@ -854,6 +915,12 @@ mod tests {
         (sql, params)
     }
 
+    fn frag_err(f: &Filter) -> bool {
+        let mut sql = String::new();
+        let mut params = Vec::new();
+        push_filter(&mut sql, f, &mut params).is_err()
+    }
+
     /// `id` orders by the real column (never the JSON body, which has none).
     #[test]
     fn build_order_id_uses_column() {
@@ -890,6 +957,17 @@ mod tests {
         let (s, p) = frag(&filter("b", FilterOp::Gt, serde_json::json!(false)));
         assert!(s.contains(">"));
         assert_eq!(p, vec!["false"]);
+        // #84 word/text ops: JSON_TYPE-guarded, BINARY-accurate.
+        let (s, p) = frag(&filter("title", FilterOp::Contains, serde_json::json!("ell")));
+        assert!(s.contains("JSON_TYPE") && s.contains("LOCATE(BINARY ?") && p == vec!["ell"]);
+        let (s, p) = frag(&filter("title", FilterOp::StartsWith, serde_json::json!("He")));
+        assert!(s.contains("LEFT(") && p == vec!["He", "He"]);
+        let (s, _) = frag(&filter("n", FilterOp::NotIn, serde_json::json!([1, 2])));
+        assert!(s.contains("AND") && s.contains("IS NULL"));
+        let (s, _) = frag(&filter("tags", FilterOp::ArrayAllEq, serde_json::json!("x")));
+        assert!(s.contains("JSON_TABLE"));
+        assert!(frag_err(&filter("title", FilterOp::Match, serde_json::json!("x"))));
+        assert!(frag_err(&filter("title", FilterOp::Contains, serde_json::json!(5))));
     }
 
     #[test]
