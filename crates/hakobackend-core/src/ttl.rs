@@ -355,6 +355,41 @@ impl<D: Database + Send + Sync> Database for TtlDb<D> {
     async fn vector_index_ready(&self, collection: &str, field: &str) -> Result<bool, AppError> {
         self.inner.vector_index_ready(collection, field).await
     }
+    // Engine admin (#100): pure passthrough — these are engine-level
+    // operations; TTL expiry is a read-view convention, not storage.
+    async fn engine_stats(&self) -> Result<serde_json::Value, AppError> {
+        self.inner.engine_stats().await
+    }
+    async fn collection_stats(&self, collection: &str) -> Result<serde_json::Value, AppError> {
+        self.inner.collection_stats(collection).await
+    }
+    async fn effective_config(&self) -> Result<serde_json::Value, AppError> {
+        self.inner.effective_config().await
+    }
+    async fn indexes_ready(&self) -> Result<bool, AppError> {
+        self.inner.indexes_ready().await
+    }
+    async fn drop_collection(&self, collection: &str) -> Result<serde_json::Value, AppError> {
+        self.inner.drop_collection(collection).await
+    }
+    async fn rename_collection(&self, from: &str, to: &str) -> Result<serde_json::Value, AppError> {
+        self.inner.rename_collection(from, to).await
+    }
+    async fn reset_collection(&self, collection: &str) -> Result<u64, AppError> {
+        self.inner.reset_collection(collection).await
+    }
+    async fn engine_flush(&self) -> Result<(), AppError> {
+        self.inner.engine_flush().await
+    }
+    async fn engine_compact(&self, collection: Option<&str>) -> Result<(), AppError> {
+        self.inner.engine_compact(collection).await
+    }
+    async fn engine_vacuum(&self, collection: &str) -> Result<(), AppError> {
+        self.inner.engine_vacuum(collection).await
+    }
+    async fn engine_backup(&self, dest: &str) -> Result<(), AppError> {
+        self.inner.engine_backup(dest).await
+    }
     async fn list_indexes(&self, collection: &str) -> Result<Vec<IndexInfo>, AppError> {
         self.inner.list_indexes(collection).await
     }

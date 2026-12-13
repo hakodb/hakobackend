@@ -646,6 +646,61 @@ pub trait Database: Send + Sync {
         let docs = self.list(collection, q).await?;
         Ok(conformance::group_reduce(&docs, group_field, ops))
     }
+    // --- Engine admin surface (#100): defaults reject clearly (501);
+    // the hako driver overrides with native engine calls. Admin-gated
+    // at the HTTP layer (`admin_uids`), never policy slots. ---
+    /// Engine-wide stats map (driver-specific keys; hako: `get_stats`).
+    async fn engine_stats(&self) -> Result<serde_json::Value, AppError> {
+        Err(AppError::Unsupported("engine stats".into()))
+    }
+    /// Per-collection size/accounting snapshot (hako `collection_stats`).
+    async fn collection_stats(&self, collection: &str) -> Result<serde_json::Value, AppError> {
+        let _ = collection;
+        Err(AppError::Unsupported("collection stats".into()))
+    }
+    /// Resolved engine configuration (hako `effective_config`).
+    async fn effective_config(&self) -> Result<serde_json::Value, AppError> {
+        Err(AppError::Unsupported("effective config".into()))
+    }
+    /// Are all indexes built/searchable? Default true (drivers without
+    /// async backfill are always ready).
+    async fn indexes_ready(&self) -> Result<bool, AppError> {
+        Ok(true)
+    }
+    /// Drop a collection entirely; returns the engine report as JSON.
+    async fn drop_collection(&self, collection: &str) -> Result<serde_json::Value, AppError> {
+        let _ = collection;
+        Err(AppError::Unsupported("drop collection".into()))
+    }
+    /// Rename a collection; returns docs moved affected as JSON number-ish report.
+    async fn rename_collection(&self, from: &str, to: &str) -> Result<serde_json::Value, AppError> {
+        let _ = (from, to);
+        Err(AppError::Unsupported("rename collection".into()))
+    }
+    /// Reset a collection (tombstone purge); returns purged count.
+    async fn reset_collection(&self, collection: &str) -> Result<u64, AppError> {
+        let _ = collection;
+        Err(AppError::Unsupported("reset collection".into()))
+    }
+    /// Flush engine buffers to disk.
+    async fn engine_flush(&self) -> Result<(), AppError> {
+        Err(AppError::Unsupported("engine flush".into()))
+    }
+    /// Compact storage (whole engine, or one collection when given).
+    async fn engine_compact(&self, collection: Option<&str>) -> Result<(), AppError> {
+        let _ = collection;
+        Err(AppError::Unsupported("engine compact".into()))
+    }
+    /// Vacuum one collection.
+    async fn engine_vacuum(&self, collection: &str) -> Result<(), AppError> {
+        let _ = collection;
+        Err(AppError::Unsupported("engine vacuum".into()))
+    }
+    /// Backup the whole engine database to `dest` (server-side path).
+    async fn engine_backup(&self, dest: &str) -> Result<(), AppError> {
+        let _ = dest;
+        Err(AppError::Unsupported("engine backup".into()))
+    }
     /// Change stream; bridged to broadcast in hakobackend-server (WS/SSE + Redis fan-out).
     async fn subscribe(&self, collection: &str) -> Result<tokio::sync::broadcast::Receiver<Change>, AppError>;
     /// Create an index (simple/composite/FTS). Unsupported capability → reject clearly.
@@ -982,6 +1037,39 @@ impl<D: Database + Send + Sync> Database for Arc<D> {
         q: &QueryOptions,
     ) -> Result<Vec<GroupAggRow>, AppError> {
         self.as_ref().group_aggregation(collection, group_field, ops, q).await
+    }
+    async fn engine_stats(&self) -> Result<serde_json::Value, AppError> {
+        self.as_ref().engine_stats().await
+    }
+    async fn collection_stats(&self, collection: &str) -> Result<serde_json::Value, AppError> {
+        self.as_ref().collection_stats(collection).await
+    }
+    async fn effective_config(&self) -> Result<serde_json::Value, AppError> {
+        self.as_ref().effective_config().await
+    }
+    async fn indexes_ready(&self) -> Result<bool, AppError> {
+        self.as_ref().indexes_ready().await
+    }
+    async fn drop_collection(&self, collection: &str) -> Result<serde_json::Value, AppError> {
+        self.as_ref().drop_collection(collection).await
+    }
+    async fn rename_collection(&self, from: &str, to: &str) -> Result<serde_json::Value, AppError> {
+        self.as_ref().rename_collection(from, to).await
+    }
+    async fn reset_collection(&self, collection: &str) -> Result<u64, AppError> {
+        self.as_ref().reset_collection(collection).await
+    }
+    async fn engine_flush(&self) -> Result<(), AppError> {
+        self.as_ref().engine_flush().await
+    }
+    async fn engine_compact(&self, collection: Option<&str>) -> Result<(), AppError> {
+        self.as_ref().engine_compact(collection).await
+    }
+    async fn engine_vacuum(&self, collection: &str) -> Result<(), AppError> {
+        self.as_ref().engine_vacuum(collection).await
+    }
+    async fn engine_backup(&self, dest: &str) -> Result<(), AppError> {
+        self.as_ref().engine_backup(dest).await
     }
     async fn subscribe(
         &self,

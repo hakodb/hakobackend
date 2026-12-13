@@ -1108,6 +1108,105 @@ impl Database for HakoDb {
         .map_err(|e| AppError::Internal(e.to_string()))?
     }
 
+    // --- Engine admin (#100): native engine calls via spawn_blocking.
+    async fn engine_stats(&self) -> Result<serde_json::Value, AppError> {
+        let db = self.inner.clone();
+        tokio::task::spawn_blocking(move || serde_json::to_value(db.get_stats()).map_err(|e| AppError::Internal(e.to_string())))
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?
+    }
+
+    async fn collection_stats(&self, collection: &str) -> Result<serde_json::Value, AppError> {
+        let db = self.inner.clone();
+        let c = collection.to_string();
+        tokio::task::spawn_blocking(move || {
+            let s = db.collection_stats(&c).map_err(|e| AppError::Internal(e.to_string()))?;
+            serde_json::to_value(&s).map_err(|e| AppError::Internal(e.to_string()))
+        })
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?
+    }
+
+    async fn effective_config(&self) -> Result<serde_json::Value, AppError> {
+        Ok(self.inner.effective_config())
+    }
+
+    async fn indexes_ready(&self) -> Result<bool, AppError> {
+        Ok(self.inner.is_indexes_ready())
+    }
+
+    async fn drop_collection(&self, collection: &str) -> Result<serde_json::Value, AppError> {
+        let db = self.inner.clone();
+        let c = collection.to_string();
+        tokio::task::spawn_blocking(move || {
+            let r = db.drop_collection(&c).map_err(|e| AppError::Internal(e.to_string()))?;
+            serde_json::to_value(&r).map_err(|e| AppError::Internal(e.to_string()))
+        })
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?
+    }
+
+    async fn rename_collection(&self, from: &str, to: &str) -> Result<serde_json::Value, AppError> {
+        let db = self.inner.clone();
+        let (f, t) = (from.to_string(), to.to_string());
+        tokio::task::spawn_blocking(move || {
+            let n = db.rename_collection(&f, &t).map_err(|e| AppError::Internal(e.to_string()))?;
+            Ok::<_, AppError>(serde_json::json!({ "moved": n }))
+        })
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?
+    }
+
+    async fn reset_collection(&self, collection: &str) -> Result<u64, AppError> {
+        let db = self.inner.clone();
+        let c = collection.to_string();
+        tokio::task::spawn_blocking(move || {
+            db.reset_collection(&c)
+                .map(|n| n as u64)
+                .map_err(|e| AppError::Internal(e.to_string()))
+        })
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?
+    }
+
+    async fn engine_flush(&self) -> Result<(), AppError> {
+        let db = self.inner.clone();
+        tokio::task::spawn_blocking(move || db.flush().map_err(|e| AppError::Internal(e.to_string())))
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?
+    }
+
+    async fn engine_compact(&self, collection: Option<&str>) -> Result<(), AppError> {
+        let db = self.inner.clone();
+        let c = collection.map(str::to_string);
+        tokio::task::spawn_blocking(move || match &c {
+            Some(coll) => db.compact_collection(coll),
+            None => db.compact(),
+        }
+        .map_err(|e| AppError::Internal(e.to_string())))
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?
+    }
+
+    async fn engine_vacuum(&self, collection: &str) -> Result<(), AppError> {
+        let db = self.inner.clone();
+        let c = collection.to_string();
+        tokio::task::spawn_blocking(move || db.vacuum(&c).map_err(|e| AppError::Internal(e.to_string())))
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?
+    }
+
+    async fn engine_backup(&self, dest: &str) -> Result<(), AppError> {
+        if dest.is_empty() || dest.contains('\0') {
+            return Err(AppError::BadRequest("backup dest required".into()));
+        }
+        let db = self.inner.clone();
+        let d = std::path::PathBuf::from(dest);
+        tokio::task::spawn_blocking(move || db.backup(&d).map_err(|e| AppError::Internal(e.to_string())))
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?
+    }
+
     async fn subscribe(
         &self,
         collection: &str,
@@ -2574,6 +2673,52 @@ mod tests {
         // Unindexed group field (count-only) → engine errors, reduce serves.
         let rows = db.group_aggregation("t", "n", &[AggOp::Count], &q).await.unwrap();
         assert_eq!(rows.iter().map(|r| r.values[0]).sum::<f64>(), 4.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Engine admin surface (#100): stats/config/readiness read paths and
+    /// the collection lifecycle + maintenance natives roundtrip.
+    #[tokio::test]
+    async fn engine_admin_ops_roundtrip() {
+        use hakobackend_core::{Database as _, QueryOptions};
+        let dir = std::env::temp_dir().join(format!("hakobackend_engadm_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = HakoDb::open(dir.to_string_lossy().as_ref()).unwrap();
+        let d = |id: &str| hakobackend_core::Doc {
+            id: id.into(),
+            data: [("n".to_string(), serde_json::json!(1))].into_iter().collect(),
+        };
+        db.set("t", "a", d("a"), false).await.unwrap();
+        db.set("t", "b", d("b"), false).await.unwrap();
+        let stats = db.engine_stats().await.unwrap();
+        assert!(stats.as_object().is_some_and(|m| !m.is_empty()), "engine stats: {stats}");
+        let cs = db.collection_stats("t").await.unwrap();
+        assert_eq!(cs["doc_count"].as_u64().unwrap_or(0), 2, "collection stats: {cs}");
+        let cfg = db.effective_config().await.unwrap();
+        assert!(cfg.as_object().is_some_and(|m| !m.is_empty()), "effective config: {cfg}");
+        assert!(db.indexes_ready().await.unwrap());
+        db.engine_flush().await.unwrap();
+        db.engine_compact(None).await.unwrap();
+        db.engine_vacuum("t").await.unwrap();
+        // Rename moves the docs; drop removes the collection.
+        let moved = db.rename_collection("t", "t2").await.unwrap();
+        assert_eq!(moved["moved"].as_u64().unwrap_or(0), 2);
+        assert_eq!(db.list("t", &QueryOptions::default()).await.unwrap().len(), 0);
+        assert_eq!(db.list("t2", &QueryOptions::default()).await.unwrap().len(), 2);
+        // Reset purges tombstones (soft-delete one first).
+        db.delete("t2", "a").await.unwrap();
+        let purged = db.reset_collection("t2").await.unwrap();
+        assert!(purged >= 1, "reset purged {purged}");
+        let report = db.drop_collection("t2").await.unwrap();
+        assert_eq!(report["collections_dropped"].as_array().map(|a| a.len()).unwrap_or(0), 1, "{report}");
+        assert_eq!(db.list("t2", &QueryOptions::default()).await.unwrap().len(), 0);
+        // Backup lands on disk at dest (must sit OUTSIDE the engine root:
+        // backup copies the whole root tree, a nested dest recurses).
+        let dest = std::env::temp_dir().join(format!("hakobackend_engadm_backup_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dest);
+        db.engine_backup(dest.to_string_lossy().as_ref()).await.unwrap();
+        assert!(dest.exists(), "backup dest exists");
+        let _ = std::fs::remove_dir_all(&dest);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

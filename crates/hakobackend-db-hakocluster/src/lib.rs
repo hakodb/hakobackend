@@ -306,6 +306,44 @@ impl hakobackend_core::Database for ClusterDb {
         self.writer().group_aggregation(collection, group_field, ops, q).await
     }
 
+    // Engine admin (#100): writer-exact reads + writer mutations (DDL
+    // fan-out only where definitions must exist on every member —
+    // backup/flush/compact are per-member storage ops; the writer is
+    // the source of truth, so they route there like reads).
+    async fn engine_stats(&self) -> Result<serde_json::Value, AppError> {
+        self.writer().engine_stats().await
+    }
+    async fn collection_stats(&self, collection: &str) -> Result<serde_json::Value, AppError> {
+        self.writer().collection_stats(collection).await
+    }
+    async fn effective_config(&self) -> Result<serde_json::Value, AppError> {
+        self.writer().effective_config().await
+    }
+    async fn indexes_ready(&self) -> Result<bool, AppError> {
+        self.writer().indexes_ready().await
+    }
+    async fn drop_collection(&self, collection: &str) -> Result<serde_json::Value, AppError> {
+        self.writer().drop_collection(collection).await
+    }
+    async fn rename_collection(&self, from: &str, to: &str) -> Result<serde_json::Value, AppError> {
+        self.writer().rename_collection(from, to).await
+    }
+    async fn reset_collection(&self, collection: &str) -> Result<u64, AppError> {
+        self.writer().reset_collection(collection).await
+    }
+    async fn engine_flush(&self) -> Result<(), AppError> {
+        self.writer().engine_flush().await
+    }
+    async fn engine_compact(&self, collection: Option<&str>) -> Result<(), AppError> {
+        self.writer().engine_compact(collection).await
+    }
+    async fn engine_vacuum(&self, collection: &str) -> Result<(), AppError> {
+        self.writer().engine_vacuum(collection).await
+    }
+    async fn engine_backup(&self, dest: &str) -> Result<(), AppError> {
+        self.writer().engine_backup(dest).await
+    }
+
     async fn create_traverse_index(
         &self,
         collection: &str,
