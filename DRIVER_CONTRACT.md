@@ -73,8 +73,12 @@ operators into their query language; drivers **without** it use these helpers
 
 Operator contract = 9 legacy symbolic ops (`== != > < >= <= array-contains
 array-contains-any in`) + word aliases + cursors (`startAt/startAfter/endAt/endBefore`)
-+ `offset`. Extra HakoDB operators (`match`, `contains`, `startsWith`, `notIn`)
-are NOT yet contract (reserved; drivers must not expose them over the wire).
++ `offset`, plus the word/text group (#84): `match`, `match-prefix`,
+`contains`, `starts-with`, `not-in`, `array-all-eq` — engine semantics live
+in `conformance::filter_matches`. Drivers that cannot push an op down
+faithfully must reject it loudly (400), never approximate: SQL drivers
+implement the text ops natively and refuse `match`/`match-prefix`
+(FTS tokenization differs from the engine's whitespace split).
 
 ## 6. Registration (the only core touchpoint)
 
