@@ -79,6 +79,9 @@ in `conformance::filter_matches`. Drivers that cannot push an op down
 faithfully must reject it loudly (400), never approximate: SQL drivers
 implement the text ops natively and refuse `match`/`match-prefix`
 (FTS tokenization differs from the engine's whitespace split).
+Absent-field rule (#85): missing field fails every value op (`Ne`
+included); present `null` compares as a value. Pushdowns must not
+reintroduce `OR IS NULL` shortcuts for `Ne`/`NotIn`.
 
 ## 6. Registration (the only core touchpoint)
 

@@ -18,7 +18,7 @@ Successor to the legacy backend — wire-protocol compatible so existing SDKs ke
 ```text
 crates/
   hakobackend-core/       contracts: Doc, QueryOptions, Database/Auth traits, Claims, AppError
-  hakobackend-db-hako/    HakoDB adapter (default driver; path-dep on ../hakodb)
+  hakobackend-db-hako/    HakoDB adapter (default driver; pinned hakodb crate)
   hakobackend-db-postgres/  PostgreSQL addon via sqlx (pool, JSONB, GIN FTS)
   hakobackend-db-sqlite/    SQLite addon via sqlx (file/:memory:, FTS5)
   hakobackend-db-mysql/     MySQL/MariaDB addon via sqlx (pool, JSON, generated FTS)

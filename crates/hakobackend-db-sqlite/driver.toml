@@ -23,7 +23,7 @@ drop_index = true
 [notes]
 nested = "Subcollections flattened (posts_revisions) + _collectionPath in JSON (stripped on read)"
 cursor = "startAt/startAfter/endAt/endBefore + offset supported (typed REAL/TEXT/INTEGER)"
-ne_null = "Ne over a missing field = true (contract parity) via OR ... IS NULL"
+ne_null = "Absent field fails Ne (unified-match, #85) — plain <> excludes SQL NULL"
 numbers = "Numbers bind f64 (30 = 30.0 in sqlite — contract numeric parity)"
 internal = "Collections/tables with the `__` prefix (sessions, registry, FTS tables) hidden from list_collections"
 object_eq = "Object/array equality in filters = false (legacy JS === parity; PG jsonb deep-compares)"

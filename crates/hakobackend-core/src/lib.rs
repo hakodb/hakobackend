@@ -118,9 +118,9 @@ pub enum FilterOp {
     Contains,
     /// Case-sensitive prefix. (Engine `StartsWith`.)
     StartsWith,
-    /// Negated `In`: true when the doc value equals no listed element —
-    /// including a missing field; a non-array operand matches everything
-    /// (engine `NotIn` semantics, quirks included).
+    /// Negated `In`: true when the present doc value equals no listed
+    /// element (absent field fails closed, engine 0.25 unified-match);
+    /// a non-array operand matches every present value.
     NotIn,
     /// Every element equal: non-empty doc array whose elements all equal
     /// the operand. (Engine `ArrayAllEq`; empty arrays fail closed.)
@@ -1515,7 +1515,9 @@ pub mod conformance {
         let v = nested(&doc.data, &f.field);
         match f.op {
             FilterOp::Eq => v == Some(&f.value),
-            FilterOp::Ne => v != Some(&f.value),
+            // Absent field fails every value op (#85, engine 0.25 unified-match
+            // rule): a present null is a value and compares normally.
+            FilterOp::Ne => v.is_some() && v != Some(&f.value),
             FilterOp::Gt => v.and_then(|x| cmp_json(x, &f.value)).is_some_and(|o| o == Ordering::Greater),
             FilterOp::Lt => v.and_then(|x| cmp_json(x, &f.value)).is_some_and(|o| o == Ordering::Less),
             FilterOp::Gte => v
@@ -1535,11 +1537,15 @@ pub mod conformance {
                 (Some(hay), Some(needles)) => needles.iter().any(|n| hay.contains(n)),
                 _ => false,
             },
-            // Engine `NotIn`: non-array operand matches everything; missing
-            // field (None) equals no listed element unless null is listed.
-            FilterOp::NotIn => match f.value.as_array() {
-                None => true,
-                Some(allowed) => !allowed.iter().any(|item| Some(item) == v),
+            // Engine `NotIn` (0.25): absent field fails closed like every
+            // value op; present values match everything when the operand
+            // is a non-array (engine quirk) or no element equals.
+            FilterOp::NotIn => match v {
+                None => false,
+                Some(_) => match f.value.as_array() {
+                    None => true,
+                    Some(allowed) => !allowed.iter().any(|item| Some(item) == v),
+                },
             },
             FilterOp::ArrayAllEq => match v.and_then(|x| x.as_array()) {
                 Some(items) => !items.is_empty() && items.iter().all(|item| item == &f.value),
@@ -1920,7 +1926,10 @@ pub mod conformance {
             assert_eq!(count_f("n", FilterOp::NotIn, serde_json::json!([1, 3])).await, 1);
             assert_eq!(count_f("n", FilterOp::NotIn, serde_json::json!(5)).await, 3);
             assert_eq!(count_f("tags", FilterOp::ArrayAllEq, serde_json::json!("x")).await, 1);
-            assert_eq!(count_f("absent", FilterOp::NotIn, serde_json::json!([1])).await, 3);
+            // Absent field fails every value op (engine 0.25 unified-match,
+            // adopted by the contract in #85 — Ne included).
+            assert_eq!(count_f("absent", FilterOp::NotIn, serde_json::json!([1])).await, 0);
+            assert_eq!(count_f("absent", FilterOp::Ne, serde_json::json!(1)).await, 0);
             assert_eq!(count_f("absent", FilterOp::Contains, serde_json::json!("x")).await, 0);
         }
 
