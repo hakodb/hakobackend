@@ -178,6 +178,14 @@ native drivers translate, the rest emulate with the same helpers
 `Authorization: Bearer …` else `__Host-ub_at` cookie → `Extension<Option<AuthContext>>`.
 No token / failed verification = anonymous (policy speaks; 401 vs 403 see AUTH_CONTRACT).
 `/api/admin/reload` is locked behind `admin_uids` (UID allowlist).
+Engine admin (#100, same gate, `?db=` supported): `GET /api/admin/engine/stats`,
+`GET /api/admin/engine/effective-config`, `GET /api/admin/engine/indexes-ready`,
+`GET /api/admin/collection-stats?collection=`,
+`POST /api/admin/collection/drop|rename|reset {collection[, new]}`,
+`POST /api/admin/backup {dest}` (dest must sit **outside** the data dir —
+backup copies the whole root tree), `POST /api/admin/compact {collection?}`,
+`POST /api/admin/vacuum {collection}`, `POST /api/admin/flush`.
+Drivers without engine-admin support answer 501 on every one.
 `/api/admin/config` (issue #34) is gated the same way and returns the
 *resolved* config (file + flags + env precedence), secrets redacted:
 
