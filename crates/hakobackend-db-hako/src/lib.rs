@@ -329,16 +329,30 @@ impl HakoDb {
         q: &QueryOptions,
         avg: bool,
     ) -> Result<f64, AppError> {
+        self.aggregate_op(collection, field, q, if avg { "avg" } else { "sum" }).await
+    }
+
+    /// Native single-metric aggregation (#86): sum/avg/min/max via the
+    /// engine's `execute_aggregation`. Cursor shapes never reach here
+    /// (callers fall back to list-reduce, contract counts cursors).
+    async fn aggregate_op(
+        &self,
+        collection: &str,
+        field: &str,
+        q: &QueryOptions,
+        kind: &str,
+    ) -> Result<f64, AppError> {
         use hakodb::query::query::AggregateOp;
         let mut query = hakodb::query::query::Query::new(collection);
         for f in &q.filters {
             let hf = map_filter(f)?;
             query = query.where_filter(&hf.field, hf.op, hf.value);
         }
-        let (op, key) = if avg {
-            (AggregateOp::Avg(field.to_string()), format!("avg_{field}"))
-        } else {
-            (AggregateOp::Sum(field.to_string()), format!("sum_{field}"))
+        let (op, key) = match kind {
+            "avg" => (AggregateOp::Avg(field.to_string()), format!("avg_{field}")),
+            "min" => (AggregateOp::Min(field.to_string()), format!("min_{field}")),
+            "max" => (AggregateOp::Max(field.to_string()), format!("max_{field}")),
+            _ => (AggregateOp::Sum(field.to_string()), format!("sum_{field}")),
         };
         query = query.aggregate(op);
         let db = self.inner.clone();
@@ -797,6 +811,45 @@ impl Database for HakoDb {
         }
         self.aggregate_one(collection, field, q, true).await
     }
+
+    async fn min(&self, collection: &str, field: &str, q: &QueryOptions) -> Result<f64, AppError> {
+        if has_cursor(q) {
+            let nums: Vec<f64> = self
+                .list(collection, q)
+                .await?
+                .iter()
+                .filter_map(|d| d.data.get(field).and_then(hakobackend_core::agg_number))
+                .collect();
+            return Ok(if nums.is_empty() {
+                0.0
+            } else {
+                nums.iter().copied().fold(f64::INFINITY, f64::min)
+            });
+        }
+        self.aggregate_op(collection, field, q, "min").await
+    }
+
+    async fn max(&self, collection: &str, field: &str, q: &QueryOptions) -> Result<f64, AppError> {
+        if has_cursor(q) {
+            let nums: Vec<f64> = self
+                .list(collection, q)
+                .await?
+                .iter()
+                .filter_map(|d| d.data.get(field).and_then(hakobackend_core::agg_number))
+                .collect();
+            return Ok(if nums.is_empty() {
+                0.0
+            } else {
+                nums.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+            });
+        }
+        self.aggregate_op(collection, field, q, "max").await
+    }
+
+    // NOTE (#86): no group_aggregation override yet — pinned hakodb 0.21
+    // has no grouped-aggregation engine path (arrives in 0.25
+    // `execute_grouped_aggregation`, after the #85 bump). The trait
+    // default (gateway list-reduce) serves hako correctly until then.
 
     async fn count(&self, collection: &str, q: &QueryOptions) -> Result<u64, AppError> {
         // ponytail: native aggregation instead of fetch-all + len (O(1)
@@ -1747,6 +1800,38 @@ mod tests {
         // Non-simple unique stays rejected.
         let bad = IndexSpec { name: None, fields: vec!["a".into(), "b".into()], unique: true, kind: IndexKind::Composite };
         assert!(db.create_index("users", &bad).await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Native min/max (#86) agree with the reduced values, and grouped
+    /// aggregation serves correctly via the trait default (no engine
+    /// grouped path in pinned 0.21 — native override follows #85).
+    #[tokio::test]
+    async fn native_minmax_and_group_default() {
+        use hakobackend_core::{AggOp, QueryOptions};
+        let dir = std::env::temp_dir().join(format!("hakobackend_minmax_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = HakoDb::open(dir.to_string_lossy().as_ref()).unwrap();
+        let d = |id: &str, cat: &str, age: i64| hakobackend_core::Doc {
+            id: id.into(),
+            data: [("cat".to_string(), serde_json::json!(cat)), ("age".to_string(), serde_json::json!(age))]
+                .into_iter()
+                .collect(),
+        };
+        for doc in [d("a", "x", 10), d("b", "x", 30), d("c", "y", 5)] {
+            db.set("items", &doc.id.clone(), doc, false).await.unwrap();
+        }
+        let q = QueryOptions::default();
+        assert_eq!(db.min("items", "age", &q).await.unwrap(), 5.0);
+        assert_eq!(db.max("items", "age", &q).await.unwrap(), 30.0);
+        assert_eq!(db.min("items", "absent", &q).await.unwrap(), 0.0);
+        let rows = db
+            .group_aggregation("items", "cat", &[AggOp::Count, AggOp::Max("age".into())], &q)
+            .await
+            .unwrap();
+        let by = |k: &str| rows.iter().find(|r| r.key == serde_json::json!(k)).unwrap().values.clone();
+        assert_eq!(by("x"), vec![2.0, 30.0]);
+        assert_eq!(by("y"), vec![1.0, 5.0]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

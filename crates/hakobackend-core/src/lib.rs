@@ -52,6 +52,41 @@ pub fn agg_number(v: &serde_json::Value) -> Option<f64> {
     }
 }
 
+/// One aggregation operation for grouped aggregation (#86). Mirrors the
+/// engine's `AggregateOp` shape; `Count` ignores the field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AggOp {
+    Count,
+    Sum(String),
+    Avg(String),
+    Min(String),
+    Max(String),
+}
+
+impl AggOp {
+    /// Result key name (`count`, `sum_<field>`, …) — same convention the
+    /// engine uses for its aggregation result map.
+    pub fn key(&self) -> String {
+        match self {
+            AggOp::Count => "count".to_string(),
+            AggOp::Sum(f) => format!("sum_{f}"),
+            AggOp::Avg(f) => format!("avg_{f}"),
+            AggOp::Min(f) => format!("min_{f}"),
+            AggOp::Max(f) => format!("max_{f}"),
+        }
+    }
+}
+
+/// One grouped-aggregation row (#86): the group key value (the raw JSON
+/// found at the group field; `null` when absent) and one value per
+/// requested op, in request order. Empty numeric sets read as 0.0
+/// (same convention as native `sum`/`avg` on empty input).
+#[derive(Debug, Clone, Serialize)]
+pub struct GroupAggRow {
+    pub key: serde_json::Value,
+    pub values: Vec<f64>,
+}
+
 // --- Query: ported from FILTER_OPS (query.ts) + RethinkDBOptions (rdb.ts) ---
 
 /// Filter operators supported by the gateway. The HakoDB superset covers all of them
@@ -504,6 +539,54 @@ pub trait Database: Send + Sync {
             nums.iter().sum::<f64>() / nums.len() as f64
         })
     }
+    /// Smallest numeric value of `field` (0.0 when none). Same override
+    /// rule as sum/avg: drivers with native aggregation override.
+    /// NOTE for decorators: min/max cannot be corrected by subtraction
+    /// the way sum/avg can, so the TTL decorator intentionally leaves
+    /// the default (list-reduce over its expiry-filtered `list`).
+    async fn min(&self, collection: &str, field: &str, q: &QueryOptions) -> Result<f64, AppError> {
+        let nums: Vec<f64> = self
+            .list(collection, q)
+            .await?
+            .iter()
+            .filter_map(|d| d.data.get(field).and_then(agg_number))
+            .collect();
+        Ok(if nums.is_empty() {
+            0.0
+        } else {
+            nums.iter().copied().fold(f64::INFINITY, f64::min)
+        })
+    }
+    /// Largest numeric value of `field` (0.0 when none). Same rules as `min`.
+    async fn max(&self, collection: &str, field: &str, q: &QueryOptions) -> Result<f64, AppError> {
+        let nums: Vec<f64> = self
+            .list(collection, q)
+            .await?
+            .iter()
+            .filter_map(|d| d.data.get(field).and_then(agg_number))
+            .collect();
+        Ok(if nums.is_empty() {
+            0.0
+        } else {
+            nums.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+        })
+    }
+    /// Grouped aggregation (#86): one row per distinct value at
+    /// `group_field`, first-encounter order. Default is a gateway
+    /// list-reduce (uniform across drivers, TTL-correct through
+    /// decorators); native drivers override when the engine grows a
+    /// grouped path (hakodb ≥0.25 `execute_grouped_aggregation`; the
+    /// pinned 0.21 engine has none, so hako uses this default for now).
+    async fn group_aggregation(
+        &self,
+        collection: &str,
+        group_field: &str,
+        ops: &[AggOp],
+        q: &QueryOptions,
+    ) -> Result<Vec<GroupAggRow>, AppError> {
+        let docs = self.list(collection, q).await?;
+        Ok(conformance::group_reduce(&docs, group_field, ops))
+    }
     /// Change stream; bridged to broadcast in hakobackend-server (WS/SSE + Redis fan-out).
     async fn subscribe(&self, collection: &str) -> Result<tokio::sync::broadcast::Receiver<Change>, AppError>;
     /// Create an index (simple/composite/FTS). Unsupported capability → reject clearly.
@@ -752,6 +835,21 @@ impl<D: Database + Send + Sync> Database for Arc<D> {
     }
     async fn avg(&self, collection: &str, field: &str, q: &QueryOptions) -> Result<f64, AppError> {
         self.as_ref().avg(collection, field, q).await
+    }
+    async fn min(&self, collection: &str, field: &str, q: &QueryOptions) -> Result<f64, AppError> {
+        self.as_ref().min(collection, field, q).await
+    }
+    async fn max(&self, collection: &str, field: &str, q: &QueryOptions) -> Result<f64, AppError> {
+        self.as_ref().max(collection, field, q).await
+    }
+    async fn group_aggregation(
+        &self,
+        collection: &str,
+        group_field: &str,
+        ops: &[AggOp],
+        q: &QueryOptions,
+    ) -> Result<Vec<GroupAggRow>, AppError> {
+        self.as_ref().group_aggregation(collection, group_field, ops, q).await
     }
     async fn subscribe(
         &self,
@@ -1249,6 +1347,50 @@ pub mod conformance {
         filters.iter().all(|f| filter_matches(doc, f))
     }
 
+    /// Grouped-aggregation reduce (#86): groups docs by the (possibly
+    /// dotted) `group_field` value — missing reads as `null` — in
+    /// first-encounter order, then reduces each requested op per group.
+    /// Numeric ops skip non-numeric/missing values; empty numeric sets
+    /// read as 0.0 (native `sum`/`avg`/`min`/`max` convention).
+    pub fn group_reduce(docs: &[Doc], group_field: &str, ops: &[AggOp]) -> Vec<GroupAggRow> {
+        let mut rows: Vec<GroupAggRow> = Vec::new();
+        let mut members: Vec<Vec<usize>> = Vec::new();
+        for (i, doc) in docs.iter().enumerate() {
+            let key = nested(&doc.data, group_field).cloned().unwrap_or(serde_json::Value::Null);
+            match rows.iter().position(|r| r.key == key) {
+                Some(pos) => members[pos].push(i),
+                None => {
+                    rows.push(GroupAggRow { key, values: vec![0.0; ops.len()] });
+                    members.push(vec![i]);
+                }
+            }
+        }
+        for (row, idxs) in rows.iter_mut().zip(members.iter()) {
+            for (vi, op) in ops.iter().enumerate() {
+                row.values[vi] = match op {
+                    AggOp::Count => idxs.len() as f64,
+                    AggOp::Sum(f) | AggOp::Avg(f) | AggOp::Min(f) | AggOp::Max(f) => {
+                        let nums: Vec<f64> = idxs
+                            .iter()
+                            .filter_map(|&i| docs[i].data.get(f).and_then(agg_number))
+                            .collect();
+                        if nums.is_empty() {
+                            0.0
+                        } else {
+                            match op {
+                                AggOp::Sum(_) => nums.iter().sum(),
+                                AggOp::Avg(_) => nums.iter().sum::<f64>() / nums.len() as f64,
+                                AggOp::Min(_) => nums.iter().copied().fold(f64::INFINITY, f64::min),
+                                _ => nums.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                            }
+                        }
+                    }
+                };
+            }
+        }
+        rows
+    }
+
     /// Cursor reference field: `order_by[0]` or `"id"` (legacy `rdb.ts` parity).
     pub fn cursor_field(q: &QueryOptions) -> &str {
         q.order_by.first().map(|o| o.field.as_str()).unwrap_or("id")
@@ -1492,6 +1634,30 @@ pub mod conformance {
         let got = ages(qnull).await;
         assert!(!got.contains(&serde_json::Value::Null));
         db.delete(&coll, &ageless.id).await.unwrap();
+
+        // 5c. Aggregates: min/max/sum/avg/count + grouped (#86). Runs
+        // before section 6 replaces a doc (ages are 25/30/35 here).
+        assert_eq!(db.min(&coll, "age", &q0).await.unwrap(), 25.0);
+        assert_eq!(db.max(&coll, "age", &q0).await.unwrap(), 35.0);
+        assert_eq!(db.min(&coll, "absent", &q0).await.unwrap(), 0.0);
+        let gcoll = format!("{coll}_grp");
+        for (cat, age) in [("x", 10), ("y", 5), ("x", 20)] {
+            db.insert(&gcoll, mk(serde_json::json!({"cat": cat, "age": age}))).await.unwrap();
+        }
+        db.insert(&gcoll, mk(serde_json::json!({"age": 7}))).await.unwrap(); // missing cat -> null group
+        let rows = db
+            .group_aggregation(
+                &gcoll,
+                "cat",
+                &[AggOp::Count, AggOp::Sum("age".into()), AggOp::Min("age".into()), AggOp::Max("age".into()), AggOp::Avg("age".into())],
+                &q0,
+            )
+            .await
+            .unwrap();
+        let by_key = |k: serde_json::Value| rows.iter().find(|r| r.key == k).expect("group row").values.clone();
+        assert_eq!(by_key(serde_json::json!("x")), vec![2.0, 30.0, 10.0, 20.0, 15.0]);
+        assert_eq!(by_key(serde_json::json!("y")), vec![1.0, 5.0, 5.0, 5.0, 5.0]);
+        assert_eq!(by_key(serde_json::Value::Null), vec![1.0, 7.0, 7.0, 7.0, 7.0]);
 
         // 6. set merge=false replaces; merge=true shallow-merges.
         db.set(&coll, &d.id, mk(serde_json::json!({"name": "a2"})), false)
