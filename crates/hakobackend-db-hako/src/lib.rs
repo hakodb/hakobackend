@@ -354,6 +354,30 @@ impl HakoDb {
         self.unique.lock().unwrap().get(collection).cloned().unwrap_or_default()
     }
 
+    /// Engine 0.25.6 quirk (filed upstream): `matching_ids_from_index`
+    /// answers Eq/In shapes from secondary-index postings only — with no
+    /// index on the field the union is empty and `patch_where`/
+    /// `delete_where` silently affect 0 docs instead of scan-falling-back.
+    /// True only when every Eq/In filter field has a secondary index
+    /// (or there are none), i.e. when the native lane is safe to take.
+    fn eq_in_fields_indexed(&self, collection: &str, filters: &[hakobackend_core::Filter]) -> bool {
+        use hakobackend_core::FilterOp::{Eq, In};
+        if !filters.iter().any(|f| matches!(f.op, Eq | In)) {
+            return true;
+        }
+        let list = self.inner.list_indexes(Some(collection));
+        let indexed: std::collections::HashSet<&str> = list
+            .simple
+            .values()
+            .chain(list.secondary.values())
+            .flat_map(|v| v.iter().map(|s| s.as_str()))
+            .collect();
+        filters
+            .iter()
+            .filter(|f| matches!(f.op, Eq | In))
+            .all(|f| indexed.contains(f.field.as_str()))
+    }
+
     /// TraverseSpec for the graph-analytics endpoints: hops capped by
     /// `max_depth` at the engine, no predicates/projections (same level
     /// of exposure as traverse_search). PageRank ignores depth/limit.
@@ -1205,6 +1229,64 @@ impl Database for HakoDb {
         tokio::task::spawn_blocking(move || db.backup(&d).map_err(|e| AppError::Internal(e.to_string())))
             .await
             .map_err(|e| AppError::Internal(e.to_string()))?
+    }
+
+    // Bulk mutation (#103): native engine lanes; emulated-op filters
+    // fall back to the exact reduce (list+tx over this driver).
+    async fn patch_where(
+        &self,
+        collection: &str,
+        filters: &[hakobackend_core::Filter],
+        patch: &serde_json::Value,
+    ) -> Result<u64, AppError> {
+        if has_emulated(&QueryOptions { filters: filters.to_vec(), ..Default::default() })
+            || !self.eq_in_fields_indexed(collection, filters)
+        {
+            return hakobackend_core::conformance::patch_where_reduce(self, collection, filters, patch).await;
+        }
+        let obj = patch
+            .as_object()
+            .ok_or_else(|| AppError::BadRequest("patch must be a JSON object".into()))?;
+        let updates: Vec<(String, hakodb::document::value::Value)> =
+            obj.iter().map(|(k, v)| (k.clone(), json_to_value(v))).collect();
+        let mut query = hakodb::query::query::Query::new(collection);
+        for f in filters {
+            let hf = map_filter(f)?;
+            query = query.where_filter(&hf.field, hf.op, hf.value);
+        }
+        let db = self.inner.clone();
+        tokio::task::spawn_blocking(move || {
+            db.patch_where(query, updates)
+                .map(|n| n as u64)
+                .map_err(|e| AppError::Internal(e.to_string()))
+        })
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?
+    }
+
+    async fn delete_where(
+        &self,
+        collection: &str,
+        filters: &[hakobackend_core::Filter],
+    ) -> Result<u64, AppError> {
+        if has_emulated(&QueryOptions { filters: filters.to_vec(), ..Default::default() })
+            || !self.eq_in_fields_indexed(collection, filters)
+        {
+            return hakobackend_core::conformance::delete_where_reduce(self, collection, filters).await;
+        }
+        let mut query = hakodb::query::query::Query::new(collection);
+        for f in filters {
+            let hf = map_filter(f)?;
+            query = query.where_filter(&hf.field, hf.op, hf.value);
+        }
+        let db = self.inner.clone();
+        tokio::task::spawn_blocking(move || {
+            db.delete_where(query)
+                .map(|n| n as u64)
+                .map_err(|e| AppError::Internal(e.to_string()))
+        })
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?
     }
 
     async fn subscribe(

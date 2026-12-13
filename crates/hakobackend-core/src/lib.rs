@@ -701,6 +701,22 @@ pub trait Database: Send + Sync {
         let _ = dest;
         Err(AppError::Unsupported("engine backup".into()))
     }
+    /// Bulk patch by filter (#103): set top-level `patch` fields on every
+    /// doc matching `filters`; returns applied count. Default:
+    /// list + one transaction (atomic). Native drivers override.
+    async fn patch_where(
+        &self,
+        collection: &str,
+        filters: &[Filter],
+        patch: &serde_json::Value,
+    ) -> Result<u64, AppError> {
+        conformance::patch_where_reduce(self, collection, filters, patch).await
+    }
+    /// Bulk delete by filter (#103): soft-delete every match; returns
+    /// applied count. Default: list + one transaction.
+    async fn delete_where(&self, collection: &str, filters: &[Filter]) -> Result<u64, AppError> {
+        conformance::delete_where_reduce(self, collection, filters).await
+    }
     /// Change stream; bridged to broadcast in hakobackend-server (WS/SSE + Redis fan-out).
     async fn subscribe(&self, collection: &str) -> Result<tokio::sync::broadcast::Receiver<Change>, AppError>;
     /// Create an index (simple/composite/FTS). Unsupported capability → reject clearly.
@@ -1070,6 +1086,17 @@ impl<D: Database + Send + Sync> Database for Arc<D> {
     }
     async fn engine_backup(&self, dest: &str) -> Result<(), AppError> {
         self.as_ref().engine_backup(dest).await
+    }
+    async fn patch_where(
+        &self,
+        collection: &str,
+        filters: &[Filter],
+        patch: &serde_json::Value,
+    ) -> Result<u64, AppError> {
+        self.as_ref().patch_where(collection, filters, patch).await
+    }
+    async fn delete_where(&self, collection: &str, filters: &[Filter]) -> Result<u64, AppError> {
+        self.as_ref().delete_where(collection, filters).await
     }
     async fn subscribe(
         &self,
@@ -1772,6 +1799,67 @@ pub mod conformance {
         }
     }
 
+    /// Bulk-mutation reduce (#103): list matches, apply one atomic
+    /// transaction. `must_exist` makes a concurrently-vanished match
+    /// abort the batch (fail-closed, never partial).
+    pub async fn patch_where_reduce<D: Database + ?Sized>(
+        db: &D,
+        collection: &str,
+        filters: &[Filter],
+        patch: &serde_json::Value,
+    ) -> Result<u64, AppError> {
+        let base: std::collections::HashMap<String, serde_json::Value> = patch
+            .as_object()
+            .ok_or_else(|| AppError::BadRequest("patch must be a JSON object".into()))?
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let mut q = QueryOptions::default();
+        q.filters = filters.to_vec();
+        let docs = db.list(collection, &q).await?;
+        if docs.is_empty() {
+            return Ok(0);
+        }
+        let ops: Vec<TxOp> = docs
+            .iter()
+            .map(|d| TxOp {
+                collection: collection.to_string(),
+                id: d.id.clone(),
+                kind: TxOpKind::Put { merge: true, must_exist: true },
+                doc: Some(Doc { id: d.id.clone(), data: base.clone() }),
+            })
+            .collect();
+        let n = ops.len() as u64;
+        db.run_transaction(ops).await?;
+        Ok(n)
+    }
+
+    /// Bulk-delete reduce (#103): list matches, delete in one transaction.
+    pub async fn delete_where_reduce<D: Database + ?Sized>(
+        db: &D,
+        collection: &str,
+        filters: &[Filter],
+    ) -> Result<u64, AppError> {
+        let mut q = QueryOptions::default();
+        q.filters = filters.to_vec();
+        let docs = db.list(collection, &q).await?;
+        if docs.is_empty() {
+            return Ok(0);
+        }
+        let ops: Vec<TxOp> = docs
+            .iter()
+            .map(|d| TxOp {
+                collection: collection.to_string(),
+                id: d.id.clone(),
+                kind: TxOpKind::Delete,
+                doc: None,
+            })
+            .collect();
+        let n = ops.len() as u64;
+        db.run_transaction(ops).await?;
+        Ok(n)
+    }
+
     /// Standard filter predicate. Drivers without a native JSON filter
     /// (or for verification) use this function so results are ALWAYS identical.
     pub fn doc_matches(doc: &Doc, filters: &[Filter]) -> bool {
@@ -2167,6 +2255,32 @@ pub mod conformance {
             assert_eq!(count_f("s", FilterOp::Like, serde_json::json!("HELLO%")).await, 0);
             assert_eq!(count_f("s", FilterOp::EndsWith, serde_json::json!("world")).await, 2);
             assert_eq!(count_f("s", FilterOp::EndsWith, serde_json::json!("World")).await, 0);
+        }
+
+        // 5f. Bulk mutation (#103): patch/delete by filter, exact counts.
+        {
+            let n = db
+                .patch_where(
+                    &coll,
+                    &[Filter { field: "age".into(), op: FilterOp::Gt, value: serde_json::json!(28) }],
+                    &serde_json::json!({"flag": true}),
+                )
+                .await
+                .unwrap();
+            assert_eq!(n, 2, "ages 30+35 patched, 25 not");
+            let flagged = db.get(&coll, &d.id).await.unwrap().expect("doc a");
+            assert_eq!(flagged.data.get("flag"), Some(&serde_json::json!(true)));
+            let n = db
+                .delete_where(&coll, &[Filter { field: "name".into(), op: FilterOp::Eq, value: serde_json::json!("b") }])
+                .await
+                .unwrap();
+            assert_eq!(n, 1);
+            assert_eq!(db.count(&coll, &q0).await.unwrap(), 2);
+            let n = db
+                .patch_where(&coll, &[Filter { field: "age".into(), op: FilterOp::Gt, value: serde_json::json!(1000) }], &serde_json::json!({"x": 1}))
+                .await
+                .unwrap();
+            assert_eq!(n, 0, "no-match patch is a no-op");
         }
 
         // 6. set merge=false replaces; merge=true shallow-merges.
