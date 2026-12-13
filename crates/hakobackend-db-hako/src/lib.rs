@@ -1112,14 +1112,23 @@ impl Database for HakoDb {
         let metric = match spec.metric {
             hakobackend_core::VectorMetric::Cosine => hakodb::index::vector::Metric::Cosine,
             hakobackend_core::VectorMetric::L2 => hakodb::index::vector::Metric::L2,
+            hakobackend_core::VectorMetric::InnerProduct => hakodb::index::vector::Metric::InnerProduct,
         };
+        // HNSW knobs (#87): 0 is never meaningful — reject loudly (400)
+        // instead of letting the engine silently clamp. Nonzero values
+        // ride through; the engine clamps m/ef ranges internally.
+        for (name, v) in [("m", spec.m), ("ef_construction", spec.ef_construction), ("ef_search", spec.ef_search)] {
+            if v == Some(0) {
+                return Err(AppError::BadRequest(format!("vector {name} must be >= 1")));
+            }
+        }
         let db = self.inner.clone();
         let (c, f) = (collection.to_string(), spec.field.clone());
         let (dim, m) = (spec.dim, metric);
         let params = hakodb::index::vector::HnswParams {
-            m: None,
-            ef_construction: None,
-            ef_search: None,
+            m: spec.m.map(|v| v as usize),
+            ef_construction: spec.ef_construction.map(|v| v as usize),
+            ef_search: spec.ef_search.map(|v| v as usize),
             binary_stage1: spec.binary_stage1,
         };
         tokio::task::spawn_blocking(move || {
@@ -1188,6 +1197,48 @@ impl Database for HakoDb {
         .map_err(|e| AppError::Internal(e.to_string()))?
     }
 
+    async fn vector_search_filtered(
+        &self,
+        collection: &str,
+        field: &str,
+        query: &[f32],
+        k: usize,
+        _metric: hakobackend_core::VectorMetric,
+        filters: &QueryOptions,
+        max_distance: Option<f64>,
+    ) -> Result<Vec<hakobackend_core::ScoredDoc>, AppError> {
+        // Canonical engine lane (#87): admission filters ride the
+        // filtered-ANN stack (applied before rank truncation) and rows
+        // come back scored — exact distances, nearer first.
+        let mut ef = Vec::with_capacity(filters.filters.len());
+        for f in &filters.filters {
+            ef.push(map_filter(f)?);
+        }
+        let db = self.inner.clone();
+        let (c, f) = (collection.to_string(), field.to_string());
+        let q = query.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let rows = db.find_near_scored_filtered(&c, &f, &q, k, max_distance, &ef).map_err(|e| {
+                let m = e.to_string();
+                if m.contains("dim mismatch") {
+                    AppError::BadRequest(m)
+                } else {
+                    AppError::Internal(m)
+                }
+            })?;
+            Ok::<_, AppError>(rows
+                .into_iter()
+                .map(|(id, score, doc)| hakobackend_core::ScoredDoc { id: id.clone(), score, doc: Self::to_doc(id, doc) })
+                .collect())
+        })
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?
+    }
+
+    async fn vector_index_ready(&self, collection: &str, field: &str) -> Result<bool, AppError> {
+        Ok(self.inner.vector_index_complete(collection, field))
+    }
+
     async fn hybrid_search(
         &self,
         collection: &str,
@@ -1210,6 +1261,48 @@ impl Database for HakoDb {
         let q = query.to_vec();
         tokio::task::spawn_blocking(move || {
             let rows = db.hybrid_search(&c, &tf, &tq, &vf, &q, k, rrf_k).map_err(|e| {
+                let m = e.to_string();
+                if m.contains("must be") || m.contains("dim mismatch") {
+                    AppError::BadRequest(m)
+                } else {
+                    AppError::Internal(m)
+                }
+            })?;
+            Ok::<_, AppError>(rows
+                .into_iter()
+                .map(|(id, score, doc)| hakobackend_core::HybridDoc { id: id.clone(), score, doc: Self::to_doc(id, doc) })
+                .collect())
+        })
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?
+    }
+
+    async fn hybrid_search_filtered(
+        &self,
+        collection: &str,
+        text_field: &str,
+        text_query: &str,
+        vec_field: &str,
+        query: &[f32],
+        k: usize,
+        rrf_k: usize,
+        filters: &QueryOptions,
+    ) -> Result<Vec<hakobackend_core::HybridDoc>, AppError> {
+        let rrf_k = if rrf_k == 0 { 60 } else { rrf_k };
+        let mut ef = Vec::with_capacity(filters.filters.len());
+        for f in &filters.filters {
+            ef.push(map_filter(f)?);
+        }
+        let db = self.inner.clone();
+        let (c, tf, tq, vf) = (
+            collection.to_string(),
+            text_field.to_string(),
+            text_query.to_string(),
+            vec_field.to_string(),
+        );
+        let q = query.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let rows = db.hybrid_search_filtered(&c, &tf, &tq, &vf, &q, k, rrf_k, &ef).map_err(|e| {
                 let m = e.to_string();
                 if m.contains("must be") || m.contains("dim mismatch") {
                     AppError::BadRequest(m)
@@ -1758,7 +1851,7 @@ mod tests {
         // backfill picks up Binary-encoded docs, earlier array docs stay
         // unindexed (documented: create the index before writing, or
         // rewrite). Write after creating so conversion applies.
-        db.create_vector_index("pts", &VectorIndexSpec { field: "emb".into(), dim: 2, metric: VectorMetric::Cosine, binary_stage1: false })
+        db.create_vector_index("pts", &VectorIndexSpec { field: "emb".into(), dim: 2, metric: VectorMetric::Cosine, binary_stage1: false, m: None, ef_construction: None, ef_search: None })
             .await
             .unwrap();
         db.set("pts", "a", doc("a", serde_json::json!([1.0, 0.0])), false).await.unwrap();
@@ -1780,11 +1873,114 @@ mod tests {
         let bad = db.vector_search("pts", "emb", &[1.0, 0.5, 0.0], 2, VectorMetric::Cosine).await;
         assert!(matches!(bad, Err(hakobackend_core::AppError::BadRequest(_))));
         // Second vector field coexists; listing shows both as kind vector.
-        db.create_vector_index("pts", &VectorIndexSpec { field: "emb2".into(), dim: 2, metric: VectorMetric::L2, binary_stage1: false })
+        db.create_vector_index("pts", &VectorIndexSpec { field: "emb2".into(), dim: 2, metric: VectorMetric::L2, binary_stage1: false, m: None, ef_construction: None, ef_search: None })
             .await
             .unwrap();
         let listed = db.list_indexes("pts").await.unwrap();
         assert_eq!(listed.iter().filter(|i| i.kind == hakobackend_core::IndexKind::Vector).count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Filtered lanes (#87): admission filters run before truncation on
+    /// the native engine (global nearest excluded by filter still yields
+    /// a full-k admitted hit), distance cap applies, hybrid filtered
+    /// admits only matching docs, readiness flips true after backfill.
+    #[tokio::test]
+    async fn vector_filtered_native_and_readiness() {
+        use hakobackend_core::{Filter, FilterOp, IndexKind, IndexSpec, QueryOptions, VectorIndexSpec, VectorMetric};
+        let dir = std::env::temp_dir().join(format!("hakobackend_vfilt87_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = HakoDb::open(dir.to_string_lossy().as_ref()).unwrap();
+        db.create_vector_index(
+            "pts",
+            &VectorIndexSpec { field: "emb".into(), dim: 2, metric: VectorMetric::Cosine, binary_stage1: false, m: Some(16), ef_construction: Some(48), ef_search: Some(64) },
+        )
+        .await
+        .unwrap();
+        // Zero HNSW knobs are loud 400s, never silent clamps.
+        let bad = VectorIndexSpec { field: "emb2".into(), dim: 2, metric: VectorMetric::Cosine, binary_stage1: false, m: Some(0), ef_construction: None, ef_search: None };
+        assert!(matches!(db.create_vector_index("pts", &bad).await, Err(AppError::BadRequest(_))));
+        let put = |id: &str, cat: &str, body: &str, emb: serde_json::Value| hakobackend_core::Doc {
+            id: id.into(),
+            data: [
+                ("cat".to_string(), serde_json::json!(cat)),
+                ("body".to_string(), serde_json::json!(body)),
+                ("emb".to_string(), emb),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        db.set("pts", "a", put("a", "y", "alpha fox", serde_json::json!([1.0, 0.0])), false).await.unwrap();
+        db.set("pts", "b", put("b", "x", "beta fox", serde_json::json!([0.9, 0.1])), false).await.unwrap();
+        db.set("pts", "c", put("c", "x", "gamma wolf", serde_json::json!([0.0, 1.0])), false).await.unwrap();
+        db.create_index("pts", &IndexSpec { name: None, fields: vec!["body".into()], unique: false, kind: IndexKind::FullText })
+            .await
+            .unwrap();
+        let inner = db.inner.clone();
+        tokio::task::spawn_blocking(move || inner.await_quiescent(std::time::Duration::from_secs(60)))
+            .await
+            .unwrap();
+        assert!(db.vector_index_ready("pts", "emb").await.unwrap(), "ready after quiescent");
+        let only_x = {
+            let mut q = QueryOptions::default();
+            q.filters.push(Filter { field: "cat".into(), op: FilterOp::Eq, value: serde_json::json!("x") });
+            q
+        };
+        let hits = db
+            .vector_search_filtered("pts", "emb", &[1.0, 0.0], 1, VectorMetric::Cosine, &only_x, None)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "b", "global nearest a is cat=y — admission must precede truncation");
+        let capped = db
+            .vector_search_filtered("pts", "emb", &[1.0, 0.0], 10, VectorMetric::Cosine, &only_x, Some(0.001))
+            .await
+            .unwrap();
+        assert!(capped.is_empty(), "cap 0.001 excludes b (dist ~0.006): {capped:?}");
+        let hyb = db
+            .hybrid_search_filtered("pts", "body", "fox", "emb", &[1.0, 0.0], 10, 60, &only_x)
+            .await
+            .unwrap();
+        // Hybrid admission semantics: the filter gates BOTH legs, but a
+        // doc matching only one leg still fuses in (c: vector leg only).
+        // The load-bearing assertion is that the excluded doc (a, cat=y,
+        // matches both legs unfiltered) never appears.
+        assert!(hyb.iter().all(|h| h.doc.data.get("cat") == Some(&serde_json::json!("x"))), "admission violated: {:?}", hyb.iter().map(|h| &h.id).collect::<Vec<_>>());
+        assert_eq!(hyb[0].id, "b");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Pre-index contract (#87 decision, locked by test): docs written
+    /// BEFORE the vector index exists land as plain JSON arrays and are
+    /// NOT backfilled into the index (only Binary-encoded writes index).
+    /// Create-index-first remains the documented order (HTTP_CONTRACT §3);
+    /// the readiness endpoint exists so clients poll instead of guessing.
+    #[tokio::test]
+    async fn preindex_docs_stay_unindexed() {
+        use hakobackend_core::{VectorIndexSpec, VectorMetric};
+        let dir = std::env::temp_dir().join(format!("hakobackend_preidx87_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = HakoDb::open(dir.to_string_lossy().as_ref()).unwrap();
+        let doc = |id: &str, v: serde_json::Value| hakobackend_core::Doc {
+            id: id.into(),
+            data: [("emb".to_string(), v)].into_iter().collect(),
+        };
+        db.set("pts", "pre", doc("pre", serde_json::json!([1.0, 0.0])), false).await.unwrap();
+        db.create_vector_index(
+            "pts",
+            &VectorIndexSpec { field: "emb".into(), dim: 2, metric: VectorMetric::Cosine, binary_stage1: false, m: None, ef_construction: None, ef_search: None },
+        )
+        .await
+        .unwrap();
+        db.set("pts", "post", doc("post", serde_json::json!([0.9, 0.0])), false).await.unwrap();
+        let inner = db.inner.clone();
+        tokio::task::spawn_blocking(move || inner.await_quiescent(std::time::Duration::from_secs(60)))
+            .await
+            .unwrap();
+        let hits = db.vector_search("pts", "emb", &[1.0, 0.2], 10, VectorMetric::Cosine).await.unwrap();
+        let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+        assert!(ids.contains(&"post"), "post-index doc indexed: {ids:?}");
+        assert!(!ids.contains(&"pre"), "pre-index plain-array doc stays unindexed (create-first contract): {ids:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2008,7 +2204,7 @@ mod tests {
         db.create_index("c", &spec(vec!["title"], IndexKind::Simple)).await.unwrap();
         db.create_index("c", &spec(vec!["body"], IndexKind::FullText)).await.unwrap();
         db.create_index("c", &spec(vec!["a", "b"], IndexKind::Composite)).await.unwrap();
-        db.create_vector_index("c", &VectorIndexSpec { field: "emb".into(), dim: 2, metric: VectorMetric::Cosine, binary_stage1: false })
+        db.create_vector_index("c", &VectorIndexSpec { field: "emb".into(), dim: 2, metric: VectorMetric::Cosine, binary_stage1: false, m: None, ef_construction: None, ef_search: None })
             .await
             .unwrap();
         db.create_traverse_index("c").await.unwrap();

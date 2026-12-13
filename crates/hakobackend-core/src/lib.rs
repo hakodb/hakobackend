@@ -677,6 +677,24 @@ pub trait Database: Send + Sync {
         let _ = (collection, text_field, text_query, vec_field, query, k, rrf_k);
         Err(AppError::BadRequest(format!("driver {} has no hybrid-search support", self.capabilities().driver)))
     }
+    /// Filtered hybrid retrieval (#87): admission `filters.filters` apply
+    /// before fusion/truncation. Default: reject clearly (needs both an
+    /// FTS and a vector index natively; no gateway emulation exists).
+    #[allow(clippy::too_many_arguments)]
+    async fn hybrid_search_filtered(
+        &self,
+        collection: &str,
+        text_field: &str,
+        text_query: &str,
+        vec_field: &str,
+        query: &[f32],
+        k: usize,
+        rrf_k: usize,
+        filters: &QueryOptions,
+    ) -> Result<Vec<HybridDoc>, AppError> {
+        let _ = (collection, text_field, text_query, vec_field, query, k, rrf_k, filters);
+        Err(AppError::BadRequest(format!("driver {} has no filtered hybrid-search support", self.capabilities().driver)))
+    }
     /// Personalized PageRank (#196): teleport mass `1 - damping` on the
     /// seed set (empty = classic PageRank); damping 0 = engine default
     /// 0.85; top 0 = all nodes. Default: reject clearly.
@@ -746,6 +764,61 @@ pub trait Database: Send + Sync {
             .into_iter()
             .map(|(score, doc)| ScoredDoc { id: doc.id.clone(), score, doc })
             .collect())
+    }
+    /// Filtered KNN (#87): admission filters (`filters.filters` only —
+    /// paging/sort fields of the passed options are ignored) apply
+    /// BEFORE rank truncation, so a filtered search returns a full `k`
+    /// from the admitted set; `max_distance` caps the exact distance
+    /// (lower is nearer, every metric). Default: gateway exact scan with
+    /// the same admission semantics (count-guarded like `vector_search`);
+    /// native drivers override with their indexed filtered lane.
+    #[allow(clippy::too_many_arguments)]
+    async fn vector_search_filtered(
+        &self,
+        collection: &str,
+        field: &str,
+        query: &[f32],
+        k: usize,
+        metric: VectorMetric,
+        filters: &QueryOptions,
+        max_distance: Option<f64>,
+    ) -> Result<Vec<ScoredDoc>, AppError> {
+        let n = self.count(collection, &QueryOptions::default()).await?;
+        if n > MAX_VECTOR_SCAN_DOCS {
+            return Err(AppError::BadRequest(format!(
+                "collection too large for exact scan on this driver ({n} docs, cap {MAX_VECTOR_SCAN_DOCS}): use the hako driver for indexed search"
+            )));
+        }
+        let mut scored: Vec<(f64, Doc)> = self
+            .list(collection, &QueryOptions::default())
+            .await?
+            .into_iter()
+            .filter(|d| conformance::doc_matches(d, &filters.filters))
+            .filter_map(|d| {
+                let v = d.data.get(field).and_then(json_float_array)?;
+                if v.len() != query.len() {
+                    return None;
+                }
+                let score = vector_distance(metric, query, &v);
+                if max_distance.is_some_and(|cap| score > cap) {
+                    return None;
+                }
+                Some((score, d))
+            })
+            .collect();
+        scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        scored.truncate(k);
+        Ok(scored
+            .into_iter()
+            .map(|(score, doc)| ScoredDoc { id: doc.id.clone(), score, doc })
+            .collect())
+    }
+    /// Is `field`'s vector index built and searchable (#87)? Default
+    /// true: drivers serving exact scans are always searchable. Native
+    /// drivers override with their backfill status so clients can poll
+    /// instead of blind-retrying searches.
+    async fn vector_index_ready(&self, _collection: &str, _field: &str) -> Result<bool, AppError> {
+        Ok(true)
     }
     async fn list_indexes(&self, collection: &str) -> Result<Vec<IndexInfo>, AppError>;
     /// Drop an index by name. Drivers without a drop API → reject clearly.
@@ -1130,12 +1203,14 @@ pub const MAX_TRAVERSE_K: usize = 1000;
 pub const MAX_TRAVERSE_DEPTH: usize = 32;
 
 /// Distance metric for vector indexes (mirrors the engine's
-/// `Metric::from_u32`: 0 = cosine, 1 = l2).
+/// `Metric::from_u32`: 0 = cosine, 1 = l2, 2 = inner product as
+/// negated dot product, keeping "lower is nearer").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum VectorMetric {
     Cosine,
     L2,
+    InnerProduct,
 }
 
 /// Vector index definition for `create_vector_index`. Dim is validated
@@ -1147,6 +1222,12 @@ pub struct VectorIndexSpec {
     pub metric: VectorMetric,
     /// Popcount stage-1 (#190); false = int8 stage-1 (engine default).
     pub binary_stage1: bool,
+    /// HNSW M (max neighbors per node); None = engine per-dim derived.
+    pub m: Option<u32>,
+    /// HNSW beam width at build; None = engine per-dim derived.
+    pub ef_construction: Option<u32>,
+    /// HNSW beam width at search; None = engine default.
+    pub ef_search: Option<u32>,
 }
 
 /// One KNN hit: doc id, exact metric distance (lower is nearer), and
@@ -1219,6 +1300,10 @@ pub fn vector_distance(metric: VectorMetric, a: &[f32], b: &[f32]) -> f64 {
         }
         VectorMetric::L2 => {
             a.iter().zip(b.iter()).map(|(x, y)| ((x - y) as f64).powi(2)).sum()
+        }
+        // Distance = -dot (engine convention): lower still means nearer.
+        VectorMetric::InnerProduct => {
+            -a.iter().zip(b.iter()).map(|(x, y)| (*x as f64) * (*y as f64)).sum::<f64>()
         }
     }
 }
@@ -2285,9 +2370,54 @@ pub mod conformance {
         assert!((l2[1].score - 0.25).abs() < 1e-9, "{}", l2[1].score);
         assert_eq!(l2[2].id, "b");
         assert!(db
-            .create_vector_index("pts", &VectorIndexSpec { field: "emb".into(), dim: 2, metric: VectorMetric::Cosine, binary_stage1: false })
+            .create_vector_index("pts", &VectorIndexSpec { field: "emb".into(), dim: 2, metric: VectorMetric::Cosine, binary_stage1: false, m: None, ef_construction: None, ef_search: None })
             .await
             .is_err());
+    }
+
+    /// Filtered fallback (#87): admission filters apply BEFORE truncation
+    /// (full-k from the admitted set even when the global nearest is
+    /// excluded) and `max_distance` caps by exact distance.
+    #[tokio::test]
+    async fn vector_filtered_gateway_fallback() {
+        let db = MemDb::new();
+        let put = |id: &str, cat: &str, emb: serde_json::Value| {
+            let mut d = mk(serde_json::json!({ "cat": cat, "emb": emb }));
+            d.id = id.into();
+            d
+        };
+        // Query [1,0]: nearest is a (cat=y, excluded), then b/c (cat=x).
+        db.set("pts", "a", put("a", "y", serde_json::json!([1.0, 0.0])), false).await.unwrap();
+        db.set("pts", "b", put("b", "x", serde_json::json!([0.9, 0.1])), false).await.unwrap();
+        db.set("pts", "c", put("c", "x", serde_json::json!([0.0, 1.0])), false).await.unwrap();
+        let only_x = {
+            let mut q = QueryOptions::default();
+            q.filters.push(Filter { field: "cat".into(), op: FilterOp::Eq, value: serde_json::json!("x") });
+            q
+        };
+        let hits = db
+            .vector_search_filtered("pts", "emb", &[1.0, 0.0], 1, VectorMetric::Cosine, &only_x, None)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "b", "admission before truncation: excluded nearest must not consume the slot");
+        // Distance cap: b's cosine distance to [1,0] is ~0.006; c's is 1.0.
+        let capped = db
+            .vector_search_filtered("pts", "emb", &[1.0, 0.0], 10, VectorMetric::Cosine, &only_x, Some(0.5))
+            .await
+            .unwrap();
+        assert_eq!(capped.len(), 1);
+        assert_eq!(capped[0].id, "b");
+        assert!(capped[0].score <= 0.5);
+        // Inner product: distance = -dot, nearer = larger dot = smaller score.
+        let ip = db
+            .vector_search_filtered("pts", "emb", &[1.0, 0.0], 3, VectorMetric::InnerProduct, &QueryOptions::default(), None)
+            .await
+            .unwrap();
+        assert_eq!(ip[0].id, "a");
+        assert!((ip[0].score + 1.0).abs() < 1e-9);
+        // Readiness default: exact-scan drivers are always searchable.
+        assert!(db.vector_index_ready("pts", "emb").await.unwrap());
     }
 
     #[cfg(test)]

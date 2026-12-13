@@ -78,7 +78,17 @@ writes. Result shapes: batch → every op `{id, success}`; transaction →
   (rejected at the generic endpoint — needs dim+metric via `/api/vector-index`),
   `traverse` (rejected at the generic endpoint — needs no field, via `/api/traverse-index`).
 - Vector contract: over HTTP a vector field is a JSON array of numbers.
-  `metric`: `cosine` (default) | `l2`. `dim` 1..=4096, `k` 1..=1000 (default 10).
+  `metric`: `cosine` (default) | `l2` | `inner_product`. `dim` 1..=4096,
+  `k` 1..=1000 (default 10). Create accepts HNSW knobs `m`,
+  `ef_construction`, `ef_search` (0 → 400, never silently clamped;
+  engine-internal clamping of nonzero values still applies).
+  Search accepts admission `filters` (the `?options=` filter subset —
+  applied BEFORE rank truncation, so filtered results are full-k) and
+  `max_distance` (exact-distance cap, lower is nearer on every metric);
+  hybrid search accepts the same `filters`. Readiness:
+  `GET /api/vector-index?collection=&field=` → `{collection, field, ready}`
+  (poll instead of blind-retrying searches; create responses also carry
+  `ready`).
   Scores are exact metric distances (lower is nearer) on every driver.
   Serving: hako = native index (ANN/exact); other drivers = gateway exact
   scan, capped at 50k docs (past the cap: 400, use the hako driver).

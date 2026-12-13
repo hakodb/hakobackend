@@ -332,6 +332,29 @@ impl<D: Database + Send + Sync> Database for TtlDb<D> {
             .filter(|h| !is_expired(&h.doc))
             .collect())
     }
+    // #87 filtered lane (see PR #93): forwards native, expiry-filtered hits.
+    #[allow(clippy::too_many_arguments)]
+    async fn vector_search_filtered(
+        &self,
+        collection: &str,
+        field: &str,
+        query: &[f32],
+        k: usize,
+        metric: VectorMetric,
+        filters: &QueryOptions,
+        max_distance: Option<f64>,
+    ) -> Result<Vec<ScoredDoc>, AppError> {
+        Ok(self
+            .inner
+            .vector_search_filtered(collection, field, query, k, metric, filters, max_distance)
+            .await?
+            .into_iter()
+            .filter(|h| !is_expired(&h.doc))
+            .collect())
+    }
+    async fn vector_index_ready(&self, collection: &str, field: &str) -> Result<bool, AppError> {
+        self.inner.vector_index_ready(collection, field).await
+    }
     async fn list_indexes(&self, collection: &str) -> Result<Vec<IndexInfo>, AppError> {
         self.inner.list_indexes(collection).await
     }
@@ -488,7 +511,7 @@ mod tests {
     /// search hits still honor TTL expiry like `get`/`list`.
     #[tokio::test]
     async fn ttl_and_arc_forward_vector_graph() {
-        let spec = VectorIndexSpec { field: "emb".into(), dim: 2, metric: VectorMetric::Cosine, binary_stage1: false };
+        let spec = VectorIndexSpec { field: "emb".into(), dim: 2, metric: VectorMetric::Cosine, binary_stage1: false, m: None, ef_construction: None, ef_search: None };
         let db = TtlDb::new(Mem { docs: std::sync::Mutex::new(HashMap::new()) });
         assert_eq!(db.create_vector_index("pts", &spec).await.unwrap().name, "vector(emb)");
         assert_eq!(db.create_traverse_index("pts").await.unwrap().name, "traverse(pts)");

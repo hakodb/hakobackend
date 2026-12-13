@@ -828,7 +828,7 @@ fn build_router(state: AppState, allowed_hosts: Vec<String>, compress_cfg: bool)
         // Vector KNN (issue: uniform contract, native-or-exact serving).
         // Static paths (like relocate/load/unload) so alias targets reach
         // them exactly like direct calls.
-        .route("/api/vector-index", post(vector_index_create))
+        .route("/api/vector-index", post(vector_index_create).get(vector_index_status))
         .route("/api/vector-search/{*path}", post(vector_search))
         // Hybrid retrieval (#193): FTS + KNN fused with RRF; native-only.
         .route("/api/hybrid-search/{*path}", post(hybrid_search))
@@ -4771,6 +4771,13 @@ struct VectorIndexBody {
     /// Popcount stage-1 (#190); omitted = int8 stage-1.
     #[serde(default)]
     binary_stage1: bool,
+    /// HNSW knobs (#87); omitted = engine defaults. 0 is rejected 400.
+    #[serde(default)]
+    m: Option<u32>,
+    #[serde(default)]
+    ef_construction: Option<u32>,
+    #[serde(default)]
+    ef_search: Option<u32>,
 }
 
 fn parse_vector_metric(raw: Option<&str>) -> Result<hakobackend_core::VectorMetric, Response> {
@@ -4778,9 +4785,10 @@ fn parse_vector_metric(raw: Option<&str>) -> Result<hakobackend_core::VectorMetr
     match raw.unwrap_or("cosine") {
         "cosine" => Ok(VectorMetric::Cosine),
         "l2" => Ok(VectorMetric::L2),
+        "inner_product" | "innerproduct" | "ip" => Ok(VectorMetric::InnerProduct),
         other => Err(err(
             StatusCode::BAD_REQUEST,
-            format!("unknown vector metric '{other}' (cosine|l2)"),
+            format!("unknown vector metric '{other}' (cosine|l2|inner_product)"),
         )),
     }
 }
@@ -4832,9 +4840,68 @@ async fn vector_index_create(
     }
     let stored = stored(&collection);
     let _ = dbh.ensure_collection(&stored).await;
-    let spec = hakobackend_core::VectorIndexSpec { field: body.field, dim: body.dim, metric, binary_stage1: body.binary_stage1 };
+    // HNSW knobs: zero is never meaningful — loud 400 here (and in the
+    // hako adapter) instead of a silent engine clamp.
+    for (name, v) in [("m", body.m), ("ef_construction", body.ef_construction), ("ef_search", body.ef_search)] {
+        if v == Some(0) {
+            return err(StatusCode::BAD_REQUEST, format!("vector {name} must be >= 1"));
+        }
+    }
+    let field = body.field.clone();
+    let spec = hakobackend_core::VectorIndexSpec {
+        field: body.field,
+        dim: body.dim,
+        metric,
+        binary_stage1: body.binary_stage1,
+        m: body.m,
+        ef_construction: body.ef_construction,
+        ef_search: body.ef_search,
+    };
     match dbh.create_vector_index(&stored, &spec).await {
-        Ok(info) => Json(serde_json::json!({ "success": true, "index": info })).into_response(),
+        Ok(info) => {
+            // Readiness at create time (#87): backfill usually still runs;
+            // clients poll GET /api/vector-index instead of blind retries.
+            let ready = dbh.vector_index_ready(&stored, &field).await.unwrap_or(false);
+            Json(serde_json::json!({ "success": true, "index": info, "ready": ready })).into_response()
+        }
+        Err(e) => err_code(StatusCode::from_u16(e.status_code()).unwrap(), e.to_string(), e.code()),
+    }
+}
+
+/// `GET /api/vector-index?collection=&field=` → `{collection, field, ready}`
+/// (#87): is the vector index built/searchable yet?
+async fn vector_index_status(
+    State(s): State<AppState>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let collection = q.get("collection").cloned().unwrap_or_default();
+    let field = q.get("field").cloned().unwrap_or_default();
+    if collection.is_empty() || field.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "collection and field required");
+    }
+    if denied_internal(&collection).is_some() {
+        return err(StatusCode::FORBIDDEN, "reserved __ prefix");
+    }
+    if let Some(r) = valid_names(&collection, None) {
+        return r;
+    }
+    let dbname = match resolve_db_name(&q) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let hot = s.hot().await;
+    let dbh = match hot.db_for(&dbname) {
+        Ok(h) => h,
+        Err(r) => return r,
+    };
+    let pol = dotted(&dbname, &collection);
+    if !hot.policy.allow(auth.as_ref(), &pol, Method::List, None) {
+        return forbidden();
+    }
+    let stored = stored(&collection);
+    match dbh.vector_index_ready(&stored, &field).await {
+        Ok(ready) => Json(serde_json::json!({ "collection": collection, "field": field, "ready": ready })).into_response(),
         Err(e) => err_code(StatusCode::from_u16(e.status_code()).unwrap(), e.to_string(), e.code()),
     }
 }
@@ -4847,6 +4914,13 @@ struct VectorSearchBody {
     k: Option<usize>,
     #[serde(default)]
     metric: Option<String>,
+    /// Admission filters (#87): only `filters` ride the filtered lane;
+    /// present (even empty) selects `vector_search_filtered`.
+    #[serde(default)]
+    filters: Option<QueryOptions>,
+    /// Distance cap (#87): keep hits with exact distance <= cap.
+    #[serde(default)]
+    max_distance: Option<f64>,
 }
 
 async fn vector_search(
@@ -4904,7 +4978,20 @@ async fn vector_search(
     // native drivers override vector_search and never list, so no
     // handler-side guard is needed here.
     let query: Vec<f32> = body.query.iter().map(|f| *f as f32).collect();
-    match dbh.vector_search(&stored, &body.field, &query, k, metric).await {
+    // Filtered lane (#87) when the caller asks for admission filters or a
+    // distance cap; plain bodies keep the unfiltered native lane.
+    if let Some(cap) = body.max_distance {
+        if !cap.is_finite() || cap < 0.0 {
+            return err(StatusCode::BAD_REQUEST, "max_distance must be a finite number >= 0");
+        }
+    }
+    let result = if body.filters.is_some() || body.max_distance.is_some() {
+        let filters = body.filters.unwrap_or_default();
+        dbh.vector_search_filtered(&stored, &body.field, &query, k, metric, &filters, body.max_distance).await
+    } else {
+        dbh.vector_search(&stored, &body.field, &query, k, metric).await
+    };
+    match result {
         Ok(hits) => Json(serde_json::json!(hits)).into_response(),
         Err(e) => err_code(StatusCode::from_u16(e.status_code()).unwrap(), e.to_string(), e.code()),
     }
@@ -5102,6 +5189,9 @@ struct HybridSearchBody {
     /// 0 = engine default 60.
     #[serde(default)]
     rrf_k: Option<usize>,
+    /// Admission filters (#87); present selects the filtered lane.
+    #[serde(default)]
+    filters: Option<QueryOptions>,
 }
 
 async fn hybrid_search(
@@ -5152,7 +5242,13 @@ async fn hybrid_search(
     }
     let stored = stored(&collection);
     let query: Vec<f32> = body.query.iter().map(|f| *f as f32).collect();
-    match dbh.hybrid_search(&stored, &body.text_field, &body.text_query, &body.vec_field, &query, k, body.rrf_k.unwrap_or(0)).await {
+    let result = match &body.filters {
+        Some(filters) => {
+            dbh.hybrid_search_filtered(&stored, &body.text_field, &body.text_query, &body.vec_field, &query, k, body.rrf_k.unwrap_or(0), filters).await
+        }
+        None => dbh.hybrid_search(&stored, &body.text_field, &body.text_query, &body.vec_field, &query, k, body.rrf_k.unwrap_or(0)).await,
+    };
+    match result {
         Ok(hits) => Json(serde_json::json!(hits)).into_response(),
         Err(e) => err_code(StatusCode::from_u16(e.status_code()).unwrap(), e.to_string(), e.code()),
     }
@@ -6796,6 +6892,98 @@ mod tests {
         assert!((warr[1]["cost"].as_f64().unwrap() - 2.0).abs() < 1e-9, "cheapest a-b-c: {warr:?}");
     }
 
+    /// Filtered vector lane + readiness (#87) over HTTP: HNSW params
+    /// accepted (0 → loud 400), readiness pollable, admission filters
+    /// run before truncation, distance cap applies.
+    #[tokio::test]
+    async fn vector_filtered_http() {
+        use tower::ServiceExt;
+        async fn call(
+            app: Router,
+            method: &str,
+            uri: &str,
+            body: Option<serde_json::Value>,
+        ) -> (StatusCode, Vec<u8>) {
+            let b = Request::builder().method(method).uri(uri);
+            let req = match body {
+                Some(v) => b
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(v.to_string()))
+                    .unwrap(),
+                None => b.body(axum::body::Body::empty()).unwrap(),
+            };
+            let res = app.oneshot(req).await.unwrap();
+            let status = res.status();
+            let body = axum::body::to_bytes(res.into_body(), 8 * 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec();
+            (status, body)
+        }
+        let dir = std::env::temp_dir().join(format!("hakobackend_rbw_vfilt87_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pol = dir.join("policy.toml");
+        std::fs::write(&pol, "[defaults]\nread = \"public\"\nwrite = \"public\"\n").unwrap();
+        let raw: Arc<dyn Database> =
+            Arc::new(HakoDb::open(dir.join("h.ub").to_string_lossy().as_ref()).unwrap());
+        let policy_hot = Arc::new(PolicyHot::new(Some(pol.to_string_lossy().into_owned())));
+        let chain_root: Arc<AuthChain> =
+            Arc::new(open_chain(&AuthSpec::Off, None, None).expect("off chain builds"));
+        let dbs: HashMap<String, Arc<dyn Database>> =
+            HashMap::from([("default".to_string(), raw.clone())]);
+        let st = finish_state(raw.clone(), dbs, policy_hot, chain_root, dir).await;
+        let app = build_router(st.clone(), vec![], false);
+        // HNSW params ride through; zero is a loud 400.
+        let (s, b) = call(app.clone(), "POST", "/api/vector-index",
+            Some(serde_json::json!({"collection": "pts", "field": "emb", "dim": 2, "m": 16, "ef_search": 64}))).await;
+        assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let created: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert!(created["ready"].is_boolean(), "create response carries readiness: {created}");
+        let (s, _) = call(app.clone(), "POST", "/api/vector-index",
+            Some(serde_json::json!({"collection": "pts", "field": "emb2", "dim": 2, "m": 0}))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        for (id, cat, emb) in [("a", "y", "[1.0,0.0]"), ("b", "x", "[0.9,0.1]"), ("c", "x", "[0.0,1.0]")] {
+            let (s, _) = call(app.clone(), "PUT", &format!("/api/collections/pts/{id}"),
+                Some(serde_json::json!({"cat": cat, "emb": serde_json::from_str::<serde_json::Value>(emb).unwrap()}))).await;
+            assert_eq!(s, StatusCode::OK);
+        }
+        // Readiness poll (bounded, 429-tolerant).
+        let mut ready = false;
+        for _ in 0..60 {
+            let (s, b) = call(app.clone(), "GET", "/api/vector-index?collection=pts&field=emb", None).await;
+            if s == StatusCode::TOO_MANY_REQUESTS {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                continue;
+            }
+            assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+            if serde_json::from_slice::<serde_json::Value>(&b).map(|v| v["ready"] == serde_json::json!(true)).unwrap_or(false) {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        assert!(ready, "vector index never became ready");
+        // Filtered search: global nearest (a, cat=y) excluded by admission.
+        let (s, b) = call(app.clone(), "POST", "/api/vector-search/pts",
+            Some(serde_json::json!({"field": "emb", "query": [1.0, 0.0], "k": 1,
+                "filters": {"filters": [{"field": "cat", "op": "==", "value": "x"}]}}))).await;
+        assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let hits: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(hits[0]["id"], "b");
+        // Distance cap: nothing within 0.001 of [1,0] among cat=x.
+        let (s, b) = call(app.clone(), "POST", "/api/vector-search/pts",
+            Some(serde_json::json!({"field": "emb", "query": [1.0, 0.0], "k": 10, "max_distance": 0.001,
+                "filters": {"filters": [{"field": "cat", "op": "==", "value": "x"}]}}))).await;
+        assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let hits: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(hits.as_array().unwrap().len(), 0);
+        // Inner-product metric parses and creates/scores.
+        let (s, b) = call(app.clone(), "POST", "/api/vector-index",
+            Some(serde_json::json!({"collection": "pts2", "field": "emb", "dim": 2, "metric": "inner_product"}))).await;
+        assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    }
+
     /// Aggregates over HTTP (#86): min/max (native on hako) + grouped
     /// rows, through the TtlDb production wrapper — an expired doc with
     /// an extreme value must not leak into min/max or group counts.
@@ -6880,6 +7068,7 @@ mod tests {
             Some(serde_json::json!({"aggregations": [{"type": "median", "field": "age"}]}))).await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
     }
+
 
     /// Production-wiring regression (#82): the server wraps every driver
     /// in `TtlDb`; vector/traverse creation + search must reach the
