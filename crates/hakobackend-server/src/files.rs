@@ -157,9 +157,33 @@ fn magic_ok(mime: &str, head: &[u8]) -> bool {
     }
 }
 
+/// Generic-write forgery guard (#142): true when client-supplied data
+/// carries a file-meta-shaped object (any top-level field) that does
+/// not exactly echo the stored value for that field. File meta is
+/// minted only by the file endpoints (commit_file writes it directly
+/// to the driver, bypassing generic write paths); an unchanged echo
+/// of the stored meta on a full-document rewrite stays allowed.
+pub(crate) fn forged_file_meta(data: &serde_json::Value, existing: Option<&hakobackend_core::Doc>) -> bool {
+    let Some(obj) = data.as_object() else { return false };
+    obj.iter().any(|(k, v)| {
+        as_file_meta(v).is_some()
+            && existing.and_then(|d| d.data.get(k)) != Some(v)
+    })
+}
+
+/// Inline-display allowlist for downloads (#142): everything else is
+/// served as an attachment so a relabeled payload cannot execute or
+/// sniff its way into the API origin.
+fn inline_mime_ok(mime: &str) -> bool {
+    matches!(
+        mime.to_ascii_lowercase().as_str(),
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "application/pdf"
+    )
+}
+
 /// Recognize a file-meta object: the sweeper + handlers key off this
 /// shape, never off key names alone.
-fn as_file_meta(v: &serde_json::Value) -> Option<&str> {
+pub(crate) fn as_file_meta(v: &serde_json::Value) -> Option<&str> {
     let o = v.as_object()?;
     let sha = o.get("sha256")?.as_str()?;
     if o.get("state")?.as_str().is_some_and(|s| s == "ready" || s == "pending")
@@ -220,7 +244,7 @@ fn file_off() -> Response {
     err(StatusCode::SERVICE_UNAVAILABLE, "files not configured (file_dir unset)")
 }
 
-fn bytes_path(dir: &str, sha: &str) -> std::path::PathBuf {
+pub(crate) fn bytes_path(dir: &str, sha: &str) -> std::path::PathBuf {
     std::path::Path::new(dir).join(&sha[..2]).join(sha)
 }
 
@@ -637,7 +661,7 @@ pub async fn download(
         return err(StatusCode::NOT_FOUND, "no such file");
     }
     let fpath = bytes_path(s.files.dir.as_deref().unwrap_or(""), &sha);
-    let file = match tokio::fs::File::open(&fpath).await {
+    let mut file = match tokio::fs::File::open(&fpath).await {
         Ok(f) => f,
         // Metadata without bytes: visible 404 + loud log (repair signal,
         // never silent). The sweeper cannot fix this direction.
@@ -646,6 +670,25 @@ pub async fn download(
             return err(StatusCode::NOT_FOUND, "no such file");
         }
     };
+    // Content verification (#142): meta is doc-carried data — never trust
+    // it blindly, even though generic writes now reject forged meta.
+    // Size must match the blob; known magic types must match the head.
+    {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        let actual = file.metadata().await.map(|m| m.len()).unwrap_or(u64::MAX);
+        if actual != size {
+            eprintln!("[ub] files: size mismatch {collection}/{id}/{field} sha={sha} meta={size} actual={actual}");
+            return err(StatusCode::BAD_GATEWAY, "stored file size does not match metadata");
+        }
+        let mut head = vec![0u8; 512];
+        let n = file.read(&mut head).await.unwrap_or(0);
+        head.truncate(n);
+        if !magic_ok(&mime, &head) {
+            eprintln!("[ub] files: content/type mismatch {collection}/{id}/{field} sha={sha} mime={mime}");
+            return err(StatusCode::BAD_GATEWAY, "stored file content does not match declared type");
+        }
+        let _ = file.seek(std::io::SeekFrom::Start(0)).await;
+    }
     let etag = format!("\"{sha}\"");
     if headers
         .get(axum::http::header::IF_NONE_MATCH)
@@ -693,6 +736,17 @@ pub async fn download(
             }
         }
     });
+    let disposition = if inline_mime_ok(&mime) {
+        "inline".to_string()
+    } else {
+        let raw_name = meta.get("name").and_then(|v| v.as_str()).unwrap_or("file");
+        let safe: String = raw_name
+            .chars()
+            .take(128)
+            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+            .collect();
+        format!("attachment; filename=\"{}\"", if safe.is_empty() { "file".to_string() } else { safe })
+    };
     let mut resp = (
         status,
         [
@@ -700,6 +754,15 @@ pub async fn download(
             (axum::http::header::CONTENT_LENGTH, len.to_string()),
             (axum::http::header::ETAG, etag),
             (axum::http::header::ACCEPT_RANGES, "bytes".to_string()),
+            (
+                axum::http::header::HeaderName::from_static("x-content-type-options"),
+                "nosniff".to_string(),
+            ),
+            (
+                axum::http::header::HeaderName::from_static("content-security-policy"),
+                "default-src 'none'; sandbox".to_string(),
+            ),
+            (axum::http::header::CONTENT_DISPOSITION, disposition),
         ],
         axum::body::Body::from_stream(stream),
     )
