@@ -739,12 +739,13 @@ impl Database for HakoDb {
         // direction): no limit pushdown there, then apply cursor+offset+limit
         // exactly as before.
         let cursor = has_cursor(q);
-        // Driver-side shapes (#104): not-groups and empty elemMatch
-        // clauses (fail-closed, never vacuous) run as native query +
-        // conformance post-filter (full options predicate) +
-        // sort_and_limit — identical results, scan cost. (Presence /
-        // Like / EndsWith filters are native since hakodb 0.25.7.)
-        if !q.not_groups.is_empty() || q.elem_match.iter().any(|em| em.filters.is_empty()) {
+        // Driver-side shapes (#104/#135): empty elemMatch clauses
+        // (fail-closed, never vacuous — the engine treats them as
+        // vacuously true) and empty not-groups (engine refuses them at
+        // decode; conformance belt excludes every row) run as native
+        // query + conformance post-filter + sort_and_limit. Non-empty
+        // not-groups translate natively below (three-valued fused lane).
+        if q.not_groups.iter().any(|g| g.is_empty()) || q.elem_match.iter().any(|em| em.filters.is_empty()) {
             let mut query = hakodb::query::query::Query::new(collection);
             for f in &q.filters {
                 let hf = map_filter(f)?;
@@ -776,6 +777,13 @@ impl Database for HakoDb {
                 let hf = map_filter(f)?;
                 query = query.or_where(&hf.field, hf.op, hf.value);
             }
+        }
+        for group in &q.not_groups {
+            let mut subs = Vec::with_capacity(group.len());
+            for f in group {
+                subs.push(map_filter(f)?);
+            }
+            query = query.where_not(subs);
         }
         for em in &q.elem_match {
             if em.filters.is_empty() {
@@ -2799,6 +2807,52 @@ mod tests {
         assert_eq!(hits(FilterOp::Contains, "Quick").await, vec!["d1"]);
         assert_eq!(hits(FilterOp::Contains, "quick").await, vec!["d2"]);
         assert_eq!(hits(FilterOp::StartsWith, "The").await, vec!["d1"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// NOT groups native (#135): three-valued semantics on the engine
+    /// lane (absent value-field inside NOT rejects; presence predicates
+    /// decide), plus native IsNull/Like/EndsWith since 0.25.7.
+    #[tokio::test]
+    async fn not_groups_three_valued_native() {
+        use hakobackend_core::{Filter, FilterOp, QueryOptions};
+        let dir = std::env::temp_dir().join(format!("hakobackend_not135_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = HakoDb::open(dir.to_string_lossy().as_ref()).unwrap();
+        let put = |id: &str, name: &str, age: Option<serde_json::Value>| {
+            let mut data = vec![("name".to_string(), serde_json::json!(name))];
+            if let Some(a) = age {
+                data.push(("age".to_string(), a));
+            }
+            hakobackend_core::Doc { id: id.into(), data: data.into_iter().collect() }
+        };
+        db.set("c", "a", put("a", "alpha", Some(serde_json::json!(30))), false).await.unwrap();
+        db.set("c", "b", put("b", "beta", None), false).await.unwrap();
+        db.set("c", "c", put("c", "gamma", Some(serde_json::json!(null))), false).await.unwrap();
+        async fn sorted_ids(db: &HakoDb, q: &QueryOptions) -> Vec<String> {
+            let mut v: Vec<String> = db.list("c", q).await.unwrap().into_iter().map(|d| d.id).collect();
+            v.sort();
+            v
+        }
+        let f = |field: &str, op: FilterOp, value: serde_json::Value| Filter { field: field.into(), op, value };
+        let mut q = QueryOptions::default();
+        q.not_groups = vec![vec![f("age", FilterOp::Gte, serde_json::json!(20))]];
+        assert_eq!(sorted_ids(&db, &q).await, vec!["c"], "absent age (b) is UNKNOWN -> rejected; null age (c) passes");
+        let mut q = QueryOptions::default();
+        q.not_groups = vec![vec![f("age", FilterOp::Exists, serde_json::json!(null))]];
+        assert_eq!(sorted_ids(&db, &q).await, vec!["b"], "NOT EXISTS passes only the absent-age doc");
+        let mut q = QueryOptions::default();
+        q.filters = vec![f("age", FilterOp::IsNull, serde_json::json!(null))];
+        assert_eq!(sorted_ids(&db, &q).await, vec!["c"], "native IsNull");
+        let mut q = QueryOptions::default();
+        q.filters = vec![f("name", FilterOp::Like, serde_json::json!("a%"))];
+        assert_eq!(sorted_ids(&db, &q).await, vec!["a"], "native Like");
+        let mut q = QueryOptions::default();
+        q.filters = vec![f("name", FilterOp::EndsWith, serde_json::json!("ta"))];
+        assert_eq!(sorted_ids(&db, &q).await, vec!["b"], "native EndsWith");
+        let mut q = QueryOptions::default();
+        q.not_groups = vec![vec![]];
+        assert!(sorted_ids(&db, &q).await.is_empty(), "empty NOT group excludes every row (belt)");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
