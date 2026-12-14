@@ -2856,6 +2856,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #136 regression (enable on hakodb 0.25.8 pin bump): serializable
+    /// tx read-set/version slots are (collection, id)-composite in the
+    /// engine (hakodb#596, PR #597). Deterministic phantom shape from
+    /// the consumer report: doc exists only in coll_a; a tx that reads
+    /// it absent in coll_b and puts it there must commit, not conflict.
+    /// The soft-delete resurrect shape rides along.
+    #[tokio::test]
+    #[ignore = "needs hakodb 0.25.8 composite tx keys (hakodb#596)"]
+    async fn tx_same_id_two_collections_no_false_conflict() {
+        use hakobackend_core::{Doc, TxOp, TxOpKind};
+        let dir = std::env::temp_dir().join(format!("hakobackend_tx136_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = HakoDb::open(dir.to_string_lossy().as_ref()).unwrap();
+        let doc = |id: &str, v: i64| Doc {
+            id: id.into(),
+            data: [("v".to_string(), serde_json::json!(v))].into_iter().collect(),
+        };
+        let put = |c: &str, id: &str, v: i64| TxOp {
+            collection: c.into(),
+            id: id.into(),
+            kind: TxOpKind::Put { merge: false, must_exist: false },
+            doc: Some(doc(id, v)),
+        };
+        let read = |c: &str, id: &str| TxOp {
+            collection: c.into(),
+            id: id.into(),
+            kind: TxOpKind::Read,
+            doc: None,
+        };
+        db.set("coll_a", "shared1", doc("shared1", 1), false).await.unwrap();
+        let out = db.run_transaction(vec![read("coll_b", "shared1"), put("coll_b", "shared1", 2)]).await.unwrap();
+        assert!(out[0].doc.is_none(), "absent read in coll_b");
+        assert!(db.get("coll_b", "shared1").await.unwrap().is_some());
+        // Soft-delete resurrect inside a tx.
+        db.set("coll_a", "dead", doc("dead", 5), false).await.unwrap();
+        db.delete("coll_a", "dead").await.unwrap();
+        db.run_transaction(vec![read("coll_a", "dead"), put("coll_a", "dead", 6)]).await.unwrap();
+        assert!(db.get("coll_a", "dead").await.unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Drop roundtrip (#83): every creatable kind drops through the
     /// adapter-visible name and disappears from listing; dropping a
     /// unique index clears enforcement; unknown names are 404.
