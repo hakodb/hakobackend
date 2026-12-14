@@ -2995,7 +2995,9 @@ async fn list_collections(
             let visible: Vec<String> = all
                 .into_iter()
                 .filter(|name| {
-                    hot.policy.allow(auth.as_ref(), &dotted(&dbname, name), Method::List, None)
+                    denied_internal(name).is_none()
+                        && hot.policy.allow(auth.as_ref(), &dotted(&dbname, name), Method::List, None)
+                        && !hot.policy.rule_is_fields(&dotted(&dbname, name), Method::List)
                 })
                 .collect();
             Json(visible).into_response()
@@ -3036,6 +3038,9 @@ async fn create_collection(
     // `stored()` never sees the db; drivers stay single-namespace.
     let pol = dotted(&dbname, &name);
     if !hot.policy.allow(auth.as_ref(), &pol, Method::Create, None) {
+        return forbidden();
+    }
+    if hot.policy.rule_is_fields(&pol, Method::Create) {
         return forbidden();
     }
     match dbh.ensure_collection(&stored(&name)).await {
@@ -3373,6 +3378,7 @@ async fn expand_refs_response(
             let Some(r) = marker.get("__ref__").and_then(|x| x.as_str()) else { continue };
             let Some((tcol, tid)) = r.split_once('/') else { continue };
             if tcol.is_empty() || tid.is_empty() { continue; }
+            if denied_internal(tcol).is_some() { continue; }
             let tstored = stored(tcol);
             let Ok(Some(tdoc)) = dbh.get(&tstored, tid).await else { continue };
             let tpol = dotted(dbname, tcol);
@@ -3696,7 +3702,10 @@ async fn get_or_list(
             {
                 let segs_now: Vec<&str> = path.trim_matches('/').split('/').filter(|x| !x.is_empty()).collect();
                 if segs_now.len() >= 4 && segs_now.len() % 2 == 0
-                    && dbh.get(&stored, &id).await.ok().flatten().is_none()
+                    && match dbh.get(&stored, &id).await {
+                        Ok(d) => d.is_none(),
+                        Err(e) => return driver_err(e),
+                    }
                 {
                     if let Some(r) = field_path_get(&s, &hot, dbh.clone(), auth.clone(), &dbname, &path, &headers, segs_now.len() - 1).await {
                         return r;
@@ -3780,6 +3789,11 @@ async fn get_or_list(
             }
             let stored = stored(&collection);
             let pol = dotted(&dbname, &collection);
+            if !hot.policy.allow(auth.as_ref(), &pol, Method::List, None)
+                || hot.policy.rule_is_fields(&pol, Method::List)
+            {
+                return forbidden();
+            }
             match parse_options(&q) {
                 Err(msg) => err(StatusCode::BAD_REQUEST, msg),
                 Ok(opts) => {
@@ -3935,6 +3949,9 @@ async fn index_create_inner(
     if !hot.policy.allow(auth.as_ref(), &pol, Method::Update, None) {
         return forbidden();
     }
+    if hot.policy.rule_is_fields(&pol, Method::Update) {
+        return forbidden();
+    }
     let stored = stored(&collection);
     let _ = dbh.ensure_collection(&stored).await;
     match dbh.create_index(&stored, &spec).await {
@@ -4003,6 +4020,9 @@ async fn index_drop(
     };
     let pol = dotted(&dbname, &collection);
     if !hot.policy.allow(auth.as_ref(), &pol, Method::Update, None) {
+        return forbidden();
+    }
+    if hot.policy.rule_is_fields(&pol, Method::Update) {
         return forbidden();
     }
     match dbh.drop_index(&stored(&collection), &name).await {
@@ -4195,7 +4215,10 @@ async fn write_doc(
             let existing = if skip_rbw {
                 None
             } else {
-                dbh.get(&stored, &id).await.ok().flatten()
+                match dbh.get(&stored, &id).await {
+                    Ok(d) => d,
+                    Err(e) => return driver_err(e),
+                }
             };
             if samp {
                 wstats::add(&wstats::W[1], ws_t.elapsed().as_nanos() as u64);
@@ -4343,7 +4366,10 @@ async fn remove(
             };
             let pol = dotted(&dbname, &collection);
             let stored = stored(&collection);
-            let existing = dbh.get(&stored, &id).await.ok().flatten();
+            let existing = match dbh.get(&stored, &id).await {
+                Ok(d) => d,
+                Err(e) => return driver_err(e),
+            };
             if !hot.policy.allow(auth.as_ref(), &pol, Method::Delete, existing.as_ref()) {
                 return forbidden();
             }
@@ -4538,7 +4564,16 @@ async fn run_ops(
         }
         let pol = dotted(dbname, &op.collection);
         let stored = stored(&op.collection);
-        let existing = db.get(&stored, &id).await.ok().flatten();
+        let existing = match db.get(&stored, &id).await {
+            Ok(d) => d,
+            Err(e) => {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    e.to_string(),
+                    "internal",
+                ))
+            }
+        };
         let existed = existing.is_some();
         let method = op_method(&t, existed, is_tx);
         if !policy.allow(auth, &pol, method, existing.as_ref()) {
@@ -4842,9 +4877,44 @@ async fn relocate(
         if !hot.policy.allow(auth.as_ref(), &pol_dst, Method::Create, Some(&shell)) {
             return forbidden();
         }
+        // Real-doc dst gates (review H3): the moved content must pass the
+        // dst Create field conditions, not just the shell id check.
+        match dbh.get(&stored_src, id).await {
+            Ok(Some(real)) => {
+                if !hot.policy.allow_fields(auth.as_ref(), &pol_dst, Method::Create, &real.data) {
+                    return forbidden();
+                }
+            }
+            Ok(None) => {}
+            Err(e) => return driver_err(e),
+        }
     }
     match dbh.relocate(&stored_src, &stored_dst, &ids).await {
-        Ok((moved, missing)) => Json(serde_json::json!({ "moved": moved, "missing": missing })).into_response(),
+        Ok((moved, missing)) => {
+            // Strip dst claim-bound fields from moved docs post-move:
+            // the engine transplant must not smuggle stripped fields in.
+            let strips = hot.policy.strip_fields(&pol_dst, Method::Create);
+            if !strips.is_empty() {
+                for mid in &moved {
+                    match dbh.get(&stored_dst, mid).await {
+                        Ok(Some(mut d)) => {
+                            let before = d.data.len();
+                            for f in &strips {
+                                d.data.remove(f);
+                            }
+                            if d.data.len() != before {
+                                if let Err(e) = dbh.set(&stored_dst, mid, d, false).await {
+                                    return driver_err(e);
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => return driver_err(e),
+                    }
+                }
+            }
+            Json(serde_json::json!({ "moved": moved, "missing": missing })).into_response()
+        }
         Err(e) => driver_err(e),
     }
 }
@@ -4973,6 +5043,9 @@ async fn collection_group(
         Err(msg) => return err(StatusCode::BAD_REQUEST, msg),
         Ok(o) => o,
     };
+    if let Some(r) = denied_internal(&name) {
+        return r;
+    }
     if let Some(r) = valid_names(&name, None) {
         return r;
     }
@@ -4992,6 +5065,9 @@ async fn collection_group(
     let mut out = Vec::new();
     for stored in collections {
         let logical = stored.clone();
+        if denied_internal(&logical).is_some() {
+            continue;
+        }
         if !realtime::matches_group(&logical, &name) {
             continue;
         }
@@ -5423,6 +5499,9 @@ async fn vector_index_create(
     if !hot.policy.allow(auth.as_ref(), &pol, Method::Update, None) {
         return forbidden();
     }
+    if hot.policy.rule_is_fields(&pol, Method::Update) {
+        return forbidden();
+    }
     let stored = stored(&collection);
     let _ = dbh.ensure_collection(&stored).await;
     // HNSW knobs: zero is never meaningful — loud 400 here (and in the
@@ -5842,6 +5921,9 @@ async fn traverse_index_create(
     if !hot.policy.allow(auth.as_ref(), &pol, Method::Update, None) {
         return forbidden();
     }
+    if hot.policy.rule_is_fields(&pol, Method::Update) {
+        return forbidden();
+    }
     let stored = stored(&collection);
     let _ = dbh.ensure_collection(&stored).await;
     match dbh.create_traverse_index(&stored).await {
@@ -5880,6 +5962,9 @@ async fn edge_index_create(
     };
     let pol = dotted(&dbname, &collection);
     if !hot.policy.allow(auth.as_ref(), &pol, Method::Update, None) {
+        return forbidden();
+    }
+    if hot.policy.rule_is_fields(&pol, Method::Update) {
         return forbidden();
     }
     let stored = stored(&collection);

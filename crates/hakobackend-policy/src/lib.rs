@@ -418,6 +418,15 @@ impl PolicyFile {
     /// Fields stripped from writes governed by claim rules (anti-escalation
     /// without read-before-write: dropped, not compared). Empty for all
     /// other rules. The server applies this to final write data.
+    /// True when the governing rule needs document data (`fields:`) —
+    /// no-data gates (schema/index/list/subscribe) must deny these
+    /// explicitly instead of relying on `allow()` deferral (#140).
+    pub fn rule_is_fields(&self, collection: &str, method: Method) -> bool {
+        let empty = CollectionPolicy::default();
+        let policy = self.find(collection).unwrap_or(&empty);
+        matches!(policy.slot(method, &self.defaults), Rule::Fields { .. })
+    }
+
     pub fn strip_fields(&self, collection: &str, method: Method) -> Vec<String> {
         let empty = CollectionPolicy::default();
         let policy = self.find(collection).unwrap_or(&empty);
@@ -488,8 +497,8 @@ fn eval(rule: &Rule, auth: Option<&AuthContext>, resource: Option<&Doc>) -> bool
         Rule::Fields { .. } => {
             // Deferred: field conditionals evaluate on final write data via
             // allow_fields() (incoming/merged — always in hand there).
-            // allow() alone passes; a Fields rule on a read slot is a
-            // meaningless config that passes (documented).
+            // allow() alone passes; no-data gates (schema/index/list) must
+            // deny Fields-governed slots explicitly via rule_is_fields (#140).
             true
         }
     }

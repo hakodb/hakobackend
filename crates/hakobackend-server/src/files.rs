@@ -573,13 +573,14 @@ pub async fn download(
     // ponytail: shell check on missing docs, exactly like get_or_list —
     // public+absent is 404, deny is 403 either way. AuthZ first,
     // existence second, same as the document surface.
-    let mut allowed = match &doc {
+    let policy_allowed = match &doc {
         Some(d) => hot.policy.allow(auth.as_ref(), &pol, Method::Get, Some(d)),
         None => {
             let shell = Doc { id: id.clone(), data: Default::default() };
             hot.policy.allow(auth.as_ref(), &pol, Method::Get, Some(&shell))
         }
     };
+    let mut allowed = policy_allowed;
     // Signed-URL consume: anonymous iff MAC valid + fresh + feature on.
     if !allowed {
         if let (Some(exp), Some(sig)) = (q.get("exp"), q.get("sig")) {
@@ -588,9 +589,11 @@ pub async fn download(
             }
         }
     }
-    // Signed-URL mint: caller must already be allowed (same as download).
+    // Signed-URL mint: caller must be POLICY-allowed (same as download).
+    // A consumed signature alone must not re-mint (would extend access
+    // forever by chaining ?sign= calls before expiry).
     if let Some(secs) = q.get("sign") {
-        if !allowed {
+        if !policy_allowed {
             return forbidden();
         }
         if s.files.sign_secret.is_empty() {

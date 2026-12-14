@@ -295,6 +295,11 @@ pub async fn subscribe(
     if !hakobackend_core::valid_collection_path(&spec.collection) {
         return Err(AppError::BadRequest("invalid collection name".into()));
     }
+    // Reserved `__` namespace is never subscribable (same invariant as
+    // the document surface's denied_internal gate).
+    if spec.collection.split('/').next().is_some_and(|s| s.starts_with("__")) {
+        return Err(AppError::PermissionDenied);
+    }
     // Multidatabase (issue #13): empty db = default. Triple namespace
     // from here on — bus names (dotted, match dotted emits), driver
     // names (bare, storage), policy names (dotted). Default collapses
@@ -308,7 +313,7 @@ pub async fn subscribe(
     } else {
         format!("{dbname}.{}", spec.collection)
     };
-    if !policy.allow(auth.as_ref(), &pol, Method::List, None) {
+    if !policy.allow(auth.as_ref(), &pol, Method::List, None) || policy.rule_is_fields(&pol, Method::List) {
         return Err(AppError::PermissionDenied);
     }
     // (bus, stored) pairs downstream; policy always sees logical (= bus).
@@ -316,6 +321,7 @@ pub async fn subscribe(
     let pairs: Vec<(String, String)> = if spec.group {
         let all = db.list_collections().await?;
         all.into_iter()
+            .filter(|c| !c.split('/').next().is_some_and(|s| s.starts_with("__")))
             .filter(|c| matches_group(c, &spec.collection))
             .map(|c| {
                 let bus = if dbname == "default" { c.clone() } else { format!("{dbname}.{c}") };
