@@ -4220,6 +4220,9 @@ async fn write_doc(
                     Err(e) => return driver_err(e),
                 }
             };
+            if files::forged_file_meta(&body, existing.as_ref()) {
+                return err(StatusCode::BAD_REQUEST, "file metadata is server-managed; use the file endpoints");
+            }
             if samp {
                 wstats::add(&wstats::W[1], ws_t.elapsed().as_nanos() as u64);
                 ws_t = std::time::Instant::now();
@@ -4612,6 +4615,16 @@ async fn run_ops(
             let strips = policy.strip_fields(&g.pol, g.method);
             for f in &strips {
                 raw.remove(f);
+            }
+            {
+                let raw_value = serde_json::Value::Object(raw.clone().into_iter().collect());
+                if files::forged_file_meta(&raw_value, g.existing.as_ref()) {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "file metadata is server-managed; use the file endpoints".to_string(),
+                        "bad-request",
+                    ));
+                }
             }
             let created_at = g.existing.as_ref().and_then(|d| d.data.get("createdAt").cloned());
             let data = if t == "get" || t == "delete" {
@@ -5425,6 +5438,9 @@ async fn patch_where_handler(
     }
     if json_has_sentinel(&body.patch) {
         return err(StatusCode::BAD_REQUEST, "patch-where does not resolve __type__ atomics; use single-doc PATCH per document");
+    }
+    if files::forged_file_meta(&body.patch, None) {
+        return err(StatusCode::BAD_REQUEST, "patch-where cannot set file metadata; use the file endpoints");
     }
     let dbname = match resolve_db_name(&q) {
         Ok(d) => d,
@@ -8314,6 +8330,106 @@ mod tests {
     /// #141: List admits but Get is doc-dependent ("auth") — vector hits
     /// must be Get-filtered (anonymous sees none), aggregate likewise
     /// covers only Get-visible docs. Fast path (get=public) unchanged.
+    /// #142: generic writes cannot forge file metadata; downloads
+    /// verify content against the declared type and never serve
+    /// relabeled payloads inline on the API origin.
+    #[tokio::test]
+    async fn file_meta_forgery_and_download_hardening() {
+        use sha2::{Digest, Sha256};
+        use tower::ServiceExt;
+        let (st, db) = rbw_state(
+            "[defaults]\nread = \"public\"\nwrite = \"public\"\n",
+            "filemeta",
+        )
+        .await;
+        let meta = |sha: &str, mime: &str, size: u64| {
+            serde_json::json!({ "state": "ready", "sha256": sha, "mime": mime, "size": size, "name": "x.bin" })
+        };
+        // Forged meta on create -> 400.
+        let forged = "a".repeat(64);
+        let r = write_doc(
+            st.clone(),
+            None,
+            "docs/d1".into(),
+            serde_json::json!({ "file": meta(&forged, "text/html", 3) }),
+            false,
+            false,
+            "default",
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "forged meta create must reject");
+        // Seed a legit file doc directly (simulating commit_file) + blob.
+        let png: &[u8] = b"\x89PNG\r\n\x1a\nPAYLOADDATA";
+        let sha = format!("{:x}", Sha256::digest(png));
+        let dir = st.files.dir.clone().expect("files on in test state");
+        let fpath = files::bytes_path(&dir, &sha);
+        std::fs::create_dir_all(fpath.parent().unwrap()).unwrap();
+        std::fs::write(&fpath, png).unwrap();
+        let mut data = std::collections::HashMap::new();
+        data.insert("file".to_string(), meta(&sha, "image/png", png.len() as u64));
+        data.insert("title".to_string(), serde_json::json!("t1"));
+        db.set("docs", "d1", hakobackend_core::Doc { id: "d1".into(), data }, false).await.unwrap();
+        // Echo of the identical meta on full PUT is allowed.
+        let echo = write_doc(
+            st.clone(),
+            None,
+            "docs/d1".into(),
+            serde_json::json!({ "title": "t2", "file": meta(&sha, "image/png", png.len() as u64) }),
+            false,
+            false,
+            "default",
+        )
+        .await;
+        assert_eq!(echo.status(), StatusCode::OK, "unchanged meta echo must pass");
+        // Changed meta (relabel) -> 400.
+        let r = write_doc(
+            st.clone(),
+            None,
+            "docs/d1".into(),
+            serde_json::json!({ "title": "t3", "file": meta(&sha, "text/html", png.len() as u64) }),
+            false,
+            false,
+            "default",
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "relabel must reject");
+        // Download: legit png serves inline + nosniff.
+        let app = build_router(st, vec![], false);
+        let get_dl = |app: Router, uri: String| async move {
+            app.oneshot(Request::builder().method("GET").uri(uri).body(axum::body::Body::empty()).unwrap())
+                .await
+                .unwrap()
+        };
+        let resp = get_dl(app.clone(), "/api/files/docs/d1".to_string()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(resp.headers()["content-disposition"], "inline");
+        // Relabel the stored meta directly in the DB (simulating a doc
+        // written before this guard / via another path): download must
+        // not serve it inline as HTML.
+        let mut relabeled = std::collections::HashMap::new();
+        relabeled.insert("file".to_string(), meta(&sha, "text/html", png.len() as u64));
+        db.set("docs", "d2", hakobackend_core::Doc { id: "d2".into(), data: relabeled }, false).await.unwrap();
+        let resp = get_dl(app.clone(), "/api/files/docs/d2".to_string()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            resp.headers()["content-disposition"].to_str().unwrap().starts_with("attachment"),
+            "relabeled payload must be attachment, got {:?}",
+            resp.headers().get("content-disposition")
+        );
+        // Magic mismatch (declared png, html bytes) -> refused 502.
+        let html: &[u8] = b"<html><script>alert(1)</script></html>";
+        let sha2_hex = format!("{:x}", Sha256::digest(html));
+        let fpath2 = files::bytes_path(&dir, &sha2_hex);
+        std::fs::create_dir_all(fpath2.parent().unwrap()).unwrap();
+        std::fs::write(&fpath2, html).unwrap();
+        let mut bad = std::collections::HashMap::new();
+        bad.insert("file".to_string(), meta(&sha2_hex, "image/png", html.len() as u64));
+        db.set("docs", "d3", hakobackend_core::Doc { id: "d3".into(), data: bad }, false).await.unwrap();
+        let resp = get_dl(app, "/api/files/docs/d3".to_string()).await;
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY, "magic mismatch must refuse");
+    }
+
     #[tokio::test]
     async fn search_surfaces_respect_get_boundary() {
         use tower::ServiceExt;
