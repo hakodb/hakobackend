@@ -259,6 +259,10 @@ pub struct QueryOptions {
     /// (every filter in the group), ANDed with everything else.
     #[serde(default)]
     pub not_groups: Vec<Vec<Filter>>,
+    /// NOT-OR groups (#139): like `not_groups` but each group is
+    /// OR-combined before negation (engine `where_not_any`).
+    #[serde(default)]
+    pub not_or_groups: Vec<Vec<Filter>>,
     /// elemMatch clauses (#104), ANDed with everything else.
     #[serde(default)]
     pub elem_match: Vec<ElemMatch>,
@@ -282,7 +286,10 @@ impl QueryOptions {
     /// Or/not/elemMatch shape present (#104) — drivers that cannot push
     /// the full shape down fall back to conformance filtering.
     pub fn has_complex(&self) -> bool {
-        !self.or_groups.is_empty() || !self.not_groups.is_empty() || !self.elem_match.is_empty()
+        !self.or_groups.is_empty()
+            || !self.not_groups.is_empty()
+            || !self.not_or_groups.is_empty()
+            || !self.elem_match.is_empty()
     }
     /// Any `match`/`match-prefix` filter present (#120): SQL drivers serve
     /// these via the capped RAM-scan lane (dialect FTS tokenization differs
@@ -2190,6 +2197,21 @@ pub mod conformance {
         if unknown { None } else { Some(true) }
     }
 
+    /// OR-group state under three-valued logic (#139): any TRUE decides
+    /// the group true; otherwise any UNKNOWN keeps it UNKNOWN; all
+    /// FALSE (including the vacuous empty group) is FALSE.
+    fn not_or_group_state(doc: &Doc, g: &[Filter]) -> Option<bool> {
+        let mut unknown = false;
+        for f in g {
+            match not_filter_state(doc, f) {
+                Some(true) => return Some(true),
+                None => unknown = true,
+                Some(false) => {}
+            }
+        }
+        if unknown { None } else { Some(false) }
+    }
+
     /// Full-options predicate (#104, #135): main filters AND (any
     /// or-group filter matches) AND (every not-group is FALSE under
     /// three-valued evaluation — an UNKNOWN group rejects the row) AND
@@ -2205,6 +2227,9 @@ pub mod conformance {
             return false;
         }
         if q.not_groups.iter().any(|g| not_group_state(doc, g) != Some(false)) {
+            return false;
+        }
+        if q.not_or_groups.iter().any(|g| not_or_group_state(doc, g) != Some(false)) {
             return false;
         }
         for em in &q.elem_match {
@@ -2266,7 +2291,38 @@ pub mod conformance {
                 };
             }
         }
+        // Order rows by group key ascending — the engine grouped lane's
+        // order (#139 M6 align reduce with native; nulls first, numbers
+        // numeric, then strings, then arrays/objects by repr).
+        rows.sort_by(|a, b| group_key_cmp(&a.key, &b.key));
         rows
+    }
+
+    fn group_key_cmp(a: &serde_json::Value, b: &serde_json::Value) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        fn rank(v: &serde_json::Value) -> u8 {
+            match v {
+                serde_json::Value::Null => 0,
+                serde_json::Value::Bool(_) => 1,
+                serde_json::Value::Number(_) => 2,
+                serde_json::Value::String(_) => 3,
+                serde_json::Value::Array(_) => 4,
+                serde_json::Value::Object(_) => 5,
+            }
+        }
+        let (ra, rb) = (rank(a), rank(b));
+        if ra != rb {
+            return ra.cmp(&rb);
+        }
+        match (a, b) {
+            (serde_json::Value::Bool(x), serde_json::Value::Bool(y)) => x.cmp(y),
+            (serde_json::Value::Number(x), serde_json::Value::Number(y)) => match (x.as_i64(), y.as_i64()) {
+                (Some(i), Some(j)) => i.cmp(&j),
+                _ => x.as_f64().partial_cmp(&y.as_f64()).unwrap_or(Ordering::Equal),
+            },
+            (serde_json::Value::String(x), serde_json::Value::String(y)) => x.cmp(y),
+            _ => a.to_string().cmp(&b.to_string()),
+        }
     }
 
     /// Cursor reference field: `order_by[0]` or `"id"` (legacy `rdb.ts` parity).
@@ -2717,6 +2773,19 @@ pub mod conformance {
                 assert_eq!(cnt2(&|q: &mut QueryOptions| q.not_groups = vec![vec![gte("age", 20)]]).await, 1);
                 // NOT EXISTS: only the absent-age doc passes.
                 assert_eq!(cnt2(&|q: &mut QueryOptions| q.not_groups = vec![vec![ex("age")]]).await, 1);
+                // OR-NOT (#139): group holds when ANY member holds.
+                // x(age30): age>=25 true -> out. y(no age): age UNKNOWN but
+                // name=="y" true -> group true -> out. z(age null): false/false -> in.
+                assert_eq!(
+                    cnt2(&|q: &mut QueryOptions| {
+                        q.not_or_groups = vec![vec![
+                            Filter { field: "age".into(), op: FilterOp::Gte, value: serde_json::json!(25) },
+                            Filter { field: "name".into(), op: FilterOp::Eq, value: serde_json::json!("y") },
+                        ]]
+                    })
+                    .await,
+                    1
+                );
                 // Empty NOT group: vacuously TRUE group -> nothing passes.
                 assert_eq!(cnt2(&|q: &mut QueryOptions| q.not_groups = vec![vec![]]).await, 0);
             }

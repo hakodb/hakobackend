@@ -403,10 +403,18 @@ impl PolicyFile {
         // explicit allow, policy file untouched. No match = fall through
         // to the normal rules (deny/deny stays denying).
         if let Some(a) = auth {
-            if a.uid.starts_with(hakobackend_core::SVC_UID_PREFIX)
-                && svc_scope_hit(&a.extra, collection, method)
-            {
-                return true;
+            if a.uid.starts_with(hakobackend_core::SVC_UID_PREFIX) {
+                let scoped = a
+                    .extra
+                    .get(hakobackend_core::SVC_SCOPE)
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|scopes| !scopes.is_empty());
+                if scoped {
+                    // Scope-bounded key: scopes are a BOUND, not just a
+                    // grant — no fallthrough to ordinary auth rules (#139 M2).
+                    return svc_scope_hit(&a.extra, collection, method);
+                }
+                // Unscoped key: governed by ordinary rules (legacy).
             }
         }
         let empty = CollectionPolicy::default();

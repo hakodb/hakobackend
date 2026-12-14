@@ -174,11 +174,12 @@ Every create stamps `createdAt` + `updatedAt` (user values win); every
 rewrite preserves `createdAt` and refreshes `updatedAt` (ISO-8601 UTC).
 
 ## 5. Universal query (`?options=` JSON)
-`filters[]` (`field`, `op`, `value`), `or_groups[]`/`not_groups[]`
+`filters[]` (`field`, `op`, `value`), `or_groups[]`/`not_groups[]`/`not_or_groups[]`
 (groups of filters: or = any filter in any group matches; not = every
 group is FALSE under three-valued evaluation — a value predicate over
 an absent field is UNKNOWN and rejects the row, presence predicates
-are decided on absent fields; an empty not-group excludes every row),
+are decided on absent fields; an empty not-group excludes every row; not_or = the same three-valued
+negation over OR-combined groups),
 `elem_match[]` (`{field, filters}` — some array element
 matches all sub-filters; `""` sub-field = the element itself), `fields[]`,
 `orderBy[]`, `limit`, `offset` (new, HakoDB-style),

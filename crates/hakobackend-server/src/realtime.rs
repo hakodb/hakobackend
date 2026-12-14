@@ -200,6 +200,12 @@ impl OutEvent {
     }
 }
 
+/// Max subscription lifetime (#139 M3): aligns with the default
+/// access-token TTL scale; streams close at the bound and clients
+/// reconnect (re-authenticating) — a revoked/expired token's window
+/// is capped at this even though auth itself is resolved at upgrade.
+const SUB_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(600);
+
 pub struct Subscription {
     pub rx: tokio::sync::mpsc::UnboundedReceiver<OutEvent>,
     handle: tokio::task::JoinHandle<()>,
@@ -379,6 +385,14 @@ pub async fn subscribe(
     {
         eprintln!("[realtime] subscribe ready timeout (degraded: first echo may lag a tick)");
     }
+    // Bound subscription lifetime (#139 M3): the auth snapshot is taken
+    // at upgrade; aborting the source after SUB_MAX_AGE forces re-auth
+    // on reconnect instead of streaming forever on a stale token.
+    let abort = handle.abort_handle();
+    tokio::spawn(async move {
+        tokio::time::sleep(SUB_MAX_AGE).await;
+        abort.abort();
+    });
     Ok(Subscription { rx, handle, snapshot_docs })
 }
 
