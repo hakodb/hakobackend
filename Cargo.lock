@@ -1486,9 +1486,9 @@ dependencies = [
 
 [[package]]
 name = "hakocluster"
-version = "0.6.8"
+version = "0.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24c326025605b6f4234de604eacd543cc7fa53efe998311b4af17df07c257056"
+checksum = "ae86b68271e373211d02910c7ba8ee6e1c86e0582d4ec84a85e4a1dd67efc22b"
 dependencies = [
  "hakodb",
  "serde_json",
@@ -1497,9 +1497,9 @@ dependencies = [
 
 [[package]]
 name = "hakodb"
-version = "0.25.6"
+version = "0.25.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eedf445960b37c8df90bbc6b6dc4a9ea74b77f4b76c4ed0f42587b5168684f3d"
+checksum = "d8b73f3f71f32e35dddeab85297f1a5a9ed014954338e477e91cb51a3ab99885"
 dependencies = [
  "bincode",
  "chacha20poly1305",

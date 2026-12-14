@@ -9,12 +9,6 @@ use hakobackend_core::{AppError, Change, Database, Doc, QueryOptions};
 
 pub struct HakoDb {
     inner: Arc<hakodb::Hako>,
-    /// Resolved `value_blob_threshold_bytes` at open. The engine exposes
-    /// no config getter and omits the threshold from its
-    /// effective_config, so the adapter retains it to report the value
-    /// actually in force (`from_db` — cluster members — sees the engine
-    /// default, which is what cluster members run with).
-    blob_threshold: usize,
     // ponytail: one broadcast per collection created lazily; most
     // collections are never watched, so don't allocate up front.
     channels: tokio::sync::Mutex<std::collections::HashMap<String, tokio::sync::broadcast::Sender<Change>>>,
@@ -171,11 +165,8 @@ impl HakoDb {
             Some(k) => k.to_hako_config()?,
             None => hakodb::config::HakoConfig::default(),
         };
-        let blob_threshold = cfg.value_blob_threshold_bytes;
         let db = hakodb::Hako::open(path, cfg).map_err(|e| AppError::Internal(e.to_string()))?;
-        let mut this = Self::from_db(Arc::new(db));
-        this.blob_threshold = blob_threshold;
-        Ok(this)
+        Ok(Self::from_db(Arc::new(db)))
     }
 
     /// Wrap an already-open engine (cluster members share their Arcs —
@@ -183,7 +174,6 @@ impl HakoDb {
     pub fn from_db(db: Arc<hakodb::Hako>) -> Self {
         let this = Self {
             inner: db,
-            blob_threshold: hakodb::config::HakoConfig::default().value_blob_threshold_bytes,
             channels: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             unique: std::sync::Mutex::new(std::collections::HashMap::new()),
             vector_fields: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -498,9 +488,9 @@ impl HakoDb {
         q: &QueryOptions,
         kind: &str,
     ) -> Result<f64, AppError> {
-        // Emulated/complex filter present (#96/#104): list-reduce
-        // (list() serves those semantics), same values as native.
-        if has_emulated(q) || q.has_complex() {
+        // Complex filter present (#104): list-reduce (list() serves
+        // those semantics), same values as native.
+        if q.has_complex() {
             let nums: Vec<f64> = self
                 .list(collection, q)
                 .await?
@@ -625,15 +615,14 @@ fn map_filter(f: &hakobackend_core::Filter) -> Result<hakodb::query::filter::Fil
         hakobackend_core::FilterOp::NotIn => HO::NotIn,
         hakobackend_core::FilterOp::ArrayAllEq => HO::ArrayAllEq,
         hakobackend_core::FilterOp::Between => HO::Between,
-        // Emulated driver-side (see is_emulated_op) — partition callers
-        // must never route these here; loud 400 is the defensive net.
-        hakobackend_core::FilterOp::IsNull
-        | hakobackend_core::FilterOp::IsNotNull
-        | hakobackend_core::FilterOp::Exists
-        | hakobackend_core::FilterOp::Like
-        | hakobackend_core::FilterOp::EndsWith => {
-            return Err(AppError::BadRequest("operator emulated driver-side".into()));
-        }
+        // Presence + Like/EndsWith: native since hakodb 0.25.7 (#502/#507);
+        // engine semantics match the contract (absent fails, present-null
+        // is a value, Like anchored with %/_ and backslash escapes).
+        hakobackend_core::FilterOp::IsNull => HO::IsNull,
+        hakobackend_core::FilterOp::IsNotNull => HO::IsNotNull,
+        hakobackend_core::FilterOp::Exists => HO::Exists,
+        hakobackend_core::FilterOp::Like => HO::Like,
+        hakobackend_core::FilterOp::EndsWith => HO::EndsWith,
     };
     Ok(hakodb::query::filter::Filter {
         field: f.field.clone(),
@@ -649,19 +638,6 @@ fn has_cursor(q: &QueryOptions) -> bool {
         || q.start_after.is_some()
         || q.end_at.is_some()
         || q.end_before.is_some()
-}
-
-/// Ops the contract activates ahead of the pinned engine (#96): hakodb
-/// 0.25.6's `Operator` lacks IsNull/IsNotNull/Exists/Like/EndsWith (they
-/// exist on engine main, unreleased). The adapter emulates exactly those
-/// driver-side via conformance semantics; everything else stays native.
-fn is_emulated_op(op: hakobackend_core::FilterOp) -> bool {
-    use hakobackend_core::FilterOp::*;
-    matches!(op, IsNull | IsNotNull | Exists | Like | EndsWith)
-}
-
-fn has_emulated(q: &QueryOptions) -> bool {
-    q.filters.iter().any(|f| is_emulated_op(f.op))
 }
 
 #[async_trait::async_trait]
@@ -763,13 +739,14 @@ impl Database for HakoDb {
         // direction): no limit pushdown there, then apply cursor+offset+limit
         // exactly as before.
         let cursor = has_cursor(q);
-        // Driver-side shapes (#96/#104): emulated ops, not-groups, and
-        // empty elemMatch clauses (fail-closed, never vacuous) run as
-        // native-subset query + conformance post-filter (full options
-        // predicate) + sort_and_limit — identical results, scan cost.
-        if has_emulated(q) || !q.not_groups.is_empty() || q.elem_match.iter().any(|em| em.filters.is_empty()) {
+        // Driver-side shapes (#104): not-groups and empty elemMatch
+        // clauses (fail-closed, never vacuous) run as native query +
+        // conformance post-filter (full options predicate) +
+        // sort_and_limit — identical results, scan cost. (Presence /
+        // Like / EndsWith filters are native since hakodb 0.25.7.)
+        if !q.not_groups.is_empty() || q.elem_match.iter().any(|em| em.filters.is_empty()) {
             let mut query = hakodb::query::query::Query::new(collection);
-            for f in q.filters.iter().filter(|f| !is_emulated_op(f.op)) {
+            for f in &q.filters {
                 let hf = map_filter(f)?;
                 query = query.where_filter(&hf.field, hf.op, hf.value);
             }
@@ -1123,7 +1100,7 @@ impl Database for HakoDb {
     ) -> Result<Vec<hakobackend_core::GroupAggRow>, AppError> {
         use hakobackend_core::AggOp;
         let count_only = ops.len() == 1 && matches!(ops[0], AggOp::Count);
-        let native_ok = count_only && !has_cursor(q) && !has_emulated(q) && !q.has_complex() && q.filters.is_empty();
+        let native_ok = count_only && !has_cursor(q) && !q.has_complex() && q.filters.is_empty();
         if native_ok {
             let db = self.inner.clone();
             let (c, gf) = (collection.to_string(), group_field.to_string());
@@ -1160,7 +1137,7 @@ impl Database for HakoDb {
         // unfiltered, O(index) eq-filtered, sweep otherwise — no per-doc
         // decode/convert/transfer). Cursor shapes keep the legacy path:
         // native aggregation ignores cursor bounds, the contract counts them.
-        if has_cursor(q) || has_emulated(q) || q.has_complex() {
+        if has_cursor(q) || q.has_complex() {
             return Ok(self.list(collection, q).await?.len() as u64);
         }
         let mut query = hakodb::query::query::Query::new(collection);
@@ -1199,16 +1176,9 @@ impl Database for HakoDb {
     }
 
     async fn effective_config(&self) -> Result<serde_json::Value, AppError> {
-        let mut v = self.inner.effective_config();
-        // Engine omits the blob threshold; report the resolved open-time
-        // value so operators can verify a [engine] override took effect.
-        if let Some(o) = v.as_object_mut() {
-            o.insert(
-                "value_blob_threshold_bytes".to_string(),
-                serde_json::json!(self.blob_threshold),
-            );
-        }
-        Ok(v)
+        // Engine reports the full resolved config incl.
+        // value_blob_threshold_bytes since 0.25.7 (#585) — pure passthrough.
+        Ok(self.inner.effective_config())
     }
 
     async fn indexes_ready(&self) -> Result<bool, AppError> {
@@ -1295,9 +1265,7 @@ impl Database for HakoDb {
         filters: &[hakobackend_core::Filter],
         patch: &serde_json::Value,
     ) -> Result<u64, AppError> {
-        if has_emulated(&QueryOptions { filters: filters.to_vec(), ..Default::default() })
-            || !self.eq_in_fields_indexed(collection, filters)
-        {
+        if !self.eq_in_fields_indexed(collection, filters) {
             return hakobackend_core::conformance::patch_where_reduce(self, collection, filters, patch).await;
         }
         let obj = patch
@@ -1325,9 +1293,7 @@ impl Database for HakoDb {
         collection: &str,
         filters: &[hakobackend_core::Filter],
     ) -> Result<u64, AppError> {
-        if has_emulated(&QueryOptions { filters: filters.to_vec(), ..Default::default() })
-            || !self.eq_in_fields_indexed(collection, filters)
-        {
+        if !self.eq_in_fields_indexed(collection, filters) {
             return hakobackend_core::conformance::delete_where_reduce(self, collection, filters).await;
         }
         let mut query = hakodb::query::query::Query::new(collection);
@@ -1643,9 +1609,9 @@ impl Database for HakoDb {
         filters: &QueryOptions,
         max_distance: Option<f64>,
     ) -> Result<Vec<hakobackend_core::ScoredDoc>, AppError> {
-        // Emulated/complex admission (#96/#104): over-fetch unfiltered
-        // native hits (contract k cap), post-filter, truncate.
-        if has_emulated(filters) || filters.has_complex() {
+        // Complex admission (#104): over-fetch unfiltered native hits
+        // (contract k cap), post-filter, truncate.
+        if filters.has_complex() {
             let rows = self
                 .vector_search(collection, field, query, hakobackend_core::MAX_VECTOR_K, _metric)
                 .await?;
@@ -1740,8 +1706,8 @@ impl Database for HakoDb {
     }
 
     async fn engine_explain(&self, collection: &str, q: &QueryOptions) -> Result<serde_json::Value, AppError> {
-        if has_emulated(q) || q.has_complex() {
-            return Err(AppError::BadRequest("explain does not support emulated/complex shapes on the hako driver".into()));
+        if q.has_complex() {
+            return Err(AppError::BadRequest("explain does not support complex shapes on the hako driver".into()));
         }
         let mut query = hakodb::query::query::Query::new(collection);
         for f in &q.filters {
@@ -1822,9 +1788,9 @@ impl Database for HakoDb {
         rrf_k: usize,
         filters: &QueryOptions,
     ) -> Result<Vec<hakobackend_core::HybridDoc>, AppError> {
-        // Emulated/complex admission (#96/#104): same over-fetch +
-        // post-filter shape as the vector lane.
-        if has_emulated(filters) || filters.has_complex() {
+        // Complex admission (#104): same over-fetch + post-filter
+        // shape as the vector lane.
+        if filters.has_complex() {
             let rows = self
                 .hybrid_search(collection, text_field, text_query, vec_field, query, hakobackend_core::MAX_VECTOR_K, rrf_k)
                 .await?;
@@ -3169,10 +3135,14 @@ mod tests {
         assert_eq!(report["collection"], serde_json::json!("pts"));
         assert!(report["scan"].as_str().is_some_and(|s| !s.is_empty()), "scan: {report}");
         assert_eq!(report["collection_rows"], serde_json::json!(3));
-        // Emulated shapes reject loudly instead of explaining a lie.
+        // Presence shapes explain natively since hakodb 0.25.7 (IsNull is a
+        // real engine operator now, #502 — previously emulated driver-side
+        // and explain rejected it loudly instead of explaining a lie).
         let mut q2 = QueryOptions::default();
         q2.filters.push(Filter { field: "n".into(), op: FilterOp::IsNull, value: serde_json::json!(null) });
-        assert!(matches!(db.engine_explain("pts", &q2).await, Err(AppError::BadRequest(_))));
+        let report2 = db.engine_explain("pts", &q2).await.unwrap();
+        assert_eq!(report2["collection"], serde_json::json!("pts"));
+        assert!(report2["scan"].as_str().is_some_and(|s| !s.is_empty()), "scan: {report2}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
