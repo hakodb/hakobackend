@@ -745,7 +745,10 @@ impl Database for HakoDb {
         // decode; conformance belt excludes every row) run as native
         // query + conformance post-filter + sort_and_limit. Non-empty
         // not-groups translate natively below (three-valued fused lane).
-        if q.not_groups.iter().any(|g| g.is_empty()) || q.elem_match.iter().any(|em| em.filters.is_empty()) {
+        if q.not_groups.iter().any(|g| g.is_empty())
+            || q.not_or_groups.iter().any(|g| g.is_empty())
+            || q.elem_match.iter().any(|em| em.filters.is_empty())
+        {
             let mut query = hakodb::query::query::Query::new(collection);
             for f in &q.filters {
                 let hf = map_filter(f)?;
@@ -784,6 +787,13 @@ impl Database for HakoDb {
                 subs.push(map_filter(f)?);
             }
             query = query.where_not(subs);
+        }
+        for group in &q.not_or_groups {
+            let mut subs = Vec::with_capacity(group.len());
+            for f in group {
+                subs.push(map_filter(f)?);
+            }
+            query = query.where_not_any(subs);
         }
         for em in &q.elem_match {
             if em.filters.is_empty() {
@@ -1108,7 +1118,18 @@ impl Database for HakoDb {
     ) -> Result<Vec<hakobackend_core::GroupAggRow>, AppError> {
         use hakobackend_core::AggOp;
         let count_only = ops.len() == 1 && matches!(ops[0], AggOp::Count);
-        let native_ok = count_only && !has_cursor(q) && !q.has_complex() && q.filters.is_empty();
+        let native_ok = count_only
+            && !has_cursor(q)
+            && !q.has_complex()
+            && q.filters.is_empty()
+            && self
+                .list_indexes(collection)
+                .await
+                .map(|idxs| {
+                    idxs.iter()
+                        .any(|i| i.kind == hakobackend_core::IndexKind::Simple && i.fields == [group_field.to_string()])
+                })
+                .unwrap_or(false);
         if native_ok {
             let db = self.inner.clone();
             let (c, gf) = (collection.to_string(), group_field.to_string());
@@ -1131,9 +1152,10 @@ impl Database for HakoDb {
                         })
                         .collect());
                 }
-                // No secondary index on the group field (stage-1 shape
-                // requirement): fall through to the exact reduce below.
-                Err(_) => {}
+                // Stage-1 shape requirement was pre-checked above, so a
+                // native failure here is a real error — never swallow it
+                // into the reduce (masking internal faults as wrong rows).
+                Err(e) => return Err(AppError::Internal(e.to_string())),
             }
         }
         let docs = self.list(collection, q).await?;
@@ -2868,6 +2890,13 @@ mod tests {
         let mut q = QueryOptions::default();
         q.not_groups = vec![vec![f("age", FilterOp::Exists, serde_json::json!(null))]];
         assert_eq!(sorted_ids(&db, &q).await, vec!["b"], "NOT EXISTS passes only the absent-age doc");
+        // OR-NOT (#139): group holds when ANY member holds (three-valued).
+        let mut q = QueryOptions::default();
+        q.not_or_groups = vec![vec![
+            f("age", FilterOp::Gte, serde_json::json!(20)),
+            f("name", FilterOp::Eq, serde_json::json!("beta")),
+        ]];
+        assert_eq!(sorted_ids(&db, &q).await, vec!["c"], "OR-NOT: a(age) out, b(name) out, c passes");
         let mut q = QueryOptions::default();
         q.filters = vec![f("age", FilterOp::IsNull, serde_json::json!(null))];
         assert_eq!(sorted_ids(&db, &q).await, vec!["c"], "native IsNull");
