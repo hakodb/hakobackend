@@ -205,27 +205,20 @@ impl<D: Database + Send + Sync> Database for TtlDb<D> {
         Ok(total - exp_sum)
     }
     async fn avg(&self, collection: &str, field: &str, q: &QueryOptions) -> Result<f64, AppError> {
-        if !self.inner.capabilities().supports_native_aggregation {
-            let nums: Vec<f64> = self
-                .list(collection, q)
-                .await?
-                .iter()
-                .filter_map(|d| d.data.get(field).and_then(agg_number))
-                .collect();
-            return Ok(if nums.is_empty() {
-                0.0
-            } else {
-                nums.iter().sum::<f64>() / nums.len() as f64
-            });
-        }
-        let n_total = self.inner.count(collection, &unpaged(q)).await?;
-        let sum_total = self.inner.sum(collection, field, &unpaged(q)).await?;
-        let (exp_sum, n_exp) = self.expired_stats(collection, field, q).await?;
-        let denom = n_total.saturating_sub(n_exp);
-        Ok(if denom == 0 {
+        // Denominator must be the LIVE NUMERIC count: the old native
+        // shortcut subtracted expired DOC count from total doc count,
+        // skewing averages whenever non-numeric docs matched. Go through
+        // the expiry-filtered list (exact by construction).
+        let nums: Vec<f64> = self
+            .list(collection, q)
+            .await?
+            .iter()
+            .filter_map(|d| d.data.get(field).and_then(agg_number))
+            .collect();
+        Ok(if nums.is_empty() {
             0.0
         } else {
-            (sum_total - exp_sum) / denom as f64
+            nums.iter().sum::<f64>() / nums.len() as f64
         })
     }
     async fn subscribe(

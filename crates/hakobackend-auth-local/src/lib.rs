@@ -236,6 +236,13 @@ impl LocalAuth {
         profile: HashMap<String, serde_json::Value>,
     ) -> Result<Doc, AppError> {
         let id = id.or(email.clone()).filter(|s| !s.is_empty()).ok_or_else(|| AppError::BadRequest("id/email required".into()))?;
+        // Namespace separator is reserved for provider-qualified uids
+        // (`github:7`): accepting it at self-registration lets an attacker
+        // squat an external identity (and any admin_uids entry for it)
+        // before the victim's first external login.
+        if id.contains(':') || id.chars().any(|c| c.is_whitespace() || c.is_control()) || !hakobackend_core::valid_doc_id(&id) {
+            return Err(AppError::BadRequest("id contains illegal characters".into()));
+        }
         if password.len() < self.cfg.password_min_length {
             return Err(AppError::BadRequest(
                 format!("password must be at least {} characters", self.cfg.password_min_length).into(),
@@ -857,6 +864,21 @@ mod tests {
         assert!(doc.data.get("role").is_none(), "self-minted claim field stored");
         let (ctx, _) = a.login("svc", "rahasia123", None).await.unwrap();
         assert!(ctx.extra.get("role").is_none(), "self-minted claim reachable");
+    }
+
+    #[tokio::test]
+    async fn register_rejects_namespaced_ids() {
+        // Provider-qualified ids must not be squattable via local
+        // self-registration (github:7-style identity takeover).
+        let db: Arc<dyn Database> = Arc::new(FakeDb::new());
+        let a = local(db);
+        for bad in ["github:421337", "firebase:abc", "oidc:xyz", "a/b", "has space"] {
+            assert!(
+                a.register(Some(bad.into()), None, "rahasia123", HashMap::new()).await.is_err(),
+                "{bad} must be rejected"
+            );
+        }
+        a.register(Some("budi".into()), None, "rahasia123", HashMap::new()).await.unwrap();
     }
 
     #[tokio::test]

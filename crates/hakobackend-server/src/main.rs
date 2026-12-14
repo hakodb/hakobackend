@@ -557,9 +557,12 @@ impl PolicyHot {
                 Self::open_dev()
             }
             Some(p) => {
+                // Fail-closed boot: a configured policy file that cannot
+                // load must never degrade to open policy. (The None arm
+                // above is the explicit dev-open mode; a configured path
+                // is an operator safety contract.)
                 let file = PolicyFile::load(&p).unwrap_or_else(|e| {
-                    eprintln!("[ub] WARN: {e}; using open policy temporarily");
-                    PolicyFile::open()
+                    panic!("[ub] FATAL: policy file {p} failed to load: {e}; refusing to boot fail-open (fix the file or remove policy_file for explicit dev-open mode)");
                 });
                 let m = mtime(&p);
                 Self {
@@ -609,11 +612,16 @@ impl PolicyHot {
         *self.path.write().unwrap() = path.clone();
         match path {
             Some(p) => {
-                let file = PolicyFile::load(&p).unwrap_or_else(|e| {
-                    eprintln!("[ub] WARN: {e}; using open policy temporarily");
-                    PolicyFile::open()
-                });
-                *self.cached.write().await = (mtime(&p), Arc::new(file));
+                match PolicyFile::load(&p) {
+                    Ok(file) => {
+                        *self.cached.write().await = (mtime(&p), Arc::new(file));
+                    }
+                    Err(e) => {
+                        // Keep the current (DB-owned) policy rather than
+                        // falling open while the file is broken.
+                        eprintln!("[ub] WARN: policy file {p} failed to load ({e}); keeping current policy");
+                    }
+                }
             }
             None => {
                 eprintln!("[ub] WARN: DB policy removed and no policy file configured — all endpoints OPEN (dev mode)");
@@ -4415,6 +4423,16 @@ fn op_method(op_type: &str, existed: bool, is_tx: bool) -> Method {
                 Method::Create
             }
         }
+        "add" | "create" => {
+            // Existence-mapped in BOTH modes: add/create on an existing
+            // doc merges as an update and must be gated as one (the old
+            // batch-mode Create mapping let add dodged Update denies).
+            if existed {
+                Method::Update
+            } else {
+                Method::Create
+            }
+        }
         _ if is_tx => {
             if existed {
                 Method::Update
@@ -5242,13 +5260,31 @@ async fn patch_where_handler(
         Ok(docs) => docs,
         Err(e) => return driver_err(e),
     };
+    // Strip claim-bound fields from the patch itself (same discipline
+    // as single-doc writes), then gate every matched doc on the merged
+    // result — bulk patch must not bypass fields: rules.
+    let mut patch = body.patch.clone();
+    if let Some(obj) = patch.as_object_mut() {
+        for f in hot.policy.strip_fields(&pol, Method::Update) {
+            obj.remove(&f);
+        }
+    }
     for d in &matched {
         if !hot.policy.allow(auth.as_ref(), &pol, Method::Update, Some(d)) {
             return forbidden();
         }
+        let mut merged = d.data.clone();
+        if let Some(pobj) = patch.as_object() {
+            for (k, v) in pobj {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+        if !hot.policy.allow_fields(auth.as_ref(), &pol, Method::Update, &merged) {
+            return forbidden();
+        }
     }
     let matched_n = matched.len() as u64;
-    match dbh.patch_where(&stored, &body.options.filters, &body.patch).await {
+    match dbh.patch_where(&stored, &body.options.filters, &patch).await {
         Ok(n) => Json(serde_json::json!({ "matched": matched_n, "applied": n })).into_response(),
         Err(e) => driver_err(e),
     }
@@ -9308,6 +9344,9 @@ mod tests {
         assert_eq!(op_method("set", false, false), Create);
         assert_eq!(op_method("set", true, false), Update);
         assert_eq!(op_method("add", false, false), Create);
+        assert_eq!(op_method("add", true, false), Update);
+        assert_eq!(op_method("create", true, false), Update);
+        assert_eq!(op_method("create", false, false), Create);
         assert_eq!(op_method("bogus", true, true), Update);
         assert_eq!(op_method("bogus", false, true), Create);
         assert_eq!(op_method("bogus", true, false), Create);

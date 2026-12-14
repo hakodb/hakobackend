@@ -653,7 +653,9 @@ impl Database for MysqlDb {
         // but behind a hard cap: above MAX_RAM_SCAN_DOCS the scan rejects
         // loudly instead of fetch-all-ing an unbounded collection.
         if q.has_complex() || q.has_composite_cursor() || q.has_match() {
-            if q.has_match() {
+            // Cap every RAM-lane trigger (#120 match + complex/cursor):
+            // fetch-all without a bound is a client-triggerable OOM.
+            {
                 let total = self.count(collection, &QueryOptions::default()).await?;
                 hakobackend_core::check_ram_scan_cap(total)?;
             }
@@ -799,6 +801,9 @@ impl Database for MysqlDb {
         if q.has_match() {
             let total = self.count(collection, &QueryOptions::default()).await?;
             hakobackend_core::check_ram_scan_cap(total)?;
+            return Ok(self.list(collection, q).await?.len() as u64);
+        }
+        if q.has_complex() || q.has_composite_cursor() {
             return Ok(self.list(collection, q).await?.len() as u64);
         }
         let table = hakobackend_core::flat_table_name(collection);

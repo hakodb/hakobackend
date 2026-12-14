@@ -307,6 +307,28 @@ impl hakobackend_core::Database for ClusterDb {
         self.writer().count(collection, q).await
     }
 
+    // Exact aggregates route to the writer like count (trait defaults
+    // would list-reduce over a random member and lag behind writes).
+    async fn sum(&self, collection: &str, field: &str, q: &QueryOptions) -> Result<f64, AppError> {
+        self.writer().sum(collection, field, q).await
+    }
+
+    async fn avg(&self, collection: &str, field: &str, q: &QueryOptions) -> Result<f64, AppError> {
+        self.writer().avg(collection, field, q).await
+    }
+
+    async fn min(&self, collection: &str, field: &str, q: &QueryOptions) -> Result<f64, AppError> {
+        self.writer().min(collection, field, q).await
+    }
+
+    async fn max(&self, collection: &str, field: &str, q: &QueryOptions) -> Result<f64, AppError> {
+        self.writer().max(collection, field, q).await
+    }
+
+    async fn delete_force(&self, collection: &str, id: &str) -> Result<Option<Doc>, AppError> {
+        self.writer().delete_force(collection, id).await
+    }
+
     async fn subscribe(
         &self,
         collection: &str,

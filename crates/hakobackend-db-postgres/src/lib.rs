@@ -69,7 +69,9 @@ fn qi(name: &str) -> String {
 
 /// JSON access: "a.b" → `(data#>'{a,b}')` (jsonb comparison, type-strict).
 fn jpath(field: &str) -> String {
-    let segs: Vec<String> = field.split('.').map(|s| format!("\"{}\"", s.replace('"', "\"\""))).collect();
+    // Single quotes MUST double: the path sits inside a SQL string
+    // literal ('{...}') — an unescaped ' in a field name breaks out.
+    let segs: Vec<String> = field.split('.').map(|s| format!("\"{}\"", s.replace('\'', "''").replace('"', "\"\""))).collect();
     format!("(data#>'{{{}}}')", segs.join(","))
 }
 
@@ -585,7 +587,9 @@ impl Database for PgDb {
         // but behind a hard cap: above MAX_RAM_SCAN_DOCS the scan rejects
         // loudly instead of fetch-all-ing an unbounded collection.
         if q.has_complex() || q.has_composite_cursor() || q.has_match() {
-            if q.has_match() {
+            // Cap every RAM-lane trigger (#120 match + complex/cursor):
+            // fetch-all without a bound is a client-triggerable OOM.
+            {
                 let total = self.count(collection, &QueryOptions::default()).await?;
                 hakobackend_core::check_ram_scan_cap(total)?;
             }
@@ -739,6 +743,9 @@ impl Database for PgDb {
         if q.has_match() {
             let total = self.count(collection, &QueryOptions::default()).await?;
             hakobackend_core::check_ram_scan_cap(total)?;
+            return Ok(self.list(collection, q).await?.len() as u64);
+        }
+        if q.has_complex() || q.has_composite_cursor() {
             return Ok(self.list(collection, q).await?.len() as u64);
         }
         let table = hakobackend_core::flat_table_name(collection);
@@ -961,7 +968,7 @@ mod tests {
         assert!(s.contains("jsonb_typeof") && s.contains("#>>") && s.contains("LIKE '%' || ($1 #>> '{}') || '%' ESCAPE '\\'"));
         assert_eq!(p, vec![serde_json::json!("a\\%b")]);
         let (s, _) = frag(&filter("title", FilterOp::StartsWith, serde_json::json!("He")));
-        assert!(s.contains("LIKE $1 || '%'"));
+        assert!(s.contains("LIKE ($1 #>> '{}') || '%'"));
         let (s, _) = frag(&filter("n", FilterOp::NotIn, serde_json::json!([1, 2])));
         assert!(s.contains("AND") && s.contains("<>") && !s.contains("IS NULL"));
         let (s, _) = frag(&filter("tags", FilterOp::ArrayAllEq, serde_json::json!("x")));

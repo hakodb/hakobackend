@@ -1360,22 +1360,42 @@ impl Database for HakoDb {
             })
             .await
             .map_err(|e| AppError::Internal(e.to_string()))??;
-            let mut doc = hakodb::document::hako_doc::HakoDoc::default();
-            doc.insert(
-                "fields",
-                hakodb::document::value::Value::Array(vec![hakodb::document::value::Value::String(
-                    field.clone().into(),
-                )]),
-            );
             let db = self.inner.clone();
             let c = collection.to_string();
-            tokio::task::spawn_blocking(move || {
+            let f3 = field.clone();
+            let merged = tokio::task::spawn_blocking(move || {
+                // Merge with any existing registry entry: a second unique
+                // field must not destroy the first one's enforcement.
+                let mut fields: Vec<String> = Vec::new();
+                if let Ok(Some(existing)) = db.get(SCHEMA_COLLECTION, &format!("uniq:{c}")) {
+                    if let Some(hakodb::document::value::Value::Array(items)) = existing.get("fields") {
+                        for it in items {
+                            if let hakodb::document::value::Value::String(s) = it {
+                                fields.push(s.to_string());
+                            }
+                        }
+                    }
+                }
+                if !fields.iter().any(|f| f == &f3) {
+                    fields.push(f3.clone());
+                }
+                let mut doc = hakodb::document::hako_doc::HakoDoc::default();
+                doc.insert(
+                    "fields",
+                    hakodb::document::value::Value::Array(
+                        fields
+                            .iter()
+                            .map(|s| hakodb::document::value::Value::String(s.clone().into()))
+                            .collect(),
+                    ),
+                );
                 db.put(SCHEMA_COLLECTION, &format!("uniq:{c}"), &doc)
-                    .map_err(|e| AppError::Internal(e.to_string()))
+                    .map_err(|e| AppError::Internal(e.to_string()))?;
+                Ok::<Vec<String>, AppError>(fields)
             })
             .await
             .map_err(|e| AppError::Internal(e.to_string()))??;
-            self.unique.lock().unwrap().insert(collection.to_string(), vec![field.clone()]);
+            self.unique.lock().unwrap().insert(collection.to_string(), merged);
             let logical = spec.name.clone().unwrap_or(field.clone());
             return Ok(hakobackend_core::IndexInfo {
                 name: logical,
@@ -2271,7 +2291,14 @@ impl Database for HakoDb {
                     }
                 }
             }
-            tx.commit(&db).map_err(|e| AppError::Internal(e.to_string()))?;
+            tx.commit(&db).map_err(|e| {
+                let m = e.to_string();
+                if m.contains("transaction conflict") {
+                    AppError::Conflict(m)
+                } else {
+                    AppError::Internal(m)
+                }
+            })?;
             Ok(out)
         })
         .await
@@ -3267,6 +3294,16 @@ mod tests {
         }
         db.set("t", "live1", doc("live1", j!(10), None), false).await.unwrap();
         db.set("t", "live2", doc("live2", j!(20), None), false).await.unwrap();
+        // Non-numeric live doc: avg denominator must stay 8 (numeric live
+        // count), not 9 (all live docs) — the pre-fix native shortcut divided by doc count.
+        db.set(
+            "t",
+            "nonnum",
+            hakobackend_core::Doc { id: "nonnum".into(), data: Default::default() },
+            false,
+        )
+        .await
+        .unwrap();
         db.set("t", "future", doc("future", j!(30), Some(j!(now + 3_600_000_000))), false).await.unwrap();
         db.set("t", "dead", doc("dead", j!(100), Some(j!(now - 1_000_000))), false).await.unwrap();
         db.set("t", "zero", doc("zero", j!(1000), Some(j!(0))), false).await.unwrap();
@@ -3275,8 +3312,8 @@ mod tests {
         db.set("t", "str", doc("str", j!(1000), Some(j!("tomorrow"))), false).await.unwrap();
         db.set("t", "bool", doc("bool", j!(1000), Some(j!(true))), false).await.unwrap();
         let q0 = QueryOptions::default();
-        // 9 docs, 1 truly expired → 8 live; n sums 10+20+30+1000*5 = 5060.
-        assert_eq!(db.count("t", &q0).await.unwrap(), 8);
+        // 10 docs, 1 truly expired → 9 live (8 numeric); n sums 10+20+30+1000*5 = 5060.
+        assert_eq!(db.count("t", &q0).await.unwrap(), 9);
         assert_eq!(db.sum("t", "n", &q0).await.unwrap(), 5060.0);
         let avg = db.avg("t", "n", &q0).await.unwrap();
         assert!((avg - 5060.0 / 8.0).abs() < 1e-9, "avg {avg}");
