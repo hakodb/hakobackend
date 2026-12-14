@@ -2145,9 +2145,38 @@ pub mod conformance {
         }
     }
 
-    /// Full-options predicate (#104): main filters AND (any or-group
-    /// filter matches) AND (no not-group fully matches) AND (every
-    /// elemMatch clause has a matching element). Empty elemMatch
+    /// Three-valued state of one NOT-group member (#135, engine #503):
+    /// `Some(true)` holds, `Some(false)` definitely false, `None` =
+    /// UNKNOWN — a value predicate over an absent field. Presence
+    /// predicates (`Exists`/`IsNull`/`IsNotNull`) are decided even when
+    /// the field is absent.
+    fn not_filter_state(doc: &Doc, f: &Filter) -> Option<bool> {
+        match f.op {
+            FilterOp::Exists | FilterOp::IsNull | FilterOp::IsNotNull => Some(filter_matches(doc, f)),
+            _ => nested(&doc.data, &f.field).map(|_| filter_matches(doc, f)),
+        }
+    }
+
+    /// AND-group state under three-valued logic: one FALSE decides the
+    /// group false; otherwise any UNKNOWN makes it UNKNOWN; all TRUE
+    /// (including the vacuous empty group — the belt the engine worker
+    /// also applies) holds.
+    fn not_group_state(doc: &Doc, g: &[Filter]) -> Option<bool> {
+        let mut unknown = false;
+        for f in g {
+            match not_filter_state(doc, f) {
+                Some(false) => return Some(false),
+                None => unknown = true,
+                Some(true) => {}
+            }
+        }
+        if unknown { None } else { Some(true) }
+    }
+
+    /// Full-options predicate (#104, #135): main filters AND (any
+    /// or-group filter matches) AND (every not-group is FALSE under
+    /// three-valued evaluation — an UNKNOWN group rejects the row) AND
+    /// (every elemMatch clause has a matching element). Empty elemMatch
     /// sub-filters fail closed (engine refuses the clause at plan time).
     pub fn doc_matches_options(doc: &Doc, q: &QueryOptions) -> bool {
         if !doc_matches(doc, &q.filters) {
@@ -2158,7 +2187,7 @@ pub mod conformance {
         {
             return false;
         }
-        if q.not_groups.iter().any(|g| g.iter().all(|f| filter_matches(doc, f))) {
+        if q.not_groups.iter().any(|g| not_group_state(doc, g) != Some(false)) {
             return false;
         }
         for em in &q.elem_match {
@@ -2646,6 +2675,34 @@ pub mod conformance {
             assert_eq!(cnt(&|q: &mut QueryOptions| q.elem_match = vec![ElemMatch { field: "tags".into(), filters: vec![gt("qty", 4)] }]).await, 1);
             assert_eq!(cnt(&|q: &mut QueryOptions| q.elem_match = vec![ElemMatch { field: "tags".into(), filters: vec![eq("sku", "x1"), gt("qty", 4)] }]).await, 0);
             assert_eq!(cnt(&|q: &mut QueryOptions| q.elem_match = vec![ElemMatch { field: "tags".into(), filters: vec![] }]).await, 0);
+            // 5g-ii (#135): NOT groups are three-valued — a value
+            // predicate over an absent field is UNKNOWN and rejects the
+            // row; presence predicates are decided (NOT EXISTS passes
+            // absent docs); present-null compares as a value.
+            {
+                let gc2 = format!("{coll}_q135");
+                for doc in [
+                    serde_json::json!({"name": "x", "age": 30}),
+                    serde_json::json!({"name": "y"}),
+                    serde_json::json!({"name": "z", "age": null}),
+                ] {
+                    db.insert(&gc2, mk(doc)).await.unwrap();
+                }
+                let cnt2 = |build: &dyn Fn(&mut QueryOptions)| {
+                    let gc2 = gc2.clone();
+                    let mut q = QueryOptions::default();
+                    build(&mut q);
+                    async move { db.list(&gc2, &q).await.unwrap().len() }
+                };
+                let gte = |field: &str, v: i64| Filter { field: field.into(), op: FilterOp::Gte, value: serde_json::json!(v) };
+                let ex = |field: &str| Filter { field: field.into(), op: FilterOp::Exists, value: serde_json::json!(null) };
+                // x: group holds -> out. y: absent -> UNKNOWN -> out. z: null >= 20 false -> group false -> in.
+                assert_eq!(cnt2(&|q: &mut QueryOptions| q.not_groups = vec![vec![gte("age", 20)]]).await, 1);
+                // NOT EXISTS: only the absent-age doc passes.
+                assert_eq!(cnt2(&|q: &mut QueryOptions| q.not_groups = vec![vec![ex("age")]]).await, 1);
+                // Empty NOT group: vacuously TRUE group -> nothing passes.
+                assert_eq!(cnt2(&|q: &mut QueryOptions| q.not_groups = vec![vec![]]).await, 0);
+            }
             // Composite cursor: order (age asc, name asc) -> c(10), b(20), a(30).
             let names = |build: &dyn Fn(&mut QueryOptions)| {
                 let gc = gc.clone();

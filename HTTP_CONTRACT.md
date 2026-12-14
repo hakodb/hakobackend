@@ -175,8 +175,11 @@ rewrite preserves `createdAt` and refreshes `updatedAt` (ISO-8601 UTC).
 
 ## 5. Universal query (`?options=` JSON)
 `filters[]` (`field`, `op`, `value`), `or_groups[]`/`not_groups[]`
-(groups of filters: or = any filter in any group matches; not = no group
-fully matches), `elem_match[]` (`{field, filters}` — some array element
+(groups of filters: or = any filter in any group matches; not = every
+group is FALSE under three-valued evaluation — a value predicate over
+an absent field is UNKNOWN and rejects the row, presence predicates
+are decided on absent fields; an empty not-group excludes every row),
+`elem_match[]` (`{field, filters}` — some array element
 matches all sub-filters; `""` sub-field = the element itself), `fields[]`,
 `orderBy[]`, `limit`, `offset` (new, HakoDB-style),
 `startAt/startAfter/endAt/endBefore` (array bounds = composite tuple
@@ -193,14 +196,17 @@ case-insensitive), `match-prefix`, `contains` / `starts-with`
 the hako driver serves them natively (FTS index accelerates `match`).
 **Absent-field rule (#85, engine 0.25 unified-match):** a missing field
 fails *every* value operator — `Ne`/`NotIn` included (previously true);
-a present `null` is a value and compares normally.
+a present `null` is a value and compares normally. Inside `not_groups`
+the same rule makes a value predicate over an absent field UNKNOWN,
+which rejects the row (#135 adopted the engine's three-valued NOT;
+presence predicates inside NOT-groups are decided on absent fields).
 The remaining 0.25.x ops are contract as of #96: `between` (inclusive
 `[lo, hi]`), `is-null`/`is-not-null`/`exists` (presence ops; absent is
-never null), `like` (anchored SQL pattern), `ends-with`. The pinned
-engine (0.25.6) lacks the presence/like/ends operators natively, so the
-hako driver emulates exactly those five driver-side (identical results,
-scan-class cost); they move to the native lane when the engine releases
-them. Reference semantics:
+never null), `like` (anchored SQL pattern), `ends-with`. Since hakodb
+0.25.7 the presence/like/ends operators are native in the engine
+(#502/#507) and the hako driver serves them on the native lane (the
+pre-0.25.7 driver-side emulation was retired in the 0.25.7 bump,
+PR #133). Reference semantics:
 `hakobackend_core::conformance::{doc_matches, sort_and_limit, matches_cursor}` —
 native drivers translate, the rest emulate with the same helpers
 (identical results).
