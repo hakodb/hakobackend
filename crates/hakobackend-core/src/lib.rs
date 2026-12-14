@@ -1913,7 +1913,21 @@ pub mod conformance {
     }
 
     fn filter_matches(doc: &Doc, f: &Filter) -> bool {
-        let v = nested(&doc.data, &f.field);
+        // `id` predicates match the doc id when no literal "id" field is
+        // stored (engine/native lanes always decide id; RAM/belt lanes
+        // must agree or main-filter id silently breaks on complex shapes).
+        let owned_id;
+        let v = match nested(&doc.data, &f.field) {
+            Some(v) => Some(v),
+            None => {
+                if f.field == "id" {
+                    owned_id = serde_json::Value::String(doc.id.clone());
+                    Some(&owned_id)
+                } else {
+                    None
+                }
+            }
+        };
         match f.op {
             FilterOp::Eq => v == Some(&f.value),
             // Absent field fails every value op (#85, engine 0.25 unified-match
@@ -2152,7 +2166,10 @@ pub mod conformance {
     /// the field is absent.
     fn not_filter_state(doc: &Doc, f: &Filter) -> Option<bool> {
         match f.op {
+            // Presence predicates and `id` are decided even when the
+            // stored field is absent (id always exists synthetically).
             FilterOp::Exists | FilterOp::IsNull | FilterOp::IsNotNull => Some(filter_matches(doc, f)),
+            _ if f.field == "id" => Some(filter_matches(doc, f)),
             _ => nested(&doc.data, &f.field).map(|_| filter_matches(doc, f)),
         }
     }

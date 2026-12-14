@@ -119,8 +119,10 @@ fn parse_synchronous(raw: &str) -> sqlx::sqlite::SqliteSynchronous {
 
 /// JSON path: "a.b" → `json_extract(data, '$."a"."b"')`.
 fn jpath(field: &str) -> String {
-    let segs: Vec<String> = field.split('.').map(|s| format!("\"{}\"", s.replace('"', "\"\""))).collect();
-    format!("json_extract(data, '$.{}')", segs.join("."))
+    // Delegates to jpath_str: single-quote doubling is REQUIRED here —
+    // the old inline version escaped only `"` inside a single-quoted SQL
+    // literal, letting a field name containing `'` break out (SQLi).
+    format!("json_extract(data, {})", jpath_str(field))
 }
 
 /// Bare path string for `json_each(data, '<path>')`: segments backslash-
@@ -720,7 +722,9 @@ impl Database for SqliteDb {
         // but behind a hard cap: above MAX_RAM_SCAN_DOCS the scan rejects
         // loudly instead of fetch-all-ing an unbounded collection.
         if q.has_complex() || q.has_composite_cursor() || q.has_match() {
-            if q.has_match() {
+            // Cap every RAM-lane trigger (#120 match + complex/cursor):
+            // fetch-all without a bound is a client-triggerable OOM.
+            {
                 let total = self.count(collection, &QueryOptions::default()).await?;
                 hakobackend_core::check_ram_scan_cap(total)?;
             }
@@ -868,6 +872,9 @@ impl Database for SqliteDb {
         if q.has_match() {
             let total = self.count(collection, &QueryOptions::default()).await?;
             hakobackend_core::check_ram_scan_cap(total)?;
+            return Ok(self.list(collection, q).await?.len() as u64);
+        }
+        if q.has_complex() || q.has_composite_cursor() {
             return Ok(self.list(collection, q).await?.len() as u64);
         }
         let table = hakobackend_core::flat_table_name(collection);

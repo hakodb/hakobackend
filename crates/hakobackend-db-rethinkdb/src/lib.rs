@@ -573,7 +573,7 @@ impl Database for RethinkDb {
         // partial is NOT safe (nothing narrows after a count). All filters
         // pushable (or none) + no cursor + no paging, else the legacy path.
         // Missing tables count 0 (legacy list().len() parity).
-        if has_cursor(q) || q.limit.is_some() || q.offset.is_some() {
+        if has_cursor(q) || q.limit.is_some() || q.offset.is_some() || q.has_complex() || q.has_composite_cursor() {
             return Ok(self.list(collection, q).await?.len() as u64);
         }
         let mut pushed = serde_json::Map::new();
