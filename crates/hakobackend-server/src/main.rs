@@ -10945,6 +10945,7 @@ mod tests {
         let chain = hakobackend_auth_core::AuthChain {
             providers: vec![local.clone() as Arc<dyn hakobackend_core::AuthProvider>],
             mapping: Default::default(),
+            provider_mappings: std::collections::HashMap::new(),
         };
         *st.auth.write().await = Arc::new(chain);
         *st.local.write().await = Some(local);
@@ -11034,6 +11035,7 @@ mod tests {
         let chain = hakobackend_auth_core::AuthChain {
             providers: vec![local.clone() as Arc<dyn hakobackend_core::AuthProvider>],
             mapping: Default::default(),
+            provider_mappings: std::collections::HashMap::new(),
         };
         *st.auth.write().await = Arc::new(chain);
         *st.local.write().await = Some(local);

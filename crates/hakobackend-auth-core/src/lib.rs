@@ -56,6 +56,10 @@ pub struct CustomAuth {
     pub providers: Vec<String>,
     #[serde(default)]
     pub mapping: ClaimMapping,
+    /// Per-provider mapping overrides (#171): `[provider_mappings.<name>]`
+    /// tables merged over the global `mapping` per-field.
+    #[serde(default)]
+    pub provider_mappings: HashMap<String, ClaimMapping>,
     /// DPoP mode for the `local` chain member (off|accept|require).
     /// Typo = load error (fail-closed). Without it: env UB_LOCAL_DPOP.
     pub dpop: Option<String>,
@@ -74,6 +78,7 @@ impl CustomAuth {
 pub struct AuthChain {
     pub providers: Vec<Arc<dyn AuthProvider>>,
     pub mapping: ClaimMapping,
+    pub provider_mappings: HashMap<String, ClaimMapping>,
 }
 
 impl AuthChain {
@@ -94,15 +99,36 @@ impl AuthChain {
         None
     }
 
+    /// Effective mapping for one provider (#171): per-provider fields
+    /// win, absent fields fall back to the global mapping.
+    fn effective_mapping(&self, provider: &str) -> ClaimMapping {
+        match self.provider_mappings.get(provider) {
+            Some(o) => ClaimMapping {
+                uid_field: o.uid_field.clone().or_else(|| self.mapping.uid_field.clone()),
+                email_field: o.email_field.clone().or_else(|| self.mapping.email_field.clone()),
+            },
+            None => self.mapping.clone(),
+        }
+    }
+
     async fn to_context(&self, claims: &Claims) -> AuthContext {
-        let uid = field(&claims.extra, self.mapping.uid_field.as_deref())
+        let mapping = self.effective_mapping(claims.provider);
+        let uid = field(&claims.extra, mapping.uid_field.as_deref())
             .map(|v| ensure_namespaced(claims.provider, &v))
             .unwrap_or_else(|| ensure_namespaced(claims.provider, &claims.uid));
-        let email = field(&claims.extra, self.mapping.email_field.as_deref()).or_else(|| claims.email.clone());
+        let email = field(&claims.extra, mapping.email_field.as_deref()).or_else(|| claims.email.clone());
         // JWT-minted attrs ride through; reserved markers win on collision.
         let mut extra = claims.extra.clone();
         extra.remove("provider");
         extra.remove("email");
+        // IdP boolean email_verified normalizes to the string claim form
+        // local minting emits (#170/#171), so claim rules match uniformly.
+        if let Some(serde_json::Value::Bool(b)) = extra.get("email_verified").cloned() {
+            extra.insert(
+                "email_verified".to_string(),
+                serde_json::Value::String(b.to_string()),
+            );
+        }
         // Provider marker for DPoP enforcement in middleware (not for rules).
         extra.insert("provider".to_string(), serde_json::Value::String(claims.provider.into()));
         if let Some(e) = email {
@@ -154,15 +180,18 @@ pub fn open_chain(
     custom: Option<&CustomAuth>,
     local: Option<Arc<dyn AuthProvider>>,
 ) -> Result<AuthChain, String> {
-    let (names, mapping) = match spec {
-        AuthSpec::Off => return Ok(AuthChain {
-            providers: vec![],
-            mapping: ClaimMapping::default(),
-        }),
-        AuthSpec::Named(names) => (names.clone(), ClaimMapping::default()),
+    let (names, mapping, provider_mappings) = match spec {
+        AuthSpec::Off => {
+            return Ok(AuthChain {
+                providers: vec![],
+                mapping: ClaimMapping::default(),
+                provider_mappings: HashMap::new(),
+            })
+        }
+        AuthSpec::Named(names) => (names.clone(), ClaimMapping::default(), HashMap::new()),
         AuthSpec::File(_) => {
             let c = custom.ok_or("File spec requires loaded CustomAuth")?;
-            (c.providers.clone(), c.mapping.clone())
+            (c.providers.clone(), c.mapping.clone(), c.provider_mappings.clone())
         }
     };
     if names.iter().any(|n| n == "off" || n == "none") || names.is_empty() {
@@ -178,7 +207,11 @@ pub fn open_chain(
             providers.push(open_builtin(n)?);
         }
     }
-    Ok(AuthChain { providers, mapping })
+    Ok(AuthChain {
+        providers,
+        mapping,
+        provider_mappings,
+    })
 }
 
 #[cfg(test)]
@@ -220,6 +253,7 @@ mod tests {
                 Arc::new(Fake { name: "local", expect: "loc-tok", uid: "abc", groups: vec![], fail: false }),
             ],
             mapping: ClaimMapping::default(),
+            provider_mappings: HashMap::new(),
         }
     }
 
@@ -239,6 +273,53 @@ mod tests {
         assert!(c.resolve(&identity(), None, "bukan-token").await.is_none());
     }
 
+    /// Per-provider mapping overrides (#171): provider fields win per-field,
+    /// absent fields fall back to the global mapping; boolean
+    /// email_verified normalizes to the string claim form.
+    #[tokio::test]
+    async fn per_provider_mapping_override_and_verified_normalization() {
+        let mut provider_mappings: HashMap<String, ClaimMapping> = HashMap::new();
+        provider_mappings.insert(
+            "oidc".into(),
+            ClaimMapping { uid_field: Some("sub_id".into()), email_field: Some("mail".into()) },
+        );
+        let c = AuthChain {
+            providers: vec![],
+            mapping: ClaimMapping { uid_field: Some("gid".into()), email_field: None },
+            provider_mappings,
+        };
+        // oidc: per-provider fields win for both uid and email.
+        let claims = Claims {
+            provider: "oidc",
+            uid: "raw-sub".into(),
+            email: None,
+            extra: [
+                ("sub_id".to_string(), json!("x1")),
+                ("mail".to_string(), json!("a@b.c")),
+                ("email_verified".to_string(), json!(true)),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let ctx = c.to_context(&claims).await;
+        assert_eq!(ctx.uid, "oidc:x1");
+        assert_eq!(ctx.extra.get("email"), Some(&json!("a@b.c")));
+        assert_eq!(ctx.extra.get("email_verified"), Some(&json!("true")));
+        // github (no override): global uid_field applies, email falls back to claims.email.
+        let claims = Claims {
+            provider: "github",
+            uid: "raw".into(),
+            email: Some("g@h.i".into()),
+            extra: [("gid".to_string(), json!("42")), ("email_verified".to_string(), json!(false))]
+                .into_iter()
+                .collect(),
+        };
+        let ctx = c.to_context(&claims).await;
+        assert_eq!(ctx.uid, "github:42");
+        assert_eq!(ctx.extra.get("email"), Some(&json!("g@h.i")));
+        assert_eq!(ctx.extra.get("email_verified"), Some(&json!("false")));
+    }
+
     #[tokio::test]
     async fn external_provisioned_local_uid_not_renamespaced() {
         // #119: a local token minted by login_external carries
@@ -254,6 +335,7 @@ mod tests {
                 fail: false,
             })],
             mapping: ClaimMapping::default(),
+            provider_mappings: HashMap::new(),
         };
         let ctx = c.resolve(&identity(), None, "ext-tok").await.unwrap();
         assert_eq!(ctx.uid, "github:7");

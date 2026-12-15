@@ -179,12 +179,15 @@ provider, rebuilt live on reload. Decisions on the known gaps:
   are not uniformly verified; silent linking is an account-takeover
   vector). If linking is ever needed it must be explicit — performed
   while authenticated as the target account — never inferred.
-- **Claim mapping is global and `custom.toml`-only (today).** One
-  `[mapping]` (`uid_field`/`email_field`, string fields of `extra`)
-  applies chain-wide; named built-in chains (`chain:a,b`) use defaults.
-  Built-in providers hardcode their native extraction (firebase/oidc
-  `sub`, github numeric `id`) and do not read the mapping. Per-provider
-  mapping is a deferred P1 aimed at nonstandard OIDC IdPs.
+- **Claim mapping is `custom.toml`-only, now per-provider capable (#171).**
+  The global `[mapping]` (`uid_field`/`email_field`, string fields of
+  `extra`) applies chain-wide; `[provider_mappings.<name>]` tables override
+  it per-field for tokens from that provider (absent fields fall back to
+  the global mapping, then provider defaults). Named built-in chains
+  (`chain:a,b`) use defaults. Boolean `email_verified` IdP claims
+  normalize to the strings `"true"`/`"false"` in `extra`, matching the
+  form local minting emits (#170), so `claim:email_verified=true` gates
+  uniformly across providers.
 - **Account linking is explicit and implemented (#169).** An authenticated
   target binds another provider identity it controls:
   `POST /api/auth/link {token}` (fresh provider token; anonymous 403,
