@@ -87,6 +87,46 @@ pub struct GroupAggRow {
     pub values: Vec<f64>,
 }
 
+/// Join modes (#88): how the outer row's key field (`on_outer`) is read.
+/// - `Keyed`: the key is looked up in the inner collection — by inner
+///   doc id (`on_inner` empty) or by an indexed inner field (engine
+///   requires the secondary index; the gateway lane builds a map).
+/// - `Hash`: like `Keyed` by inner field, but the inner side needs no
+///   index (engine hashed build, memory-capped; gateway map).
+/// - `Reference`: `on_outer` holds a `{"__ref__": "coll/id"}` marker
+///   naming the inner document directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JoinMode {
+    #[default]
+    Keyed,
+    Hash,
+    Reference,
+}
+
+/// A join clause (#88): outer rows of `collection` joined against
+/// `spec.collection` on `on_outer` (see [`JoinMode`]). `fields` (when
+/// non-empty) prunes inner docs to those fields (id always kept).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JoinSpec {
+    pub collection: String,
+    pub on_outer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_inner: Option<String>,
+    #[serde(default)]
+    pub mode: JoinMode,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<String>,
+}
+
+/// One joined row (#88): a matched outer/inner pair. Outer rows with
+/// no inner match (or no key) produce no row — inner-join semantics.
+#[derive(Debug, Clone, Serialize)]
+pub struct JoinRow {
+    pub outer: Doc,
+    pub inner: Doc,
+}
+
 // --- Query: ported from FILTER_OPS (query.ts) + RethinkDBOptions (rdb.ts) ---
 
 /// Filter operators supported by the gateway. The HakoDB superset covers all of them
@@ -700,6 +740,47 @@ pub trait Database: Send + Sync {
         let docs = self.list(collection, q).await?;
         Ok(conformance::group_reduce(&docs, group_field, ops))
     }
+    /// Join (#88): outer rows matching `q` in `collection`, inner-joined
+    /// against `spec.collection`. Default is a gateway reduce (list both
+    /// sides, hash the inner side under the RAM-scan cap) — uniform
+    /// across drivers and TTL-correct through decorators. The hako
+    /// driver overrides with the engine's native join lanes (keyed /
+    /// hashed / reference, hakodb ≥0.25.8). `q.limit`/`q.offset` slice
+    /// the JOINED rows (both lanes). Cursor shapes are rejected.
+    async fn join(
+        &self,
+        collection: &str,
+        q: &QueryOptions,
+        spec: &JoinSpec,
+    ) -> Result<Vec<JoinRow>, AppError> {
+        if spec.on_outer.is_empty() || spec.collection.is_empty() {
+            return Err(AppError::BadRequest("join needs on_outer and an inner collection".into()));
+        }
+        if spec.mode == JoinMode::Hash && spec.on_inner.as_deref().is_none_or(|s| s.is_empty()) {
+            return Err(AppError::BadRequest("hash join needs on_inner".into()));
+        }
+        if q.start_at.is_some() || q.start_after.is_some() || q.end_at.is_some() || q.end_before.is_some() {
+            return Err(AppError::BadRequest("join does not support cursor options".into()));
+        }
+        let inner_docs = self.list(&spec.collection, &QueryOptions::default()).await?;
+        if inner_docs.len() as u64 > MAX_RAM_SCAN_DOCS {
+            return Err(AppError::BadRequest(format!(
+                "inner collection too large for gateway join ({total} docs, cap {MAX_RAM_SCAN_DOCS}): use the hako driver for the native join",
+                total = inner_docs.len()
+            )));
+        }
+        let mut outer_q = q.clone();
+        outer_q.limit = None;
+        outer_q.offset = None;
+        let outer_docs = self.list(collection, &outer_q).await?;
+        let rows = conformance::join_reduce(&outer_docs, &inner_docs, spec);
+        let offset = q.offset.unwrap_or(0);
+        let sliced: Vec<JoinRow> = rows.into_iter().skip(offset).collect();
+        Ok(match q.limit {
+            Some(n) => sliced.into_iter().take(n).collect(),
+            None => sliced,
+        })
+    }
     // --- Engine admin surface (#100): defaults reject clearly (501);
     // the hako driver overrides with native engine calls. Admin-gated
     // at the HTTP layer (`admin_uids`), never policy slots. ---
@@ -1181,6 +1262,14 @@ impl<D: Database + Send + Sync> Database for Arc<D> {
         q: &QueryOptions,
     ) -> Result<Vec<GroupAggRow>, AppError> {
         self.as_ref().group_aggregation(collection, group_field, ops, q).await
+    }
+    async fn join(
+        &self,
+        collection: &str,
+        q: &QueryOptions,
+        spec: &JoinSpec,
+    ) -> Result<Vec<JoinRow>, AppError> {
+        self.as_ref().join(collection, q, spec).await
     }
     async fn engine_stats(&self) -> Result<serde_json::Value, AppError> {
         self.as_ref().engine_stats().await
@@ -1897,7 +1986,7 @@ pub mod conformance {
     use super::*;
     use std::cmp::Ordering;
 
-    fn nested<'a>(data: &'a HashMap<String, serde_json::Value>, field: &str) -> Option<&'a serde_json::Value> {
+    pub(crate) fn nested<'a>(data: &'a HashMap<String, serde_json::Value>, field: &str) -> Option<&'a serde_json::Value> {
         let mut cur: Option<&serde_json::Value> = None;
         for (i, part) in field.split('.').enumerate() {
             if i == 0 {
@@ -2326,6 +2415,60 @@ pub mod conformance {
         }
     }
 
+    /// Gateway join reduce (#88): inner-join outer docs against inner
+    /// docs per `spec` (see `Database::join`). Keyed-by-id and reference
+    /// modes key the inner side by doc id; field modes key the JSON
+    /// rendering of the inner field value (type-sensitive: 7 != "7").
+    /// Outer rows with no key or no match produce no row. `spec.fields`
+    /// prunes inner docs. Callers apply joined-row limit/offset.
+    pub fn join_reduce(outer_docs: &[Doc], inner_docs: &[Doc], spec: &JoinSpec) -> Vec<JoinRow> {
+        let mut by_key: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+        for (i, d) in inner_docs.iter().enumerate() {
+            let key = match spec.mode {
+                JoinMode::Reference => Some(d.id.clone()),
+                _ => match spec.on_inner.as_deref().filter(|s| !s.is_empty()) {
+                    Some(f) => nested(&d.data, f).map(|v| v.to_string()),
+                    None => Some(d.id.clone()),
+                },
+            };
+            if let Some(k) = key {
+                by_key.entry(k).or_default().push(i);
+            }
+        }
+        let mut rows: Vec<JoinRow> = Vec::new();
+        for outer in outer_docs {
+            let key: Option<String> = match spec.mode {
+                JoinMode::Reference => match outer.data.get(&spec.on_outer) {
+                    Some(serde_json::Value::Object(m)) => match m.get("__ref__").and_then(|v| v.as_str()) {
+                        Some(r) if m.len() == 1 => r
+                            .split_once('/')
+                            .filter(|(c, _)| *c == spec.collection)
+                            .map(|(_, id)| id.to_string()),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                JoinMode::Keyed | JoinMode::Hash => match spec.on_inner.as_deref().filter(|s| !s.is_empty()) {
+                    Some(_) => nested(&outer.data, &spec.on_outer).map(|v| v.to_string()),
+                    None => match outer.data.get(&spec.on_outer) {
+                        Some(serde_json::Value::String(s)) => Some(s.clone()),
+                        _ => None,
+                    },
+                },
+            };
+            let Some(key) = key else { continue };
+            let Some(idxs) = by_key.get(&key) else { continue };
+            for &i in idxs {
+                let mut inner = inner_docs[i].clone();
+                if !spec.fields.is_empty() {
+                    inner.data.retain(|k, _| spec.fields.iter().any(|f| f == k));
+                }
+                rows.push(JoinRow { outer: outer.clone(), inner });
+            }
+        }
+        rows
+    }
+
     /// Cursor reference field: `order_by[0]` or `"id"` (legacy `rdb.ts` parity).
     pub fn cursor_field(q: &QueryOptions) -> &str {
         q.order_by.first().map(|o| o.field.as_str()).unwrap_or("id")
@@ -2624,6 +2767,44 @@ pub mod conformance {
         assert_eq!(by_key(serde_json::Value::Null), vec![1.0, 7.0, 7.0, 7.0, 7.0]);
         // Absent-cat doc (age 99) is in no group: counts sum to 4, not 5.
         assert_eq!(rows.iter().map(|r| r.values[0]).sum::<f64>(), 4.0);
+        // 5c-ii. Join (#88): gateway reduce semantics every driver must
+        // agree on (native lanes override with identical results).
+        {
+            let jinner = format!("{coll}_auth88");
+            let jouter = format!("{coll}_post88");
+            let doc = |id: &str, v: serde_json::Value| Doc {
+                id: id.into(),
+                data: v.as_object().unwrap().iter().map(|(k, val)| (k.clone(), val.clone())).collect(),
+            };
+            db.insert(&jinner, doc("a1", serde_json::json!({"name": "Ada", "code": "ada"}))).await.unwrap();
+            db.insert(&jinner, doc("a2", serde_json::json!({"name": "Bo", "code": "bo"}))).await.unwrap();
+            db.insert(&jouter, doc("p1", serde_json::json!({"author": "a1", "code": "bo", "ref": {"__ref__": format!("{jinner}/a2")}}))).await.unwrap();
+            db.insert(&jouter, doc("p2", serde_json::json!({"author": "missing", "code": "bo"}))).await.unwrap();
+            db.insert(&jouter, doc("p3", serde_json::json!({"title": "nokey"}))).await.unwrap();
+            let pairs = |rows: &[JoinRow]| {
+                let mut v: Vec<(String, String)> = rows.iter().map(|r| (r.outer.id.clone(), r.inner.id.clone())).collect();
+                v.sort();
+                v
+            };
+            // Keyed by inner doc id: p2 (missing target) and p3 (no key) drop out.
+            let rows = db.join(&jouter, &q0, &JoinSpec { collection: jinner.clone(), on_outer: "author".into(), on_inner: None, mode: JoinMode::Keyed, fields: vec![] }).await.unwrap();
+            assert_eq!(pairs(&rows), vec![("p1".to_string(), "a1".to_string())]);
+            // Hash by inner field: both posts carry code "bo" -> a2.
+            let rows = db.join(&jouter, &q0, &JoinSpec { collection: jinner.clone(), on_outer: "code".into(), on_inner: Some("code".into()), mode: JoinMode::Hash, fields: vec![] }).await.unwrap();
+            assert_eq!(pairs(&rows), vec![("p1".to_string(), "a2".to_string()), ("p2".to_string(), "a2".to_string())]);
+            // Reference: the __ref__ marker names the inner doc directly.
+            let rows = db.join(&jouter, &q0, &JoinSpec { collection: jinner.clone(), on_outer: "ref".into(), on_inner: None, mode: JoinMode::Reference, fields: vec![] }).await.unwrap();
+            assert_eq!(pairs(&rows), vec![("p1".to_string(), "a2".to_string())]);
+            // Inner-field pruning + joined-row limit.
+            let mut spec = JoinSpec { collection: jinner.clone(), on_outer: "code".into(), on_inner: Some("code".into()), mode: JoinMode::Hash, fields: vec!["name".into()] };
+            let rows = db.join(&jouter, &q0, &spec).await.unwrap();
+            assert!(rows.iter().all(|r| r.inner.data.len() == 1 && r.inner.data.contains_key("name")));
+            spec.fields.clear();
+            let mut ql = QueryOptions::default();
+            ql.limit = Some(1);
+            let rows = db.join(&jouter, &ql, &spec).await.unwrap();
+            assert_eq!(rows.len(), 1, "limit slices joined rows");
+        }
         // 5d. Word/text operators (#84): contains/starts-with (case-sensitive),
         // not-in (incl. the engine non-array quirk), array-all-eq. Match and
         // match-prefix live outside this suite — SQL drivers reject them

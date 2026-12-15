@@ -11,7 +11,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::{agg_number, AppError, Capabilities, Change, Database, Doc, Filter, FilterOp, HybridDoc, IndexInfo, IndexSpec, PagerankRow, PathHit, QueryOptions, RawDoc, RestoreRecord, ScoredDoc, TraverseDirection, TraverseOptions, VectorIndexSpec, VectorMetric};
+use super::{agg_number, AppError, Capabilities, Change, Database, Doc, Filter, FilterOp, HybridDoc, IndexInfo, IndexSpec, JoinRow, JoinSpec, PagerankRow, PathHit, QueryOptions, RawDoc, RestoreRecord, ScoredDoc, TraverseDirection, TraverseOptions, VectorIndexSpec, VectorMetric};
 
 /// Expiry field: microsecond epoch. Values that are not positive integers
 /// are ignored (doc stays immortal) — fail-open on malformed stamps.
@@ -221,6 +221,28 @@ impl<D: Database + Send + Sync> Database for TtlDb<D> {
             nums.iter().sum::<f64>() / nums.len() as f64
         })
     }
+    /// Join (#88): forward to the inner driver (native lanes on hako),
+    /// then drop rows whose outer or inner doc is expired/dead — the
+    /// joined rows are materialized results, so post-filtering point
+    /// gets keep expiry exact (unlike aggregates, no scan needed).
+    async fn join(
+        &self,
+        collection: &str,
+        q: &QueryOptions,
+        spec: &JoinSpec,
+    ) -> Result<Vec<JoinRow>, AppError> {
+        let rows = self.inner.join(collection, q, spec).await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            if self.get(collection, &r.outer.id).await?.is_some()
+                && self.get(&spec.collection, &r.inner.id).await?.is_some()
+            {
+                out.push(r);
+            }
+        }
+        Ok(out)
+    }
+
     async fn subscribe(
         &self,
         collection: &str,
