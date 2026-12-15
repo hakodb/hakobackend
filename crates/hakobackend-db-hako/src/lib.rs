@@ -15,6 +15,10 @@ pub struct HakoDb {
     /// Unique-enforced fields per collection (from `create_index(unique)`).
     /// std mutex: read inside spawn_blocking threads where await is illegal.
     unique: std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>,
+    /// Sparse subset of `unique` (#157): fields declared sparse-unique.
+    /// Enforcement already treats absent/null as unclaimed (SQL NULL
+    /// parity); this registry persists/reports the declared flag.
+    unique_sparse: std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>,
     /// Vector-indexed (field, dim) per collection (from `create_vector_index`
     /// + engine defs at open). Write path encodes matching float arrays to
     /// Binary; the len==dim rule keeps Binary round-trips (dim*4 u8s) out.
@@ -192,6 +196,7 @@ impl HakoDb {
             inner: db,
             channels: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             unique: std::sync::Mutex::new(std::collections::HashMap::new()),
+            unique_sparse: std::sync::Mutex::new(std::collections::HashMap::new()),
             vector_fields: std::sync::Mutex::new(std::collections::HashMap::new()),
             #[cfg(unix)]
             sync: std::sync::Mutex::new(None),
@@ -345,6 +350,7 @@ impl HakoDb {
             return;
         };
         let mut map = self.unique.lock().unwrap();
+        let mut sparse_map = self.unique_sparse.lock().unwrap();
         for (id, doc) in rows {
             if let Some(suffix) = id.strip_prefix("uniq:") {
                 if let Some(fields) = doc.get("fields") {
@@ -361,6 +367,18 @@ impl HakoDb {
                     if !list.is_empty() {
                         map.insert(suffix.to_string(), list);
                     }
+                    if let Some(hakodb::document::value::Value::Array(items)) = doc.get("sparse_fields") {
+                        let slist: Vec<String> = items
+                            .iter()
+                            .filter_map(|v| match v {
+                                hakodb::document::value::Value::String(s) => Some(s.to_string()),
+                                _ => None,
+                            })
+                            .collect();
+                        if !slist.is_empty() {
+                            sparse_map.insert(suffix.to_string(), slist);
+                        }
+                    }
                 }
             }
         }
@@ -368,6 +386,10 @@ impl HakoDb {
 
     fn unique_fields(&self, collection: &str) -> Vec<String> {
         self.unique.lock().unwrap().get(collection).cloned().unwrap_or_default()
+    }
+
+    fn unique_sparse_fields(&self, collection: &str) -> Vec<String> {
+        self.unique_sparse.lock().unwrap().get(collection).cloned().unwrap_or_default()
     }
 
     /// Engine 0.25.6 quirk (filed upstream): `matching_ids_from_index`
@@ -1696,6 +1718,7 @@ impl Database for HakoDb {
             let db = self.inner.clone();
             let c = collection.to_string();
             let f3 = field.clone();
+            let sparse3 = spec.sparse;
             let merged = tokio::task::spawn_blocking(move || {
                 // Merge with any existing registry entry: a second unique
                 // field must not destroy the first one's enforcement.
@@ -1712,7 +1735,29 @@ impl Database for HakoDb {
                 if !fields.iter().any(|f| f == &f3) {
                     fields.push(f3.clone());
                 }
+                let mut sparse_fields: Vec<String> = Vec::new();
+                if let Ok(Some(existing)) = db.get(SCHEMA_COLLECTION, &format!("uniq:{c}")) {
+                    if let Some(hakodb::document::value::Value::Array(items)) = existing.get("sparse_fields") {
+                        for it in items {
+                            if let hakodb::document::value::Value::String(s) = it {
+                                sparse_fields.push(s.to_string());
+                            }
+                        }
+                    }
+                }
+                if sparse3 && !sparse_fields.iter().any(|f| f == &f3) {
+                    sparse_fields.push(f3.clone());
+                }
                 let mut doc = hakodb::document::hako_doc::HakoDoc::default();
+                doc.insert(
+                    "sparse_fields",
+                    hakodb::document::value::Value::Array(
+                        sparse_fields
+                            .iter()
+                            .map(|s| hakodb::document::value::Value::String(s.clone().into()))
+                            .collect(),
+                    ),
+                );
                 doc.insert(
                     "fields",
                     hakodb::document::value::Value::Array(
@@ -1729,11 +1774,19 @@ impl Database for HakoDb {
             .await
             .map_err(|e| AppError::Internal(e.to_string()))??;
             self.unique.lock().unwrap().insert(collection.to_string(), merged);
+            if spec.sparse {
+                let mut smap = self.unique_sparse.lock().unwrap();
+                let entry = smap.entry(collection.to_string()).or_default();
+                if !entry.iter().any(|f| f == &field) {
+                    entry.push(field.clone());
+                }
+            }
             let logical = spec.name.clone().unwrap_or(field.clone());
             return Ok(hakobackend_core::IndexInfo {
                 name: logical,
                 fields: vec![field],
                 unique: true,
+                sparse: spec.sparse,
                 kind: hakobackend_core::IndexKind::Simple,
             });
         }
@@ -1749,7 +1802,7 @@ impl Database for HakoDb {
                         .ok_or_else(|| AppError::BadRequest("index spec needs at least one field".into()))?;
                     db.create_index(&c, &f).map_err(|e| AppError::Internal(e.to_string()))?;
                     // Auto name = field name (hako has no naming; documented).
-                    Ok(hakobackend_core::IndexInfo { name: f.clone(), fields: vec![f], unique: false, kind: hakobackend_core::IndexKind::Simple })
+                    Ok(hakobackend_core::IndexInfo { name: f.clone(), fields: vec![f], unique: false, sparse: false, kind: hakobackend_core::IndexKind::Simple })
                 }
                 hakobackend_core::IndexKind::Composite => {
                     let fields: Vec<(String, hakodb::index::composite::definition::SortDirection)> = spec
@@ -1765,6 +1818,7 @@ impl Database for HakoDb {
                         name: logical,
                         fields: names,
                         unique: false,
+                        sparse: false,
                         kind: hakobackend_core::IndexKind::Composite,
                     })
                 }
@@ -1780,6 +1834,7 @@ impl Database for HakoDb {
                         name: logical,
                         fields: vec![f],
                         unique: false,
+                        sparse: false,
                         kind: hakobackend_core::IndexKind::FullText,
                     })
                 }
@@ -1810,6 +1865,7 @@ impl Database for HakoDb {
             name: format!("traverse({collection})"),
             fields: vec![],
             unique: false,
+            sparse: false,
             kind: hakobackend_core::IndexKind::Traverse,
         })
     }
@@ -1829,6 +1885,7 @@ impl Database for HakoDb {
             name: format!("edge({collection})"),
             fields: vec!["_from".to_string(), "_to".to_string()],
             unique: false,
+            sparse: false,
             kind: hakobackend_core::IndexKind::Traverse,
         })
     }
@@ -1912,6 +1969,7 @@ impl Database for HakoDb {
             name: format!("vector({})", spec.field),
             fields: vec![spec.field.clone()],
             unique: false,
+            sparse: false,
             kind: hakobackend_core::IndexKind::Vector,
         })
     }
@@ -2352,6 +2410,7 @@ impl Database for HakoDb {
         let db = self.inner.clone();
         let c = collection.to_string();
         let uniq = self.unique_fields(&c);
+        let uniq_sparse = self.unique_sparse_fields(&c);
         tokio::task::spawn_blocking(move || {
             let list = db.list_indexes(Some(c.as_str()));
             let mut out = Vec::new();
@@ -2360,6 +2419,7 @@ impl Database for HakoDb {
                     name: fields.clone(),
                     fields: vec![fields.clone()],
                     unique: uniq.iter().any(|f| f == fields),
+                    sparse: uniq_sparse.iter().any(|f| f == fields),
                     kind: hakobackend_core::IndexKind::Simple,
                 });
             }
@@ -2368,6 +2428,7 @@ impl Database for HakoDb {
                     name: format!("fts({fields})"),
                     fields: vec![fields.clone()],
                     unique: false,
+                    sparse: false,
                     kind: hakobackend_core::IndexKind::FullText,
                 });
             }
@@ -2378,12 +2439,14 @@ impl Database for HakoDb {
                     name: None,
                     fields: fields.clone(),
                     unique: false,
+                    sparse: false,
                     kind: hakobackend_core::IndexKind::Composite,
                 });
                 out.push(hakobackend_core::IndexInfo {
                     name: logical,
                     fields,
-                    unique: false,
+                    unique: comp.unique,
+                    sparse: comp.sparse,
                     kind: hakobackend_core::IndexKind::Composite,
                 });
             }
@@ -2393,6 +2456,7 @@ impl Database for HakoDb {
                         name: format!("vector({})", d.field),
                         fields: vec![d.field.clone()],
                         unique: false,
+                        sparse: false,
                         kind: hakobackend_core::IndexKind::Vector,
                     });
                 }
@@ -2402,6 +2466,7 @@ impl Database for HakoDb {
                     name: format!("traverse({col})"),
                     fields: vec![],
                     unique: false,
+                    sparse: false,
                     kind: hakobackend_core::IndexKind::Traverse,
                 });
             }
@@ -2465,6 +2530,21 @@ impl Database for HakoDb {
         // vector write-path encoding map.
         if info.unique {
             let field = fields[0].clone();
+            let sparse_remaining: Vec<String> = self
+                .unique_sparse
+                .lock()
+                .unwrap()
+                .get(collection)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|f| f != &field)
+                .collect();
+            if sparse_remaining.is_empty() {
+                self.unique_sparse.lock().unwrap().remove(collection);
+            } else {
+                self.unique_sparse.lock().unwrap().insert(collection.to_string(), sparse_remaining.clone());
+            }
             let remaining: Vec<String> = self
                 .unique
                 .lock()
@@ -2486,6 +2566,15 @@ impl Database for HakoDb {
             } else {
                 self.unique.lock().unwrap().insert(collection.to_string(), remaining.clone());
                 let mut doc = hakodb::document::hako_doc::HakoDoc::default();
+                doc.insert(
+                    "sparse_fields",
+                    hakodb::document::value::Value::Array(
+                        sparse_remaining
+                            .into_iter()
+                            .map(|f| hakodb::document::value::Value::String(f.into()))
+                            .collect(),
+                    ),
+                );
                 doc.insert(
                     "fields",
                     hakodb::document::value::Value::Array(
@@ -2931,7 +3020,7 @@ mod tests {
         db.set("pts", "a", put("a", "y", "alpha fox", serde_json::json!([1.0, 0.0])), false).await.unwrap();
         db.set("pts", "b", put("b", "x", "beta fox", serde_json::json!([0.9, 0.1])), false).await.unwrap();
         db.set("pts", "c", put("c", "x", "gamma wolf", serde_json::json!([0.0, 1.0])), false).await.unwrap();
-        db.create_index("pts", &IndexSpec { name: None, fields: vec!["body".into()], unique: false, kind: IndexKind::FullText })
+        db.create_index("pts", &IndexSpec { name: None, fields: vec!["body".into()], unique: false, sparse: false, kind: IndexKind::FullText })
             .await
             .unwrap();
         let inner = db.inner.clone();
@@ -3090,7 +3179,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("hakobackend_uniq_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let db = HakoDb::open(dir.to_string_lossy().as_ref()).unwrap();
-        let spec = IndexSpec { name: None, fields: vec!["email".into()], unique: true, kind: IndexKind::Simple };
+        let spec = IndexSpec { name: None, fields: vec!["email".into()], unique: true, sparse: false, kind: IndexKind::Simple };
         let info = db.create_index("users", &spec).await.unwrap();
         assert!(info.unique);
 
@@ -3115,8 +3204,43 @@ mod tests {
             .await
             .unwrap();
         // Non-simple unique stays rejected.
-        let bad = IndexSpec { name: None, fields: vec!["a".into(), "b".into()], unique: true, kind: IndexKind::Composite };
+        let bad = IndexSpec { name: None, fields: vec!["a".into(), "b".into()], unique: true, sparse: false, kind: IndexKind::Composite };
         assert!(db.create_index("users", &bad).await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Sparse unique (#157): absent/null values unclaimed (any number
+    /// coexist), present duplicates rejected, flag persists in the
+    /// registry doc and round-trips through list after reopen.
+    #[tokio::test]
+    async fn sparse_unique_registry() {
+        use hakobackend_core::{IndexKind, IndexSpec};
+        let dir = std::env::temp_dir().join(format!("hakobackend_sparse_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let db = HakoDb::open(dir.to_string_lossy().as_ref()).unwrap();
+            let spec = IndexSpec { name: None, fields: vec!["opt".into()], unique: true, sparse: true, kind: IndexKind::Simple };
+            let info = db.create_index("items", &spec).await.unwrap();
+            assert!(info.sparse && info.unique);
+            // sparse without unique is a loud rejection, not a silent no-op.
+            let bad = IndexSpec { name: None, fields: vec!["opt2".into()], unique: false, sparse: true, kind: IndexKind::Simple };
+            assert!(db.create_index("items", &bad).await.is_err());
+            let d = |id: &str, v: serde_json::Value| hakobackend_core::Doc {
+                id: id.into(),
+                data: [("opt".to_string(), v)].into_iter().collect(),
+            };
+            db.set("items", "a", hakobackend_core::Doc { id: "a".into(), data: Default::default() }, false).await.unwrap();
+            db.set("items", "b", hakobackend_core::Doc { id: "b".into(), data: Default::default() }, false).await.unwrap();
+            db.set("items", "c", d("c", serde_json::Value::Null), false).await.unwrap();
+            db.set("items", "d1", d("d1", serde_json::json!("x")), false).await.unwrap();
+            assert!(matches!(db.set("items", "d2", d("d2", serde_json::json!("x")), false).await, Err(AppError::AlreadyExists)));
+            let listed = db.list_indexes("items").await.unwrap();
+            assert!(listed.iter().any(|i| i.sparse && i.fields == vec!["opt".to_string()]), "sparse flag listed: {listed:?}");
+        }
+        // Reopen: registry doc reloads the sparse flag.
+        let db = HakoDb::open(dir.to_string_lossy().as_ref()).unwrap();
+        let listed = db.list_indexes("items").await.unwrap();
+        assert!(listed.iter().any(|i| i.sparse && i.fields == vec!["opt".to_string()]), "sparse flag survives reopen: {listed:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3132,7 +3256,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("hakobackend_uniqleg_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let db = HakoDb::open(dir.to_string_lossy().as_ref()).unwrap();
-        let spec = IndexSpec { name: None, fields: vec!["email".into()], unique: true, kind: IndexKind::Simple };
+        let spec = IndexSpec { name: None, fields: vec!["email".into()], unique: true, sparse: false, kind: IndexKind::Simple };
         db.create_index("users", &spec).await.unwrap();
         let d = |id: &str, email: &str| hakobackend_core::Doc {
             id: id.into(),
@@ -3276,7 +3400,7 @@ mod tests {
         db.set("authors", "a2", d("a2", serde_json::json!({"name": "Bo", "code": "bo", "tag": "t2"})), false).await.unwrap();
         db.set("posts", "p1", d("p1", serde_json::json!({"author": "a1", "code": "bo", "tag": "t2", "ref": {"__ref__": "authors/a2"}})), false).await.unwrap();
         db.set("posts", "p2", d("p2", serde_json::json!({"author": "missing", "code": "bo", "tag": "tx"})), false).await.unwrap();
-        db.create_index("authors", &hakobackend_core::IndexSpec { name: None, fields: vec!["code".into()], unique: false, kind: hakobackend_core::IndexKind::Simple }).await.unwrap();
+        db.create_index("authors", &hakobackend_core::IndexSpec { name: None, fields: vec!["code".into()], unique: false, sparse: false, kind: hakobackend_core::IndexKind::Simple }).await.unwrap();
         let inner = db.inner.clone();
         tokio::task::spawn_blocking(move || inner.await_quiescent(std::time::Duration::from_secs(60))).await.unwrap();
         let q = QueryOptions::default();
@@ -3382,7 +3506,7 @@ mod tests {
         }
         db.create_index(
             "posts",
-            &IndexSpec { name: None, fields: vec!["body".into()], unique: false, kind: IndexKind::FullText },
+            &IndexSpec { name: None, fields: vec!["body".into()], unique: false, sparse: false, kind: IndexKind::FullText },
         )
         .await
         .unwrap();
@@ -3516,6 +3640,7 @@ mod tests {
             name: None,
             fields: fields.into_iter().map(Into::into).collect(),
             unique: false,
+            sparse: false,
             kind,
         };
         db.create_index("c", &spec(vec!["title"], IndexKind::Simple)).await.unwrap();
@@ -3543,7 +3668,7 @@ mod tests {
         assert!(rel_left.iter().all(|i| i.fields.iter().all(|f| f != "_from" && f != "_to")), "edge drop left secondaries: {rel_left:?}");
         assert!(db.drop_index("c", "missing").await.is_err());
         // Unique drop clears enforcement (shadow registry + in-RAM map).
-        let uspec = IndexSpec { name: None, fields: vec!["email".into()], unique: true, kind: IndexKind::Simple };
+        let uspec = IndexSpec { name: None, fields: vec!["email".into()], unique: true, sparse: false, kind: IndexKind::Simple };
         db.create_index("users", &uspec).await.unwrap();
         let d = |id: &str| hakobackend_core::Doc {
             id: id.into(),
@@ -3613,7 +3738,7 @@ mod tests {
         db.set("t", "b", put("b", serde_json::json!({"cat": "y", "n": 20})), false).await.unwrap();
         db.set("t", "c", put("c", serde_json::json!({"cat": null, "n": 7})), false).await.unwrap();
         db.set("t", "d", put("d", serde_json::json!({"n": 99})), false).await.unwrap();
-        db.create_index("t", &hakobackend_core::IndexSpec { name: None, fields: vec!["cat".into()], unique: false, kind: hakobackend_core::IndexKind::Simple })
+        db.create_index("t", &hakobackend_core::IndexSpec { name: None, fields: vec!["cat".into()], unique: false, sparse: false, kind: hakobackend_core::IndexKind::Simple })
             .await
             .unwrap();
         let inner = db.inner.clone();

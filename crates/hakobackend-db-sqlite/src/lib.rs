@@ -51,7 +51,7 @@ impl SqliteDb {
 
     async fn ensure_registry(&self) -> Result<(), AppError> {
         sqlx::query(
-            "CREATE TABLE IF NOT EXISTS \"__ub_indexes\" (collection TEXT NOT NULL, name TEXT NOT NULL, fields TEXT NOT NULL, \"unique\" INTEGER NOT NULL DEFAULT 0, kind TEXT NOT NULL, ddl TEXT NOT NULL DEFAULT '', PRIMARY KEY (collection, name))",
+            "CREATE TABLE IF NOT EXISTS \"__ub_indexes\" (collection TEXT NOT NULL, name TEXT NOT NULL, fields TEXT NOT NULL, \"unique\" INTEGER NOT NULL DEFAULT 0, kind TEXT NOT NULL, ddl TEXT NOT NULL DEFAULT '', sparse INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (collection, name))",
         )
         .execute(&self.pool)
         .await
@@ -67,6 +67,12 @@ impl SqliteDb {
             })?;
         if !sql.contains("ddl") {
             sqlx::query("ALTER TABLE \"__ub_indexes\" ADD COLUMN ddl TEXT NOT NULL DEFAULT ''")
+                .execute(&self.pool)
+                .await
+                .map_err(|_| AppError::Internal("db error".into()))?;
+        }
+        if !sql.contains("sparse") {
+            sqlx::query("ALTER TABLE \"__ub_indexes\" ADD COLUMN sparse INTEGER NOT NULL DEFAULT 0")
                 .execute(&self.pool)
                 .await
                 .map_err(|_| AppError::Internal("db error".into()))?;
@@ -906,8 +912,14 @@ impl Database for SqliteDb {
         match spec.kind {
             IndexKind::Simple | IndexKind::Composite => {
                 let exprs: Vec<String> = spec.fields.iter().map(|f| jpath(f)).collect();
+                // Sparse unique (#157): partial index over present values only.
+                let predicate = if spec.sparse {
+                    format!(" WHERE {}", exprs.iter().map(|e| format!("{e} IS NOT NULL")).collect::<Vec<_>>().join(" AND "))
+                } else {
+                    String::new()
+                };
                 sqlx::query(&format!(
-                    "CREATE {unique}INDEX IF NOT EXISTS {name} ON {table} ({exprs})",
+                    "CREATE {unique}INDEX IF NOT EXISTS {name} ON {table} ({exprs}){predicate}",
                     name = qi(&physical),
                     table = qi(&table),
                     exprs = exprs.join(", ")
@@ -956,22 +968,23 @@ impl Database for SqliteDb {
             IndexKind::Vector => "vector",
             IndexKind::Traverse => "traverse",
         };
-        sqlx::query("INSERT INTO \"__ub_indexes\" (collection, name, fields, \"unique\", kind, ddl) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT (collection, name) DO UPDATE SET fields = excluded.fields, \"unique\" = excluded.\"unique\", kind = excluded.kind, ddl = excluded.ddl")
+        sqlx::query("INSERT INTO \"__ub_indexes\" (collection, name, fields, \"unique\", kind, ddl, sparse) VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT (collection, name) DO UPDATE SET fields = excluded.fields, \"unique\" = excluded.\"unique\", kind = excluded.kind, ddl = excluded.ddl, sparse = excluded.sparse")
             .bind(collection)
             .bind(&logical)
             .bind(&fields_json)
             .bind(if spec.unique { 1 } else { 0 })
             .bind(kind)
             .bind(&physical)
+            .bind(if spec.sparse { 1 } else { 0 })
             .execute(&self.pool)
             .await
             .map_err(|_| AppError::Internal("db error".into()))?;
-        Ok(IndexInfo { name: logical, fields: spec.fields.clone(), unique: spec.unique, kind: spec.kind })
+        Ok(IndexInfo { name: logical, fields: spec.fields.clone(), unique: spec.unique, sparse: spec.sparse, kind: spec.kind })
     }
 
     async fn list_indexes(&self, collection: &str) -> Result<Vec<IndexInfo>, AppError> {
         self.ensure_registry().await?;
-        let rows = sqlx::query("SELECT name, fields, \"unique\", kind FROM \"__ub_indexes\" WHERE collection = ?1")
+        let rows = sqlx::query("SELECT name, fields, \"unique\", kind, sparse FROM \"__ub_indexes\" WHERE collection = ?1")
             .bind(collection)
             .fetch_all(&self.pool)
             .await
@@ -990,7 +1003,7 @@ impl Database for SqliteDb {
                     .and_then(|v| v.as_array().cloned())
                     .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
                     .unwrap_or_default();
-                IndexInfo { name: r.get("name"), fields, unique: r.get::<i64, _>("unique") != 0, kind }
+                IndexInfo { name: r.get("name"), fields, unique: r.get::<i64, _>("unique") != 0, sparse: r.get::<i64, _>("sparse") != 0, kind }
             })
             .collect())
     }
@@ -1229,7 +1242,7 @@ SqliteDb::open(":memory:").await.unwrap();
         let db = SqliteDb::open(":memory:").await.unwrap();
         db.create_index(
             "users",
-            &IndexSpec { name: None, fields: vec!["email".into()], unique: true, kind: IndexKind::Simple },
+            &IndexSpec { name: None, fields: vec!["email".into()], unique: true, sparse: false, kind: IndexKind::Simple },
         )
         .await
         .unwrap();

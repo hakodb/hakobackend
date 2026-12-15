@@ -444,6 +444,9 @@ pub struct IndexDecl {
     pub name: Option<String>,
     #[serde(default)]
     pub unique: bool,
+    /// Sparse unique (#157); requires unique=true at create time.
+    #[serde(default)]
+    pub sparse: bool,
     #[serde(default = "simple_kind")]
     pub kind: String,
 }
@@ -470,6 +473,7 @@ impl IndexDecl {
             name: self.name.clone(),
             fields: self.fields.clone(),
             unique: self.unique,
+            sparse: self.sparse,
             kind,
         })
     }

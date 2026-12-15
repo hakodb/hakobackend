@@ -28,13 +28,17 @@ impl PgDb {
 
     async fn ensure_registry(&self) -> Result<(), AppError> {
         sqlx::query(
-            "CREATE TABLE IF NOT EXISTS \"__ub_indexes\" (collection TEXT NOT NULL, name TEXT NOT NULL, fields JSONB NOT NULL, \"unique\" BOOLEAN NOT NULL DEFAULT FALSE, kind TEXT NOT NULL, ddl TEXT NOT NULL DEFAULT '', PRIMARY KEY (collection, name))",
+            "CREATE TABLE IF NOT EXISTS \"__ub_indexes\" (collection TEXT NOT NULL, name TEXT NOT NULL, fields JSONB NOT NULL, \"unique\" BOOLEAN NOT NULL DEFAULT FALSE, kind TEXT NOT NULL, ddl TEXT NOT NULL DEFAULT '', sparse BOOLEAN NOT NULL DEFAULT FALSE, PRIMARY KEY (collection, name))",
         )
         .execute(&self.pool)
         .await
         .map_err(|e| AppError::Internal(safe_db_err(e)))?;
         // Tolerant migration: legacy tables without the ddl column.
         sqlx::query("ALTER TABLE \"__ub_indexes\" ADD COLUMN IF NOT EXISTS ddl TEXT NOT NULL DEFAULT ''")
+            .execute(&self.pool)
+            .await
+            .map_err(|e| AppError::Internal(safe_db_err(e)))?;
+        sqlx::query("ALTER TABLE \"__ub_indexes\" ADD COLUMN IF NOT EXISTS sparse BOOLEAN NOT NULL DEFAULT FALSE")
             .execute(&self.pool)
             .await
             .map_err(|e| AppError::Internal(safe_db_err(e)))?;
@@ -777,15 +781,23 @@ impl Database for PgDb {
         let logical = spec.name.clone().unwrap_or_else(|| hakobackend_core::conformance::auto_index_name(spec));
         let physical = safe_index_name(&table, spec);
         let unique = if spec.unique { "UNIQUE " } else { "" };
+        // Sparse unique (#157): partial index over present values only.
+        let sparse_pred = |fields: &[String]| -> String {
+            if spec.sparse {
+                format!(" WHERE {}", fields.iter().map(|f| format!("(data#>'{{{}}}') IS NOT NULL", f.replace('\'', "''"))).collect::<Vec<_>>().join(" AND "))
+            } else {
+                String::new()
+            }
+        };
         let ddl = match spec.kind {
             IndexKind::Simple => {
                 let f = &spec.fields[0];
-                format!("CREATE {unique}INDEX IF NOT EXISTS {name} ON {table} ((data#>'{{{f}}}'))", name = qi(&physical), table = qi(&table), f = f.replace('\'', "''"))
+                format!("CREATE {unique}INDEX IF NOT EXISTS {name} ON {table} ((data#>'{{{f}}}')){pred}", name = qi(&physical), table = qi(&table), f = f.replace('\'', "''"), pred = sparse_pred(&spec.fields[..1]))
             }
             IndexKind::Composite => {
                 let exprs: Vec<String> =
                     spec.fields.iter().map(|f| format!("(data#>'{{{}}}')", f.replace('\'', "''"))).collect();
-                format!("CREATE {unique}INDEX IF NOT EXISTS {name} ON {table} ({exprs})", name = qi(&physical), table = qi(&table), exprs = exprs.join(", "))
+                format!("CREATE {unique}INDEX IF NOT EXISTS {name} ON {table} ({exprs}){pred}", name = qi(&physical), table = qi(&table), exprs = exprs.join(", "), pred = sparse_pred(&spec.fields))
             }
             IndexKind::FullText => {
                 let f = &spec.fields[0];
@@ -818,22 +830,23 @@ impl Database for PgDb {
             IndexKind::Vector => "vector",
             IndexKind::Traverse => "traverse",
         };
-        sqlx::query("INSERT INTO \"__ub_indexes\" (collection, name, fields, \"unique\", kind, ddl) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (collection, name) DO UPDATE SET fields = EXCLUDED.fields, \"unique\" = EXCLUDED.\"unique\", kind = EXCLUDED.kind, ddl = EXCLUDED.ddl")
+        sqlx::query("INSERT INTO \"__ub_indexes\" (collection, name, fields, \"unique\", kind, ddl, sparse) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (collection, name) DO UPDATE SET fields = EXCLUDED.fields, \"unique\" = EXCLUDED.\"unique\", kind = EXCLUDED.kind, ddl = EXCLUDED.ddl, sparse = EXCLUDED.sparse")
             .bind(collection)
             .bind(&logical)
             .bind(&fields_json)
             .bind(spec.unique)
             .bind(kind)
             .bind(&physical)
+            .bind(spec.sparse)
             .execute(&self.pool)
             .await
             .map_err(|e| AppError::Internal(safe_db_err(e)))?;
-        Ok(IndexInfo { name: logical, fields: spec.fields.clone(), unique: spec.unique, kind: spec.kind })
+        Ok(IndexInfo { name: logical, fields: spec.fields.clone(), unique: spec.unique, sparse: spec.sparse, kind: spec.kind })
     }
 
     async fn list_indexes(&self, collection: &str) -> Result<Vec<IndexInfo>, AppError> {
         self.ensure_registry().await?;
-        let rows = sqlx::query("SELECT name, fields, \"unique\", kind FROM \"__ub_indexes\" WHERE collection = $1")
+        let rows = sqlx::query("SELECT name, fields, \"unique\", kind, sparse FROM \"__ub_indexes\" WHERE collection = $1")
             .bind(collection)
             .fetch_all(&self.pool)
             .await
@@ -852,7 +865,7 @@ impl Database for PgDb {
                     .as_array()
                     .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
                     .unwrap_or_default();
-                IndexInfo { name: r.get("name"), fields, unique: r.get("unique"), kind }
+                IndexInfo { name: r.get("name"), fields, unique: r.get("unique"), sparse: r.get("sparse"), kind }
             })
             .collect())
     }

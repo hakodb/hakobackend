@@ -238,7 +238,7 @@ pub async fn run(db: &Arc<dyn Database>, n: usize) -> Result<Vec<Row>, String> {
     let indexed = db
         .create_index(
             COLL,
-            &IndexSpec { name: None, fields: vec!["age".into()], unique: false, kind: IndexKind::Simple },
+            &IndexSpec { name: None, fields: vec!["age".into()], unique: false, sparse: false, kind: IndexKind::Simple },
         )
         .await
         .is_ok();

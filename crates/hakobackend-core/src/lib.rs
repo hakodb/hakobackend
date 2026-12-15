@@ -1691,6 +1691,15 @@ pub struct IndexSpec {
     pub fields: Vec<String>,
     #[serde(default)]
     pub unique: bool,
+    /// Sparse unique (#157): documents where any indexed field is absent
+    /// (or null) are not indexed / not uniqueness-claimed, so any number
+    /// of field-less docs coexist while present values stay unique.
+    /// Requires `unique: true` (the engine treats sparse as inert for
+    /// non-unique indexes); default false. SQL drivers implement it as a
+    /// partial unique index (MySQL has no partial indexes — NULL-distinct
+    /// unique semantics already give the same observable behavior).
+    #[serde(default)]
+    pub sparse: bool,
     #[serde(default = "simple_kind")]
     pub kind: IndexKind,
 }
@@ -1700,6 +1709,8 @@ pub struct IndexInfo {
     pub name: String,
     pub fields: Vec<String>,
     pub unique: bool,
+    #[serde(default)]
+    pub sparse: bool,
     pub kind: IndexKind,
 }
 
@@ -3174,6 +3185,14 @@ pub mod conformance {
             }
             _ => {}
         }
+        if spec.sparse && spec.kind == IndexKind::FullText {
+            return Err(AppError::BadRequest("sparse cannot apply to a full-text index".into()));
+        }
+        if spec.sparse && !spec.unique {
+            // Engine semantics (hakodb composite defs): sparse is inert
+            // without unique — reject loudly instead of silently ignoring.
+            return Err(AppError::BadRequest("sparse index requires unique: true (sparse is inert for non-unique indexes)".into()));
+        }
         if spec.kind == IndexKind::Composite && !caps.supports_composite {
             return Err(AppError::BadRequest(format!("driver {} has no composite index", caps.driver)));
         }
@@ -3202,13 +3221,14 @@ pub mod conformance {
         assert!(db.list_indexes(&coll).await.unwrap().is_empty());
 
         // An empty spec is always rejected.
-        let bad = IndexSpec { name: None, fields: vec![], unique: false, kind: IndexKind::Simple };
+        let bad = IndexSpec { name: None, fields: vec![], unique: false, sparse: false, kind: IndexKind::Simple };
         assert!(db.create_index(&coll, &bad).await.is_err());
         // Multi-field simple is rejected (must be composite).
         let bad2 = IndexSpec {
             name: None,
             fields: vec!["a".into(), "b".into()],
             unique: false,
+            sparse: false,
             kind: IndexKind::Simple,
         };
         assert!(db.create_index(&coll, &bad2).await.is_err());
@@ -3218,6 +3238,7 @@ pub mod conformance {
                 name: Some("by_age".into()),
                 fields: vec!["age".into()],
                 unique: false,
+                sparse: false,
                 kind: IndexKind::Simple,
             })
             .await
@@ -3227,7 +3248,7 @@ pub mod conformance {
         assert_eq!(simple.fields, vec!["age".to_string()]);
         // Deterministic auto name.
         let auto = db
-            .create_index(&coll, &IndexSpec { name: None, fields: vec!["name".into()], unique: true, kind: IndexKind::Simple })
+            .create_index(&coll, &IndexSpec { name: None, fields: vec!["name".into()], unique: true, sparse: false, kind: IndexKind::Simple })
             .await;
         if caps.supports_unique {
             let auto = auto.unwrap();
@@ -3237,7 +3258,7 @@ pub mod conformance {
             // Without a unique constraint → reject clearly (fail-clear, not silent).
             assert!(auto.is_err());
             // Retry without unique so the collection is ready for the next steps.
-            db.create_index(&coll, &IndexSpec { name: None, fields: vec!["name".into()], unique: false, kind: IndexKind::Simple })
+            db.create_index(&coll, &IndexSpec { name: None, fields: vec!["name".into()], unique: false, sparse: false, kind: IndexKind::Simple })
                 .await
                 .unwrap();
         }
@@ -3248,6 +3269,7 @@ pub mod conformance {
                     name: None,
                     fields: vec!["a".into(), "b".into()],
                     unique: false,
+                    sparse: false,
                     kind: IndexKind::Composite,
                 })
                 .await
@@ -3260,6 +3282,7 @@ pub mod conformance {
                     name: None,
                     fields: vec!["body".into()],
                     unique: false,
+                    sparse: false,
                     kind: IndexKind::FullText,
                 })
                 .await
@@ -3269,6 +3292,42 @@ pub mod conformance {
 
         let all = db.list_indexes(&coll).await.unwrap();
         assert!(all.iter().any(|i| i.name == want_simple));
+
+        // Sparse unique (#157): field-less docs coexist; present
+        // duplicates rejected; flag round-trips through create/list.
+        if caps.supports_unique {
+            let scoll = format!("idx_sparse_{}_{}", std::process::id(), nanos());
+            let bad_sparse = IndexSpec {
+                name: None,
+                fields: vec!["opt".into()],
+                unique: false,
+                sparse: true,
+                kind: IndexKind::Simple,
+            };
+            assert!(db.create_index(&scoll, &bad_sparse).await.is_err());
+            let sinfo = db
+                .create_index(&scoll, &IndexSpec {
+                    name: None,
+                    fields: vec!["opt".into()],
+                    unique: true,
+                    sparse: true,
+                    kind: IndexKind::Simple,
+                })
+                .await
+                .unwrap();
+            assert!(sinfo.sparse && sinfo.unique);
+            let doc = |id: &str, data: serde_json::Value| Doc {
+                id: id.to_string(),
+                data: data.as_object().map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default(),
+            };
+            db.set(&scoll, "s1", doc("s1", serde_json::json!({})), false).await.unwrap();
+            db.set(&scoll, "s2", doc("s2", serde_json::json!({"other": 1})), false).await.unwrap();
+            db.set(&scoll, "s3", doc("s3", serde_json::json!({"opt": null})), false).await.unwrap();
+            db.set(&scoll, "s4", doc("s4", serde_json::json!({"opt": "x"})), false).await.unwrap();
+            assert!(db.set(&scoll, "s5", doc("s5", serde_json::json!({"opt": "x"})), false).await.is_err());
+            let listed = db.list_indexes(&scoll).await.unwrap();
+            assert!(listed.iter().any(|i| i.sparse && i.unique && i.fields == vec!["opt".to_string()]));
+        }
 
         if caps.supports_drop_index {
             db.drop_index(&coll, want_simple).await.unwrap();
@@ -3349,6 +3408,25 @@ pub mod conformance {
                 HashMap::new()
             };
             data.extend(doc.data);
+            // Unique enforcement (reference-driver parity): present,
+            // non-null values of unique-indexed fields must be held by
+            // at most one doc (absent/null exempt — SQL NULL parity,
+            // which is also the sparse-unique rule).
+            {
+                let idxs = self.indexes.lock().unwrap().get(collection).cloned().unwrap_or_default();
+                for info in idxs.iter().filter(|i| i.unique) {
+                    for f in &info.fields {
+                        if let Some(v) = data.get(f).filter(|v| !v.is_null()) {
+                            if let Some(other) = table.iter().find(|(oid, od)| {
+                                *oid != id && od.data.get(f) == Some(v)
+                            }) {
+                                let _ = other;
+                                return Err(AppError::AlreadyExists);
+                            }
+                        }
+                    }
+                }
+            }
             let out = Doc { id: id.to_string(), data };
             table.insert(id.to_string(), out.clone());
             Ok(out)
@@ -3371,6 +3449,7 @@ pub mod conformance {
                 name: spec.name.clone().unwrap_or_else(|| auto_index_name(spec)),
                 fields: spec.fields.clone(),
                 unique: spec.unique,
+                sparse: spec.sparse,
                 kind: spec.kind,
             };
             self.indexes.lock().unwrap().entry(collection.into()).or_default().push(info.clone());

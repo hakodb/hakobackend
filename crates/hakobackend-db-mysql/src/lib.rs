@@ -29,7 +29,7 @@ impl MysqlDb {
 
     async fn ensure_registry(&self) -> Result<(), AppError> {
         sqlx::query(
-            "CREATE TABLE IF NOT EXISTS `__ub_indexes` (collection VARCHAR(255) NOT NULL, name VARCHAR(191) NOT NULL, fields TEXT NOT NULL, `unique` BOOLEAN NOT NULL DEFAULT FALSE, kind VARCHAR(16) NOT NULL, ddl VARCHAR(191) NOT NULL DEFAULT '', PRIMARY KEY (collection(191), name))",
+            "CREATE TABLE IF NOT EXISTS `__ub_indexes` (collection VARCHAR(255) NOT NULL, name VARCHAR(191) NOT NULL, fields TEXT NOT NULL, `unique` BOOLEAN NOT NULL DEFAULT FALSE, kind VARCHAR(16) NOT NULL, ddl VARCHAR(191) NOT NULL DEFAULT '', sparse BOOLEAN NOT NULL DEFAULT FALSE, PRIMARY KEY (collection(191), name))",
         )
         .execute(&self.pool)
         .await
@@ -51,14 +51,33 @@ impl MysqlDb {
                 .await
                 .map_err(|_| AppError::Internal("db error".into()))?;
         }
+        // Sparse column (#157): recorded for reporting; MySQL has no
+        // partial indexes, but its unique NULL-distinct semantics give
+        // the same observable behavior (absent => JSON_EXTRACT NULL).
+        let has_sparse: Option<String> = sqlx::query(
+            "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '__ub_indexes' AND COLUMN_NAME = 'sparse'",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| AppError::Internal("db error".into()))?
+        .map(|r| {
+            use sqlx::Row;
+            r.get("COLUMN_NAME")
+        });
+        if has_sparse.is_none() {
+            sqlx::query("ALTER TABLE `__ub_indexes` ADD COLUMN sparse BOOLEAN NOT NULL DEFAULT FALSE")
+                .execute(&self.pool)
+                .await
+                .map_err(|_| AppError::Internal("db error".into()))?;
+        }
         Ok(())
     }
 
     /// Find an index by logical name (used for idempotent create).
     async fn find_index(&self, collection: &str, name: &str) -> Result<Option<IndexInfo>, AppError> {
         self.ensure_registry().await?;
-        let row: Option<(String, String, i8, String)> =
-            sqlx::query("SELECT name, fields, `unique`, kind FROM `__ub_indexes` WHERE collection = ? AND name = ?")
+        let row: Option<(String, String, i8, String, i8)> =
+            sqlx::query("SELECT name, fields, `unique`, kind, sparse FROM `__ub_indexes` WHERE collection = ? AND name = ?")
                 .bind(collection)
                 .bind(name)
                 .fetch_optional(&self.pool)
@@ -66,9 +85,9 @@ impl MysqlDb {
                 .map_err(|_| AppError::Internal("db error".into()))?
                 .map(|r| {
                     use sqlx::Row;
-                    (r.get("name"), r.get("fields"), r.get("unique"), r.get("kind"))
+                    (r.get("name"), r.get("fields"), r.get("unique"), r.get("kind"), r.get("sparse"))
                 });
-        Ok(row.map(|(name, fields_json, unique, kind_s)| {
+        Ok(row.map(|(name, fields_json, unique, kind_s, sparse)| {
             let kind = match kind_s.as_str() {
                 "composite" => IndexKind::Composite,
                 "fts" => IndexKind::FullText,
@@ -79,7 +98,7 @@ impl MysqlDb {
                 .and_then(|v| v.as_array().cloned())
                 .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
                 .unwrap_or_default();
-            IndexInfo { name, fields, unique: unique != 0, kind }
+            IndexInfo { name, fields, unique: unique != 0, sparse: sparse != 0, kind }
         }))
     }
 
@@ -890,22 +909,23 @@ impl Database for MysqlDb {
             IndexKind::Vector => "vector",
             IndexKind::Traverse => "traverse",
         };
-        sqlx::query("INSERT INTO `__ub_indexes` (collection, name, fields, `unique`, kind, ddl) VALUES (?,?,?,?,?,?) ON DUPLICATE KEY UPDATE fields = VALUES(fields), `unique` = VALUES(`unique`), kind = VALUES(kind), ddl = VALUES(ddl)")
+        sqlx::query("INSERT INTO `__ub_indexes` (collection, name, fields, `unique`, kind, ddl, sparse) VALUES (?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE fields = VALUES(fields), `unique` = VALUES(`unique`), kind = VALUES(kind), ddl = VALUES(ddl), sparse = VALUES(sparse)")
             .bind(collection)
             .bind(&logical)
             .bind(&fields_json)
             .bind(if spec.unique { 1 } else { 0 })
             .bind(kind)
             .bind(&physical)
+            .bind(if spec.sparse { 1 } else { 0 })
             .execute(&self.pool)
             .await
             .map_err(|_| AppError::Internal("db error".into()))?;
-        Ok(IndexInfo { name: logical, fields: spec.fields.clone(), unique: spec.unique, kind: spec.kind })
+        Ok(IndexInfo { name: logical, fields: spec.fields.clone(), unique: spec.unique, sparse: spec.sparse, kind: spec.kind })
     }
 
     async fn list_indexes(&self, collection: &str) -> Result<Vec<IndexInfo>, AppError> {
         self.ensure_registry().await?;
-        let rows = sqlx::query("SELECT name, fields, `unique`, kind FROM `__ub_indexes` WHERE collection = ?")
+        let rows = sqlx::query("SELECT name, fields, `unique`, kind, sparse FROM `__ub_indexes` WHERE collection = ?")
             .bind(collection)
             .fetch_all(&self.pool)
             .await
@@ -924,7 +944,7 @@ impl Database for MysqlDb {
                     .and_then(|v| v.as_array().cloned())
                     .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
                     .unwrap_or_default();
-                IndexInfo { name: r.get("name"), fields, unique: r.get::<i8, _>("unique") != 0, kind }
+                IndexInfo { name: r.get("name"), fields, unique: r.get::<i8, _>("unique") != 0, sparse: r.get::<i8, _>("sparse") != 0, kind }
             })
             .collect())
     }

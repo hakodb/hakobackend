@@ -633,7 +633,7 @@ mod tests {
             Ok(())
         }
         async fn create_vector_index(&self, _c: &str, s: &VectorIndexSpec) -> Result<IndexInfo, AppError> {
-            Ok(IndexInfo { name: format!("vector({})", s.field), kind: IndexKind::Vector, fields: vec![s.field.clone()], unique: false })
+            Ok(IndexInfo { name: format!("vector({})", s.field), kind: IndexKind::Vector, fields: vec![s.field.clone()], unique: false, sparse: false })
         }
         async fn vector_search(&self, _c: &str, _f: &str, _q: &[f32], _k: usize, _m: VectorMetric) -> Result<Vec<ScoredDoc>, AppError> {
             let past = now_micros() - 1_000_000;
@@ -664,7 +664,7 @@ mod tests {
             Ok(false)
         }
         async fn create_traverse_index(&self, c: &str) -> Result<IndexInfo, AppError> {
-            Ok(IndexInfo { name: format!("traverse({c})"), kind: IndexKind::Traverse, fields: vec![], unique: false })
+            Ok(IndexInfo { name: format!("traverse({c})"), kind: IndexKind::Traverse, fields: vec![], unique: false, sparse: false })
         }
         async fn traverse_search(
             &self, _c: &str, _id: &str, _d: TraverseDirection, _e: Option<&str>,

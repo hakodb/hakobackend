@@ -69,7 +69,7 @@ like a sequential put-after-delete. Result shapes: batch → every op `{id, succ
 
 | HTTP | Policy slot | Trait call | Status |
 |---|---|---|---|
-| `POST /api/indexes {collection, fields[], name?, unique?, kind?}` | Update | `create_index` | 200 `{success, index}` / 400 |
+| `POST /api/indexes {collection, fields[], name?, unique?, sparse?, kind?}` | Update | `create_index` | 200 `{success, index}` / 400 |
 | `GET /api/indexes?collection=` | List | `list_indexes` | 200 / 400 |
 | `DELETE /api/indexes?collection=&name=` | Update | `drop_index` | 200 `{success}` / 400 / 404 |
 | `PUT /api/schema/{collection} {fields:[{name, kind, required?, default?}]}` | Update (fields-ruled denied) | `set_schema` (engine gate; kinds: string/int/float/bool/null/array/map/bytes/timestamp/any) | 200 `{success, schema}` / 400 / 403 / 501 (non-hako drivers) |
@@ -151,6 +151,15 @@ Schema semantics (#156, hako/cluster only): declarations constrain only named to
 - `kind`: `simple` (default, exactly 1 field), `composite` (>1 field, requires
   `supports_composite`), `fts` (1 field, requires `supports_fts`).
 - `unique`: honored where the driver supports it; otherwise a clear 400 (never silent).
+- `sparse` (#157): only with `unique: true` (400 otherwise — sparse is inert
+  for non-unique indexes in the engine). Docs where any indexed field is
+  absent or null are not indexed/claimed: any number of field-less docs
+  coexist, present values stay unique, and the flag round-trips in the
+  index info (`sparse: true`). SQLite/Postgres implement it as a partial
+  unique index; MySQL has no partial indexes but its NULL-distinct unique
+  semantics already give the same observable behavior; on hako the
+  shadow-registry enforcement treats absent/null as unclaimed (SQL NULL
+  parity) and the flag is persisted with the unique declaration.
 - `name` optional; drivers without naming (HakoDB) auto-generate deterministically
   (`field`, `composite(a+b)`, `fts(body)`).
 - Drop: hako drops natively (all kinds; engine drop is idempotent, the
