@@ -48,6 +48,9 @@ const AUDIENCE: &str = "ub";
 #[derive(Debug, Clone)]
 pub struct LocalConfig {
     pub jwt_secret: Vec<u8>,
+    /// Previous signing secret (#40 rotation window): verification (and
+    /// DPoP jkt decoding) accepts it; signing always uses `jwt_secret`.
+    pub jwt_secret_previous: Option<Vec<u8>>,
     pub access_ttl_secs: u64,
     pub refresh_ttl_secs: u64,
     pub password_min_length: usize,
@@ -57,12 +60,38 @@ pub struct LocalConfig {
 }
 
 impl LocalConfig {
-    pub fn from_env() -> Result<Self, String> {
-        let jwt_secret = std::env::var("UB_LOCAL_JWT_SECRET")
-            .map_err(|_| "auth local requires env UB_LOCAL_JWT_SECRET (min 32 random characters)".to_string())?;
-        if jwt_secret.len() < 32 {
-            return Err("UB_LOCAL_JWT_SECRET too short (min 32 characters)".into());
+    /// Resolve one secret (#40): `_FILE` (path to a secret file, trimmed)
+    /// wins over the plain env value; min 32 chars enforced fail-closed.
+    fn resolve_secret(plain: Option<String>, file: Option<String>, label: &str) -> Result<Option<Vec<u8>>, String> {
+        let raw = match file.filter(|s| !s.is_empty()) {
+            Some(path) => Some(
+                std::fs::read_to_string(&path)
+                    .map_err(|e| format!("{label}_FILE {path}: {e}"))?
+                    .trim()
+                    .to_string(),
+            ),
+            None => plain,
+        };
+        match raw {
+            Some(v) if v.len() >= 32 => Ok(Some(v.into_bytes())),
+            Some(_) => Err(format!("{label} too short (min 32 characters)")),
+            None => Ok(None),
         }
+    }
+
+    fn secret_from_env(label: &str) -> Result<Option<Vec<u8>>, String> {
+        Self::resolve_secret(
+            std::env::var(label).ok(),
+            std::env::var(format!("{label}_FILE")).ok(),
+            label,
+        )
+    }
+
+    pub fn from_env() -> Result<Self, String> {
+        let jwt_secret = Self::secret_from_env("UB_LOCAL_JWT_SECRET")?.ok_or(
+            "auth local requires env UB_LOCAL_JWT_SECRET or UB_LOCAL_JWT_SECRET_FILE (min 32 random characters)",
+        )?;
+        let jwt_secret_previous = Self::secret_from_env("UB_LOCAL_JWT_SECRET_PREVIOUS")?;
         let num = |k: &str, d: u64| {
             std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
         };
@@ -75,7 +104,8 @@ impl LocalConfig {
             return Err("UB_LOCAL_ARGON2_* out of range (m 8..=1048576 KB, t/p 1..=16)".into());
         }
         Ok(Self {
-            jwt_secret: jwt_secret.into_bytes(),
+            jwt_secret,
+            jwt_secret_previous,
             access_ttl_secs: num("UB_LOCAL_ACCESS_TTL", 600),
             refresh_ttl_secs: num("UB_LOCAL_REFRESH_TTL", 30 * 86400),
             password_min_length: num("UB_LOCAL_PASSWORD_MIN", 8) as usize,
@@ -97,6 +127,8 @@ pub struct LocalAuth {
     identity: Identity,
     dpop_mode: std::sync::Mutex<DpopMode>,
     dpop_replay: std::sync::Mutex<dpop::ReplayCache>,
+    /// Last webhook delivery per (uid, purpose) (#170 wave-3 M3 cooldown).
+    webhook_last: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
 }
 
 impl LocalAuth {
@@ -110,6 +142,7 @@ impl LocalAuth {
             identity,
             dpop_mode: std::sync::Mutex::new(DpopMode::from_env()),
             dpop_replay: std::sync::Mutex::new(dpop::ReplayCache::default()),
+            webhook_last: std::sync::Mutex::new(std::collections::HashMap::new()),
         }))
     }
 
@@ -147,6 +180,7 @@ impl LocalAuth {
         Arc::new(Self {
             cfg: LocalConfig {
                 jwt_secret: vec![7u8; 32],
+                jwt_secret_previous: None,
                 access_ttl_secs: 600,
                 refresh_ttl_secs: 30 * 86400,
                 password_min_length: 8,
@@ -158,6 +192,35 @@ impl LocalAuth {
             identity,
             dpop_mode: Mutex::new(DpopMode::Off),
             dpop_replay: Mutex::new(dpop::ReplayCache::default()),
+            webhook_last: std::sync::Mutex::new(std::collections::HashMap::new()),
+        })
+    }
+
+    /// Test constructor with explicit signing secrets (#40 rotation tests).
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn build_for_test_with_secrets(
+        db: Arc<dyn Database>,
+        identity: Identity,
+        secret: Vec<u8>,
+        previous: Option<Vec<u8>>,
+    ) -> Arc<Self> {
+        use std::sync::Mutex;
+        Arc::new(Self {
+            cfg: LocalConfig {
+                jwt_secret: secret,
+                jwt_secret_previous: previous,
+                access_ttl_secs: 600,
+                refresh_ttl_secs: 30 * 86400,
+                password_min_length: 8,
+                argon2_m_kb: 19456,
+                argon2_t_cost: 2,
+                argon2_p_cost: 1,
+            },
+            db,
+            identity,
+            dpop_mode: Mutex::new(DpopMode::Off),
+            dpop_replay: Mutex::new(dpop::ReplayCache::default()),
+            webhook_last: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -167,6 +230,7 @@ impl LocalAuth {
         Arc::new(Self {
             cfg: LocalConfig {
                 jwt_secret: vec![0u8; 32],
+                jwt_secret_previous: None,
                 access_ttl_secs: 600,
                 refresh_ttl_secs: 30 * 86400,
                 password_min_length: 8,
@@ -178,6 +242,7 @@ impl LocalAuth {
             identity: Identity::default(),
             dpop_mode: Mutex::new(DpopMode::Off),
             dpop_replay: Mutex::new(dpop::ReplayCache::default()),
+            webhook_last: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -440,6 +505,10 @@ impl LocalAuth {
             .await
             .map_err(internal)?
             .ok_or(AppError::NotFound)?;
+        // Single active token per (uid, purpose) (#170 wave-3 M3): burn
+        // siblings at issuance so accumulation stays bounded and only the
+        // newest delivered token is live.
+        self.purge_sibling_tokens(uid, purpose).await;
         let raw = rand_hex(32);
         let now = now_secs();
         let exp: i64 = (now + ttl as u64) as i64;
@@ -460,6 +529,22 @@ impl LocalAuth {
         Ok((raw, exp))
     }
 
+    /// Webhook-delivery cooldown (#170 wave-3 M3): true (and records the
+    /// attempt) only if no delivery for this (uid, purpose) went out in
+    /// the last 60s — bounds anonymous-triggered webhook/mail flooding.
+    pub fn try_reserve_webhook(&self, uid: &str, purpose: &str) -> bool {
+        let key = format!("{uid}:{purpose}");
+        let mut m = self.webhook_last.lock().unwrap();
+        let now = std::time::Instant::now();
+        if let Some(last) = m.get(&key) {
+            if now.duration_since(*last) < std::time::Duration::from_secs(60) {
+                return false;
+            }
+        }
+        m.insert(key, now);
+        true
+    }
+
     /// Resolve a user by login identifier for reset requests: `None` on
     /// zero/ambiguous hits (anti-enumeration), internal errors propagate.
     pub async fn user_for_reset(&self, login: &str) -> Result<Option<Doc>, AppError> {
@@ -470,17 +555,27 @@ impl LocalAuth {
         }
     }
 
-    /// Burn-and-check a presented token: the doc is deleted on ANY
-    /// presentation (single-use even across purpose confusion), then
-    /// purpose + expiry are verified. Denials are uniformly PermissionDenied.
+    /// Burn-and-check a presented token (#170 wave-3 H1): the claim runs
+    /// as ONE serializable transaction (Delete records the doc in the
+    /// read-set), so two concurrent presentations cannot both win on
+    /// drivers whose plain delete is get-then-delete. A conflicted loser's
+    /// commit fails and maps to the same uniform PermissionDenied. The
+    /// delete happens on ANY presentation (purpose confusion included);
+    /// purpose + expiry are then verified on the claimed doc.
     async fn consume_action_token(&self, raw: &str, purpose: &str) -> Result<Doc, AppError> {
         let id = sha_hex(raw);
-        let prev = self
-            .db
-            .delete(ACTION_TOKENS_COLLECTION, &id)
-            .await
-            .map_err(internal)?
-            .ok_or(AppError::PermissionDenied)?;
+        let ops = vec![hakobackend_core::TxOp {
+            collection: ACTION_TOKENS_COLLECTION.to_string(),
+            id: id.clone(),
+            kind: hakobackend_core::TxOpKind::Delete,
+            doc: None,
+        }];
+        let mut out = match self.db.run_transaction(ops).await {
+            Ok(o) => o,
+            Err(hakobackend_core::AppError::Conflict(_)) => return Err(AppError::PermissionDenied),
+            Err(e) => return Err(e),
+        };
+        let prev = out.pop().and_then(|o| o.doc).ok_or(AppError::PermissionDenied)?;
         if prev.data.get("purpose").and_then(|v| v.as_str()) != Some(purpose) {
             return Err(AppError::PermissionDenied);
         }
@@ -521,21 +616,32 @@ impl LocalAuth {
     /// Confirm email verification (#170): stamps `email_verified_at` on
     /// the user doc (the `email_verified="true"` claim mints from it at
     /// next login/refresh) and burns sibling verify tokens.
-    pub async fn confirm_email_verification(&self, raw: &str) -> Result<(), AppError> {
+    pub async fn confirm_email_verification(&self, raw: &str) -> Result<String, AppError> {
         let tok = self.consume_action_token(raw, PURPOSE_VERIFY).await?;
         let uid = tok.data.get("uid").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let mut doc = self.load_user_doc(&uid).await?;
-        doc.data.insert("email_verified_at".to_string(), serde_json::Value::from(now_secs()));
-        self.db.set(self.users(), &doc.id.clone(), doc, false).await.map_err(internal)?;
+        let doc = self.load_user_doc(&uid).await?;
+        // The verified address must be the token's snapshot (#170 wave-3
+        // M2): if the doc email changed since issuance, the stamp must
+        // not silently transfer to the new address.
+        let snapshot = tok.data.get("email").and_then(|v| v.as_str()).unwrap_or("");
+        let current = doc.data.get("email").and_then(|v| v.as_str()).unwrap_or("");
+        if snapshot.is_empty() || snapshot != current {
+            return Err(AppError::PermissionDenied);
+        }
+        let patch = Doc {
+            id: uid.clone(),
+            data: [("email_verified_at".to_string(), serde_json::Value::from(now_secs()))].into_iter().collect(),
+        };
+        self.db.set(self.users(), &uid, patch, true).await.map_err(internal)?;
         self.purge_sibling_tokens(&uid, PURPOSE_VERIFY).await;
-        Ok(())
+        Ok(uid)
     }
 
     /// Confirm a password reset (#170): length is checked BEFORE the
     /// token burns (a typo must not consume the token); on success the
     /// hash rotates, every session is revoked, and sibling reset tokens
     /// are burned.
-    pub async fn confirm_password_reset(&self, raw: &str, new_password: &str) -> Result<(), AppError> {
+    pub async fn confirm_password_reset(&self, raw: &str, new_password: &str) -> Result<String, AppError> {
         if new_password.len() < self.cfg.password_min_length {
             return Err(AppError::BadRequest(
                 format!("password must be at least {} characters", self.cfg.password_min_length).into(),
@@ -543,13 +649,17 @@ impl LocalAuth {
         }
         let tok = self.consume_action_token(raw, PURPOSE_RESET).await?;
         let uid = tok.data.get("uid").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let mut doc = self.load_user_doc(&uid).await?;
+        let _doc = self.load_user_doc(&uid).await?;
         let hash = hash_password(new_password.to_string(), &self.cfg).await?;
-        doc.data.insert(PASSWORD_FIELD.to_string(), serde_json::Value::String(hash));
-        self.db.set(self.users(), &doc.id.clone(), doc, false).await.map_err(internal)?;
+        // Single-field merge (#170 wave-3 L5): no whole-doc replace window.
+        let patch = Doc {
+            id: uid.clone(),
+            data: [(PASSWORD_FIELD.to_string(), serde_json::Value::String(hash))].into_iter().collect(),
+        };
+        self.db.set(self.users(), &uid, patch, true).await.map_err(internal)?;
         self.revoke_user(&uid).await?;
         self.purge_sibling_tokens(&uid, PURPOSE_RESET).await;
-        Ok(())
+        Ok(uid)
     }
 
     /// Login via an external provider (OAuth result): find-or-create the user document
@@ -629,17 +739,27 @@ impl LocalAuth {
         .map_err(internal)
     }
 
+    /// Decode an access token with full verification (#40): current
+    /// secret first, previous secret (rotation window) as fallback.
+    fn decode_access(&self, token: &str) -> Result<jsonwebtoken::TokenData<AccessClaims>, AppError> {
+        let try_decode = |secret: &[u8]| {
+            let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
+            validation.set_audience(&[AUDIENCE]);
+            validation.set_issuer(&[ISSUER]);
+            jsonwebtoken::decode(token, &jsonwebtoken::DecodingKey::from_secret(secret), &validation)
+        };
+        match try_decode(&self.cfg.jwt_secret) {
+            Ok(d) => Ok(d),
+            Err(_) => match &self.cfg.jwt_secret_previous {
+                Some(prev) => try_decode(prev).map_err(|_| AppError::PermissionDenied),
+                None => Err(AppError::PermissionDenied),
+            },
+        }
+    }
+
     /// cnf.jkt of this token (None = plain bearer). Decode ONCE with full verification.
     pub fn bound_jkt(&self, access_token: &str) -> Result<Option<String>, AppError> {
-        let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
-        validation.set_audience(&[AUDIENCE]);
-        validation.set_issuer(&[ISSUER]);
-        let data: jsonwebtoken::TokenData<AccessClaims> = jsonwebtoken::decode(
-            access_token,
-            &jsonwebtoken::DecodingKey::from_secret(&self.cfg.jwt_secret),
-            &validation,
-        )
-        .map_err(|_| AppError::PermissionDenied)?;
+        let data = self.decode_access(access_token)?;
         Ok(data.claims.cnf.map(|c| c.jkt))
     }
 
@@ -778,15 +898,7 @@ impl AuthProvider for LocalAuth {
     }
 
     async fn verify(&self, token: &str) -> Result<Claims, AppError> {
-        let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
-        validation.set_audience(&[AUDIENCE]);
-        validation.set_issuer(&[ISSUER]);
-        let data: jsonwebtoken::TokenData<AccessClaims> = jsonwebtoken::decode(
-            token,
-            &jsonwebtoken::DecodingKey::from_secret(&self.cfg.jwt_secret),
-            &validation,
-        )
-        .map_err(|_| AppError::PermissionDenied)?;
+        let data = self.decode_access(token)?;
         Ok(Claims {
             provider: NAME,
             uid: data.claims.sub,
@@ -1010,6 +1122,7 @@ mod tests {
             identity: Identity::default(),
             dpop_mode: std::sync::Mutex::new(DpopMode::Off),
             dpop_replay: std::sync::Mutex::new(dpop::ReplayCache::default()),
+            webhook_last: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -1028,6 +1141,7 @@ mod tests {
             identity: Identity { attrs: vec!["role".into(), "status".into()], ..Default::default() },
             dpop_mode: std::sync::Mutex::new(DpopMode::Off),
             dpop_replay: std::sync::Mutex::new(dpop::ReplayCache::default()),
+            webhook_last: std::sync::Mutex::new(std::collections::HashMap::new()),
         });
         let mut profile = HashMap::new();
         profile.insert("nick".into(), serde_json::Value::String("svc".into()));
@@ -1138,6 +1252,7 @@ mod tests {
                 },
                 dpop_mode: std::sync::Mutex::new(DpopMode::Off),
                 dpop_replay: std::sync::Mutex::new(dpop::ReplayCache::default()),
+            webhook_last: std::sync::Mutex::new(std::collections::HashMap::new()),
             })
         };
         let mut profile = HashMap::new();
@@ -1276,6 +1391,7 @@ mod tests {
             identity: Identity::default(),
             dpop_mode: std::sync::Mutex::new(DpopMode::Off),
             dpop_replay: std::sync::Mutex::new(dpop::ReplayCache::default()),
+            webhook_last: std::sync::Mutex::new(std::collections::HashMap::new()),
         });
         assert!(a.register(Some("u".into()), None, "pendek8c", HashMap::new()).await.is_err());
         a.register(Some("u".into()), None, "cukup-panjang-12", HashMap::new()).await.unwrap();
@@ -1303,6 +1419,7 @@ mod tests {
             identity: Identity::default(),
             dpop_mode: std::sync::Mutex::new(DpopMode::Off),
             dpop_replay: std::sync::Mutex::new(dpop::ReplayCache::default()),
+            webhook_last: std::sync::Mutex::new(std::collections::HashMap::new()),
         });
         a.register(Some("v".into()), None, "rahasia123", HashMap::new()).await.unwrap();
         assert!(a.login("v", "rahasia123", None).await.is_ok());

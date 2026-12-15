@@ -393,8 +393,10 @@ maps one client shape onto one target path + query, e.g.
 - Load-time guards (fail-closed, refuse to boot): pattern must start
   with `/api/alias/`; target must stay under `/api/` and must not chain
   into `/api/alias/`; every `{name}` must resolve to a capture;
-  duplicates refused. Realtime lanes (`/ws`, `/api/stream/*`) cannot be
-  targets (long-lived subscriptions cannot survive a redispatch).
+  duplicates refused. Realtime lanes (`/ws`, `/api/stream/*`) and the
+  auth/admin lanes (`/api/auth/*`, `/api/admin/*`) cannot be targets
+  (redispatches run without the strict auth limiter and long-lived
+  subscriptions cannot survive a redispatch).
 - Per-db entries (#165, multidb §16): an optional `db = "app1"` on a
   declaration scopes it to requests resolved to that database (absent
   `?db=` counts as `default`); db-less entries match any db, and the

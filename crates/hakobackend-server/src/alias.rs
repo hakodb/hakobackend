@@ -201,6 +201,12 @@ pub fn compile(pattern: &str, target_path: &str, target_query: &str, db: Option<
     if target_path == "/ws" || target_path.starts_with("/api/stream/") {
         return Err(format!("alias target must not be a realtime lane: {target_path}"));
     }
+    // Auth/admin lanes refuse too (#170 wave-3 L8): the bare redispatch
+    // table carries no strict auth limiter, so an aliased confirm/reset
+    // endpoint would silently downgrade to the loose global limiter.
+    if target_path == "/api/auth" || target_path.starts_with("/api/auth/") || target_path == "/api/admin" || target_path.starts_with("/api/admin/") {
+        return Err(format!("alias target must not be an auth/admin lane: {target_path}"));
+    }
     check_template(target_path, &params, "target_path")?;
     check_template(target_query, &params, "target_query")?;
     Ok(Alias {
@@ -375,12 +381,57 @@ impl AliasTable {
     }
 }
 
+/// Percent-decode one query component (#170 wave-3 M4): %XX bytes decode,
+/// invalid escapes stay raw. Lossy UTF-8 (db names are ASCII-restricted).
+fn pct_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(n) = u8::from_str_radix(hex, 16) {
+                out.push(n);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Decoded key of one raw `k=v` pair (M4: `d%62` must compare as `db`).
+fn decoded_key(pair: &str) -> String {
+    pct_decode(pair.split('=').next().unwrap_or(""))
+}
+
+/// Resolve the request db for per-db alias matching (#165/#170 M4):
+/// decoded key + value, last `db` wins (mirrors downstream HashMap
+/// parsing); invalid names fall back to `default` for MATCHING only —
+/// the dispatched handler still 400s on them.
+pub fn request_db(query: Option<&str>) -> String {
+    query
+        .and_then(|q| {
+            q.split('&')
+                .filter_map(|p| {
+                    let (k, v) = p.split_once('=')?;
+                    (pct_decode(k) == "db").then(|| pct_decode(v))
+                })
+                .last()
+        })
+        .filter(|d| hakobackend_core::valid_db_name(d))
+        .unwrap_or_else(|| "default".to_string())
+}
+
 /// Merge alias query (defaults) with the request query (wins).
-/// Both are raw `k=v&...` strings; request keys shadow alias keys
-/// (exact key match) — EXCEPT `db` (issue #13): namespace authority
-/// is alias-wins, so a request query can never escape an alias-pinned
-/// database. Order: surviving alias pairs first, then the request
-/// pairs verbatim.
+/// Both are raw `k=v&...` strings; request keys shadow alias keys —
+/// EXCEPT `db` (issue #13): namespace authority is alias-wins, so a
+/// request query can never escape an alias-pinned database. Keys are
+/// compared percent-DECODED (#170 wave-3 M4: an encoded `d%62` key must
+/// not slip past the pin into downstream last-wins parsing). Order:
+/// surviving alias pairs first, then the request pairs verbatim.
 pub fn merge_query(alias_q: &str, req_q: Option<&str>) -> String {
     let req_q = req_q.unwrap_or("");
     if alias_q.is_empty() {
@@ -389,28 +440,26 @@ pub fn merge_query(alias_q: &str, req_q: Option<&str>) -> String {
     if req_q.is_empty() {
         return alias_q.to_string();
     }
-    let req_keys: std::collections::HashSet<&str> = req_q
-        .split('&')
-        .map(|p| p.split('=').next().unwrap_or(""))
-        .collect();
+    let req_keys: std::collections::HashSet<String> =
+        req_q.split('&').map(decoded_key).collect();
     let mut parts: Vec<&str> = alias_q
         .split('&')
         .filter(|p| {
-            let k = p.split('=').next().unwrap_or("");
+            let k = decoded_key(p);
             // ponytail: one hardcoded exception, not a parameter — `db`
             // is the only key with authority semantics; everything else
             // keeps request-wins. A second such key would warrant a set.
-            k == "db" || !req_keys.contains(k)
+            k == "db" || !req_keys.contains(&k)
         })
         .collect();
     // Alias-pinned db must be SINGULAR downstream (duplicate `db` keys
     // parse last-wins, which would hand victory back to the request).
     // Drop the request's db pair when the alias pins one.
-    let alias_pins_db = alias_q.split('&').any(|p| p.split('=').next().unwrap_or("") == "db");
+    let alias_pins_db = alias_q.split('&').any(|p| decoded_key(p) == "db");
     parts.extend(
         req_q
             .split('&')
-            .filter(|p| !alias_pins_db || p.split('=').next().unwrap_or("") != "db"),
+            .filter(|p| !alias_pins_db || decoded_key(p) != "db"),
     );
     parts.join("&")
 }
@@ -483,6 +532,23 @@ mod tests {
         assert_eq!(merge_query("db=a", Some("db=b")), "db=a");
         // No alias pin: request db passes through untouched.
         assert_eq!(merge_query("x=1", Some("db=b")), "x=1&db=b");
+        // Percent-encoded key cannot escape the pin (#170 wave-3 M4):
+        // `d%62` decodes to `db` and is dropped like a literal db pair.
+        assert_eq!(merge_query("db=a", Some("d%62=b")), "db=a");
+        assert_eq!(merge_query("db=a&x=1", Some("d%62=b&x=2")), "db=a&x=2");
+    }
+
+    /// Request-db resolution (#170 wave-3 M4): decoded key+value,
+    /// last wins, invalid names fall back to default for matching.
+    #[test]
+    fn request_db_decoding() {
+        assert_eq!(request_db(Some("db=app1")), "app1");
+        assert_eq!(request_db(Some("db=%61pp1")), "app1");
+        assert_eq!(request_db(Some("d%62=app1")), "app1");
+        assert_eq!(request_db(Some("x=1&db=app1&db=app2")), "app2");
+        assert_eq!(request_db(Some("db=a/b")), "default");
+        assert_eq!(request_db(Some("x=1")), "default");
+        assert_eq!(request_db(None), "default");
     }
 
     #[test]
@@ -508,6 +574,10 @@ mod tests {
         // Realtime lanes cannot be alias targets (no redispatch for
         // long-lived subscriptions).
         assert!(compile("/api/alias/a/:x", "/ws", "", None).is_err());
+        // Auth/admin lanes refuse too (#170 wave-3 L8: strict-limiter
+        // downgrade via the bare redispatch table).
+        assert!(compile("/api/alias/a/:x", "/api/auth/login", "", None).is_err());
+        assert!(compile("/api/alias/a/:x", "/api/admin/policy/eval", "", None).is_err());
         assert!(compile("/api/alias/a/:x", "/api/stream/c", "", None).is_err());
         assert!(compile_all(&[
             ("/api/alias/a/:x".into(), "/api/x".into(), "".into(), None),

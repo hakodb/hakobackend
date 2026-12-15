@@ -961,6 +961,35 @@ pub fn tls_pair(cfg: &UbConfig) -> Result<Option<(String, String)>, String> {
     }
 }
 
+/// `[databases]` entry validation (#170 wave-3 L2): shared by boot
+/// `validate()` and `open_dbs` (boot + reload), so illegal names,
+/// empty data, a `default` squatter, or sync-flag combos refuse
+/// BEFORE anything opens — never mid-open with partial state.
+pub fn validate_databases(
+    databases: &std::collections::HashMap<String, DbEntry>,
+    sync_present: bool,
+) -> Result<(), String> {
+    // Multidatabase (issue #13 + #164): every driver opens each entry
+    // as its own instance. Socket peering is single-database topology.
+    if !databases.is_empty() && sync_present {
+        return Err("sync_serve/sync_peer are single-database only; remove [databases] or the sync flags (one instance per database for peering)".into());
+    }
+    for (name, entry) in databases {
+        if entry.data().is_empty() {
+            return Err(format!("database `{name}` has empty data path"));
+        }
+    }
+    for name in databases.keys() {
+        if !hakobackend_core::valid_db_name(name) {
+            return Err(format!("database name `{name}` illegal (charset/len, no __ prefix)"));
+        }
+    }
+    if databases.contains_key("default") {
+        return Err("[databases] must not name `default` (that is `data`)".into());
+    }
+    Ok(())
+}
+
 /// Dry validation: known driver + parseable rules + openable auth spec + valid indexes.
 pub fn validate(cfg: &UbConfig) -> Result<String, String> {
     if !KNOWN_DRIVERS.contains(&cfg.driver.as_str()) {
@@ -991,27 +1020,7 @@ pub fn validate(cfg: &UbConfig) -> Result<String, String> {
     if cfg.file_max_batch < 1 {
         return Err("file_max_batch must be >= 1".into());
     }
-    // Multidatabase (issue #13 + #164): every driver opens each
-    // [databases] entry as its own instance (own dir/file/DSN). Socket
-    // peering is a single-database topology: sync flags with extras
-    // would share one serve path across instances — refuse at boot
-    // instead (run one instance per database for peering).
-    if !cfg.databases.is_empty() && (cfg.sync_serve.is_some() || !cfg.sync_peer.is_empty()) {
-        return Err("sync_serve/sync_peer are single-database only; remove [databases] or the sync flags (one instance per database for peering)".into());
-    }
-    for (name, entry) in &cfg.databases {
-        if entry.data().is_empty() {
-            return Err(format!("database `{name}` has empty data path"));
-        }
-    }
-    for name in cfg.databases.keys() {
-        if !hakobackend_core::valid_db_name(name) {
-            return Err(format!("database name `{name}` illegal (charset/len, no __ prefix)"));
-        }
-    }
-    if cfg.databases.contains_key("default") {
-        return Err("[databases] must not name `default` (that is `data`)".into());
-    }
+    validate_databases(&cfg.databases, cfg.sync_serve.is_some() || !cfg.sync_peer.is_empty())?;
     // Cluster tailer (issue hakocluster#23): file-only, default database
     // only, hakocluster driver only. The cluster open re-validates, but
     // config errors deserve config-shaped messages at boot.

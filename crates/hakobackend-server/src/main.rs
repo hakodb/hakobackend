@@ -603,11 +603,19 @@ impl PolicyHot {
         }
         let mut base = base.unwrap_or_default();
         for (db, f) in per_db {
-            base.db_defaults.insert(db.clone(), f.defaults.clone());
+            // Collisions refuse to load (#170 wave-3 L1): a per-db file
+            // silently overriding a global constraint (or vice versa)
+            // would widen access at a security boundary. Boot fails
+            // closed; hot-reload keeps the old policy.
+            if base.db_defaults.insert(db.clone(), f.defaults.clone()).is_some() {
+                return Err(format!("policy collision: db_defaults for `{db}` defined twice"));
+            }
             for (name, pol) in f.collections {
                 let key = format!("{db}.{name}");
                 if base.collections.insert(key.clone(), pol).is_some() {
-                    eprintln!("[ub] WARN: per-db policy {key} overrides the global policy file entry");
+                    return Err(format!(
+                        "policy collision: {key} defined in both the global and the per-db ({db}) policy files"
+                    ));
                 }
             }
         }
@@ -858,6 +866,7 @@ async fn open_dbs(
     engine: Option<&hakobackend_db_hako::EngineKnobs>,
     cluster: Option<&hakobackend_db_hakocluster::ClusterKnobs>,
 ) -> Result<std::collections::HashMap<String, Arc<dyn Database>>, String> {
+    crate::config::validate_databases(extra, sync_serve.is_some() || !sync_peer.is_empty())?;
     let mut m = std::collections::HashMap::new();
     m.insert(
         "default".to_string(),
@@ -7278,19 +7287,9 @@ async fn alias_dispatch(State(s): State<AppState>, req: Request) -> Response {
         return StatusCode::NOT_FOUND.into_response();
     }
     // Per-db entries (#165): resolve the request db for matching only
-    // (invalid names fall back to default here; the dispatched target
-    // handler still 400s on them downstream).
-    let req_db = req
-        .uri()
-        .query()
-        .and_then(|q| {
-            q.split('&')
-                .filter_map(|p| p.strip_prefix("db="))
-                .last()
-                .map(|d| d.to_string())
-        })
-        .filter(|d| hakobackend_core::valid_db_name(d))
-        .unwrap_or_else(|| "default".to_string());
+    // (percent-decoded; invalid names fall back to default here; the
+    // dispatched target handler still 400s on them downstream).
+    let req_db = alias::request_db(req.uri().query());
     let Some((target_path, target_q)) = table.rewrite(sub, &req_db) else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -7540,15 +7539,28 @@ async fn auth_logout(
 const LINKS_COLLECTION: &str = "__auth_links";
 
 async fn apply_link_mapping(db: &dyn Database, ctx: &mut AuthContext) {
-    if let Ok(Some(link)) = db.get(LINKS_COLLECTION, &ctx.uid).await {
-        if let Some(target) = link.data.get("target").and_then(|v| v.as_str()) {
-            if !target.is_empty() && target != ctx.uid {
-                ctx.extra.insert(
-                    "linked_from".to_string(),
-                    serde_json::Value::String(ctx.uid.clone()),
-                );
-                ctx.uid = target.to_string();
+    match db.get(LINKS_COLLECTION, &ctx.uid).await {
+        Ok(Some(link)) => {
+            if let Some(target) = link.data.get("target").and_then(|v| v.as_str()) {
+                // Planted-link guard (#170 wave-3 L4): a link can never
+                // elevate into a service identity or the internal
+                // namespace, however the doc got there.
+                let bad_target = target.starts_with(hakobackend_core::SVC_UID_PREFIX)
+                    || target.split('/').next().is_some_and(|s| s.starts_with("__"));
+                if bad_target {
+                    eprintln!("[ub] WARN: ignoring __auth_links entry for {} with reserved target {target}", ctx.uid);
+                } else if !target.is_empty() && target != ctx.uid {
+                    ctx.extra.insert(
+                        "linked_from".to_string(),
+                        serde_json::Value::String(ctx.uid.clone()),
+                    );
+                    ctx.uid = target.to_string();
+                }
             }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("[ub] WARN: __auth_links lookup failed for {}: {e}", ctx.uid);
         }
     }
 }
@@ -7573,6 +7585,7 @@ fn link_caller(auth: &Option<AuthContext>) -> Result<AuthContext, Response> {
 
 async fn auth_link(
     State(s): State<AppState>,
+    headers: HeaderMap,
     Extension(auth): Extension<Option<AuthContext>>,
     Json(body): Json<LinkBody>,
 ) -> impl IntoResponse {
@@ -7580,6 +7593,7 @@ async fn auth_link(
         Ok(c) => c,
         Err(r) => return r,
     };
+    let ip = audit_ip(&headers, s.limits.trust_proxy);
     let hot = s.hot().await;
     // Raw chain resolution (no link mapping): the presented identity
     // itself is what gets linked.
@@ -7587,6 +7601,15 @@ async fn auth_link(
         .auth
         .resolve(&hot.policy.identity, Some(hot.db.as_ref()), &body.token)
         .await;
+    let Some(p) = presented else {
+        return err(StatusCode::UNAUTHORIZED, "invalid provider token");
+    };
+    // DPoP (#170 wave-3 H2): a presented LOCAL token must prove possession
+    // exactly like a bearer call — a stolen DPoP-bound JWT cannot be
+    // replayed into a persistent link without the key proof.
+    let uri = base_uri(s.tls, &headers, "/api/auth/link");
+    let presented =
+        enforce_dpop(&s, &headers, "POST", &uri, Some(body.token.clone()), Some(p)).await;
     let Some(p) = presented else {
         return err(StatusCode::UNAUTHORIZED, "invalid provider token");
     };
@@ -7601,32 +7624,71 @@ async fn auth_link(
     if existing.is_some() && !already {
         return err(StatusCode::CONFLICT, "provider identity already linked to another account");
     }
-    if !already {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let provider = p.extra.get("provider").cloned().unwrap_or(serde_json::Value::Null);
-        let doc = hakobackend_core::Doc {
-            id: p.uid.clone(),
-            data: [
-                ("target".to_string(), serde_json::Value::String(caller.uid.clone())),
-                ("provider".to_string(), provider),
-                ("linked_at".to_string(), serde_json::Value::from(now)),
-            ]
-            .into_iter()
-            .collect(),
-        };
-        if let Err(e) = hot.db.set(LINKS_COLLECTION, &p.uid, doc, false).await {
-            return driver_err(e);
-        }
-        s.tokcache.clear();
+    if already {
+        audit::auth_link(&caller.uid, &p.uid, &ip);
+        return Json(serde_json::json!({ "success": true, "linked": p.uid, "already": true })).into_response();
     }
-    Json(serde_json::json!({ "success": true, "linked": p.uid, "already": already })).into_response()
+    // Atomic claim (#170 wave-3 M6): Read+Put in one serializable tx — a
+    // concurrent linker commits first and our commit conflicts (mapped
+    // below by re-reading the winner).
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let provider = p.extra.get("provider").cloned().unwrap_or(serde_json::Value::Null);
+    let doc = hakobackend_core::Doc {
+        id: p.uid.clone(),
+        data: [
+            ("target".to_string(), serde_json::Value::String(caller.uid.clone())),
+            ("provider".to_string(), provider),
+            ("linked_at".to_string(), serde_json::Value::from(now)),
+        ]
+        .into_iter()
+        .collect(),
+    };
+    let ops = vec![
+        hakobackend_core::TxOp {
+            collection: LINKS_COLLECTION.into(),
+            id: p.uid.clone(),
+            kind: hakobackend_core::TxOpKind::Read,
+            doc: None,
+        },
+        hakobackend_core::TxOp {
+            collection: LINKS_COLLECTION.into(),
+            id: p.uid.clone(),
+            kind: hakobackend_core::TxOpKind::Put { merge: false, must_exist: false },
+            doc: Some(doc),
+        },
+    ];
+    match hot.db.run_transaction(ops).await {
+        Ok(out) => {
+            // Belt: if the in-tx read saw a rival doc, refuse (serializable
+            // drivers should have conflicted at commit instead).
+            if let Some(cur) = out.first().and_then(|o| o.doc.as_ref()) {
+                if cur.data.get("target").and_then(|v| v.as_str()) != Some(caller.uid.as_str()) {
+                    return err(StatusCode::CONFLICT, "provider identity already linked to another account");
+                }
+            }
+            audit::auth_link(&caller.uid, &p.uid, &ip);
+            Json(serde_json::json!({ "success": true, "linked": p.uid, "already": false })).into_response()
+        }
+        Err(hakobackend_core::AppError::Conflict(_)) => {
+            // Lost a concurrent claim race: re-read the winner.
+            match hot.db.get(LINKS_COLLECTION, &p.uid).await {
+                Ok(Some(link)) if link.data.get("target").and_then(|v| v.as_str()) == Some(caller.uid.as_str()) => {
+                    audit::auth_link(&caller.uid, &p.uid, &ip);
+                    Json(serde_json::json!({ "success": true, "linked": p.uid, "already": true })).into_response()
+                }
+                _ => err(StatusCode::CONFLICT, "provider identity already linked to another account"),
+            }
+        }
+        Err(e) => driver_err(e),
+    }
 }
 
 async fn auth_unlink(
     State(s): State<AppState>,
+    headers: HeaderMap,
     Extension(auth): Extension<Option<AuthContext>>,
     Json(body): Json<UnlinkBody>,
 ) -> impl IntoResponse {
@@ -7634,13 +7696,16 @@ async fn auth_unlink(
         Ok(c) => c,
         Err(r) => return r,
     };
+    let ip = audit_ip(&headers, s.limits.trust_proxy);
     let hot = s.hot().await;
     match hot.db.get(LINKS_COLLECTION, &body.provider_uid).await {
         Ok(Some(link)) if link.data.get("target").and_then(|v| v.as_str()) == Some(caller.uid.as_str()) => {
             if let Err(e) = hot.db.delete(LINKS_COLLECTION, &body.provider_uid).await {
                 return driver_err(e);
             }
-            s.tokcache.clear();
+            // No tokcache flush (#170 wave-3 L7): link mapping re-applies
+            // after the cache on every request, so unlink is immediate.
+            audit::auth_unlink(&caller.uid, &body.provider_uid, &ip);
             Json(serde_json::json!({ "success": true })).into_response()
         }
         _ => err(StatusCode::NOT_FOUND, "no such link for this account"),
@@ -7693,68 +7758,152 @@ fn is_service_caller(auth: &Option<AuthContext>) -> bool {
     auth.as_ref().is_some_and(|c| c.uid.starts_with(hakobackend_core::SVC_UID_PREFIX))
 }
 
+/// Token-issuance privilege (#170 wave-3 M1): admins always; service keys
+/// only unscoped (legacy) or with an explicit `__auth_tokens:write` scope
+/// — a read-scoped microservice key must never mint reset tokens.
 fn privileged_caller(s: &AppState, auth: &Option<AuthContext>) -> bool {
-    is_admin(auth.as_ref(), &s.admin_uids) || is_service_caller(auth)
+    if is_admin(auth.as_ref(), &s.admin_uids) {
+        return true;
+    }
+    let Some(c) = auth.as_ref() else { return false };
+    if !c.uid.starts_with(hakobackend_core::SVC_UID_PREFIX) {
+        return false;
+    }
+    match c.extra.get(hakobackend_core::SVC_SCOPE).and_then(|v| v.as_array()) {
+        None => true,
+        Some(scopes) if scopes.is_empty() => true,
+        Some(scopes) => scopes
+            .iter()
+            .filter_map(|v| v.as_str())
+            .any(|s| s == "__auth_tokens:write"),
+    }
 }
 
+/// Fire-and-forget token delivery to the operator webhook (#170 wave-3
+/// L3): https (http only for loopback), no redirects, and failures log
+/// only the origin — never the full URL (may embed a secret) or the raw
+/// transport error.
 fn deliver_action_token(payload: serde_json::Value) {
     let url = std::env::var("UB_AUTH_TOKEN_WEBHOOK").unwrap_or_default();
     if url.is_empty() {
         return;
     }
+    let parsed = match reqwest::Url::parse(&url) {
+        Ok(u) => u,
+        Err(_) => {
+            eprintln!("[ub] auth token webhook: UB_AUTH_TOKEN_WEBHOOK is not a valid URL; skipping delivery");
+            return;
+        }
+    };
+    let host = parsed.host_str().unwrap_or("").to_string();
+    let loopback = matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1");
+    let origin = format!("{}://{}", parsed.scheme(), host);
+    if parsed.scheme() != "https" && !(parsed.scheme() == "http" && loopback) {
+        eprintln!("[ub] auth token webhook {origin}: refused (https required; http only for loopback)");
+        return;
+    }
     tokio::spawn(async move {
-        let client = reqwest::Client::new();
-        match client
-            .post(&url)
-            .json(&payload)
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(5))
-            .send()
-            .await
-        {
+            .build();
+        let client = match client {
+            Ok(c) => c,
+            Err(_) => {
+                eprintln!("[ub] auth token webhook {origin}: client build failed");
+                return;
+            }
+        };
+        match client.post(parsed).json(&payload).send().await {
             Ok(r) if r.status().is_success() => {}
-            Ok(r) => eprintln!("[ub] auth token webhook {url}: HTTP {}", r.status()),
-            Err(e) => eprintln!("[ub] auth token webhook {url}: {e}"),
+            Ok(r) => eprintln!("[ub] auth token webhook {origin}: HTTP {}", r.status()),
+            Err(_) => eprintln!("[ub] auth token webhook {origin}: transport failure"),
         }
     });
+}
+
+fn webhook_configured() -> bool {
+    std::env::var("UB_AUTH_TOKEN_WEBHOOK").is_ok_and(|v| !v.is_empty())
 }
 
 fn uniform_token_denied() -> Response {
     err(StatusCode::BAD_REQUEST, "invalid or expired token")
 }
 
+/// Verify-email issuance (#170 wave-3 M2): the token NEVER returns to a
+/// self caller (that would make verification self-attested). Privileged
+/// callers (admin / scoped service) receive it in the response for
+/// operator-assisted delivery; self requests deliver via the configured
+/// webhook only (the app mails it onward); without a webhook the request
+/// is an acknowledged no-op with a loud server WARN.
 async fn auth_verify_request(
     State(s): State<AppState>,
+    headers: HeaderMap,
     Extension(auth): Extension<Option<AuthContext>>,
     Json(body): Json<serde_json::Value>,
 ) -> impl IntoResponse {
     let Some(caller) = auth.clone() else {
         return forbidden();
     };
+    let ip = audit_ip(&headers, s.limits.trust_proxy);
     let local = match issuance_local(&s).await {
         Ok(l) => l,
         Err(e) => return e,
     };
     let requested = body.get("uid").and_then(|v| v.as_str()).map(caller_doc_id);
+    let privileged = privileged_caller(&s, &auth);
     let target = match &requested {
         Some(u) => {
-            if *u != caller_doc_id(&caller.uid) && !privileged_caller(&s, &auth) {
+            if *u != caller_doc_id(&caller.uid) && !privileged {
                 return forbidden();
             }
             u.clone()
         }
         None => caller_doc_id(&caller.uid),
     };
-    match local.issue_action_token(&target, hakobackend_auth_local::PURPOSE_VERIFY).await {
-        Ok((token, exp)) => Json(serde_json::json!({ "token": token, "exp": exp, "uid": target })).into_response(),
-        Err(hakobackend_core::AppError::NotFound) => err(StatusCode::NOT_FOUND, "no such user"),
-        Err(e) => driver_err(e),
+    if privileged {
+        return match local.issue_action_token(&target, hakobackend_auth_local::PURPOSE_VERIFY).await {
+            Ok((token, exp)) => {
+                audit::token_issue(hakobackend_auth_local::PURPOSE_VERIFY, &target, &ip);
+                Json(serde_json::json!({ "token": token, "exp": exp, "uid": target })).into_response()
+            }
+            Err(hakobackend_core::AppError::NotFound) => err(StatusCode::NOT_FOUND, "no such user"),
+            Err(e) => driver_err(e),
+        };
     }
+    // Self-service: deliver via webhook only (consumer mails the token).
+    if webhook_configured() && local.try_reserve_webhook(&target, hakobackend_auth_local::PURPOSE_VERIFY) {
+        if let Ok((token, _exp)) = local
+            .issue_action_token(&target, hakobackend_auth_local::PURPOSE_VERIFY)
+            .await
+        {
+            audit::token_issue(hakobackend_auth_local::PURPOSE_VERIFY, &target, &ip);
+            let email = local
+                .user_for_reset(&target)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|d| d.data.get("email").cloned())
+                .unwrap_or(serde_json::Value::Null);
+            deliver_action_token(serde_json::json!({
+                "purpose": hakobackend_auth_local::PURPOSE_VERIFY,
+                "uid": target.clone(),
+                "email": email,
+                "token": token,
+            }));
+        }
+    } else {
+        eprintln!("[ub] WARN: verify-email requested for {target} but UB_AUTH_TOKEN_WEBHOOK is unset or in cooldown; no token delivered (configure the webhook or issue via admin/service)");
+    }
+    Json(serde_json::json!({ "success": true, "uid": target })).into_response()
 }
 
 async fn auth_verify_confirm(
     State(s): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<serde_json::Value>,
 ) -> impl IntoResponse {
+    let ip = audit_ip(&headers, s.limits.trust_proxy);
     let local = match issuance_local(&s).await {
         Ok(l) => l,
         Err(e) => return e,
@@ -7763,17 +7912,25 @@ async fn auth_verify_confirm(
         return err(StatusCode::BAD_REQUEST, "token required");
     };
     match local.confirm_email_verification(token).await {
-        Ok(()) => Json(serde_json::json!({ "success": true })).into_response(),
-        Err(hakobackend_core::AppError::PermissionDenied) | Err(hakobackend_core::AppError::NotFound) => uniform_token_denied(),
+        Ok(uid) => {
+            audit::token_confirm(hakobackend_auth_local::PURPOSE_VERIFY, &uid, true, &ip);
+            Json(serde_json::json!({ "success": true })).into_response()
+        }
+        Err(hakobackend_core::AppError::PermissionDenied) | Err(hakobackend_core::AppError::NotFound) => {
+            audit::token_confirm(hakobackend_auth_local::PURPOSE_VERIFY, "", false, &ip);
+            uniform_token_denied()
+        }
         Err(e) => driver_err(e),
     }
 }
 
 async fn auth_reset_request(
     State(s): State<AppState>,
+    headers: HeaderMap,
     Extension(auth): Extension<Option<AuthContext>>,
     Json(body): Json<serde_json::Value>,
 ) -> impl IntoResponse {
+    let ip = audit_ip(&headers, s.limits.trust_proxy);
     let ack = || Json(serde_json::json!({ "success": true })).into_response();
     let local = match issuance_local(&s).await {
         Ok(l) => l,
@@ -7797,14 +7954,22 @@ async fn auth_reset_request(
     let self_caller = auth.as_ref().is_some_and(|c| caller_doc_id(&c.uid) == user.id);
     if privileged_caller(&s, &auth) || self_caller {
         return match local.issue_action_token(&user.id, hakobackend_auth_local::PURPOSE_RESET).await {
-            Ok((token, exp)) => Json(serde_json::json!({ "success": true, "token": token, "exp": exp })).into_response(),
+            Ok((token, exp)) => {
+                audit::token_issue(hakobackend_auth_local::PURPOSE_RESET, &user.id, &ip);
+                Json(serde_json::json!({ "success": true, "token": token, "exp": exp })).into_response()
+            }
             Err(e) => driver_err(e),
         };
     }
     // Anonymous: deliver only via the operator webhook (consumer mails
-    // it onward); without one this is an acknowledged no-op.
-    if std::env::var("UB_AUTH_TOKEN_WEBHOOK").is_ok_and(|v| !v.is_empty()) {
-        if let Ok((token, _exp)) = local.issue_action_token(&user.id, hakobackend_auth_local::PURPOSE_RESET).await {
+    // it onward), cooldown-bounded (#170 wave-3 M3); without a webhook
+    // this is an acknowledged no-op.
+    if webhook_configured() && local.try_reserve_webhook(&user.id, hakobackend_auth_local::PURPOSE_RESET) {
+        if let Ok((token, _exp)) = local
+            .issue_action_token(&user.id, hakobackend_auth_local::PURPOSE_RESET)
+            .await
+        {
+            audit::token_issue(hakobackend_auth_local::PURPOSE_RESET, &user.id, &ip);
             let email = user.data.get("email").cloned().unwrap_or(serde_json::Value::Null);
             deliver_action_token(serde_json::json!({
                 "purpose": hakobackend_auth_local::PURPOSE_RESET,
@@ -7819,8 +7984,10 @@ async fn auth_reset_request(
 
 async fn auth_reset_confirm(
     State(s): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<serde_json::Value>,
 ) -> impl IntoResponse {
+    let ip = audit_ip(&headers, s.limits.trust_proxy);
     let local = match issuance_local(&s).await {
         Ok(l) => l,
         Err(e) => return e,
@@ -7831,9 +7998,24 @@ async fn auth_reset_confirm(
         return err(StatusCode::BAD_REQUEST, "token + password required");
     }
     match local.confirm_password_reset(token, password).await {
-        Ok(()) => Json(serde_json::json!({ "success": true })).into_response(),
+        Ok(uid) => {
+            audit::token_confirm(hakobackend_auth_local::PURPOSE_RESET, &uid, true, &ip);
+            // A completed reset severs any provider link bound TO this
+            // identity as the source (#170 wave-3 H2 persistence): the
+            // link doc id is the provider uid (`local:<uid>` here).
+            let hot = s.hot().await;
+            let _ = hot.db.delete(LINKS_COLLECTION, &format!("local:{uid}")).await;
+            // Stolen access tokens keep verifying statelessly until exp;
+            // flushing the cache at least drops per-token resolution
+            // state immediately (documented residual window: access TTL).
+            s.tokcache.clear();
+            Json(serde_json::json!({ "success": true })).into_response()
+        }
         Err(hakobackend_core::AppError::BadRequest(m)) => err(StatusCode::BAD_REQUEST, m),
-        Err(hakobackend_core::AppError::PermissionDenied) | Err(hakobackend_core::AppError::NotFound) => uniform_token_denied(),
+        Err(hakobackend_core::AppError::PermissionDenied) | Err(hakobackend_core::AppError::NotFound) => {
+            audit::token_confirm(hakobackend_auth_local::PURPOSE_RESET, "", false, &ip);
+            uniform_token_denied()
+        }
         Err(e) => driver_err(e),
     }
 }
@@ -10409,7 +10591,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let global = dir.join("global.toml");
         let app1 = dir.join("app1.toml");
-        std::fs::write(&global, "[defaults]\nread = \"deny\"\nwrite = \"deny\"\n[collections.\"app1.things\"]\nread = \"deny\"\n").unwrap();
+        std::fs::write(&global, "[defaults]\nread = \"deny\"\nwrite = \"deny\"\n").unwrap();
         std::fs::write(&app1, "[defaults]\nread = \"public\"\nwrite = \"deny\"\n[collections.things]\nread = \"public\"\n[collections.secrets]\nread = \"deny\"\n").unwrap();
         let hot = PolicyHot::with_files(Some(global.to_string_lossy().into_owned()), vec![("app1".into(), app1.to_string_lossy().into_owned())]);
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -10418,10 +10600,18 @@ mod tests {
         assert!(!merged.allow(None, "app1.secrets", Method::Get, None));
         // Own-file defaults: public read for unlisted app1 collections.
         assert!(merged.allow(None, "app1.anything", Method::Get, None));
-        // Collision: own-file public wins over the global app1.things deny.
         assert!(merged.allow(None, "app1.things", Method::Get, None));
         // Global defaults still deny the bare namespace.
         assert!(!merged.allow(None, "anything", Method::Get, None));
+        // Collision with a global dotted section now refuses to load
+        // (#170 wave-3 L1: fail-closed instead of silent override).
+        let global2 = dir.join("global2.toml");
+        std::fs::write(&global2, "[collections.\"app1.things\"]\nread = \"deny\"\n").unwrap();
+        let specs = vec![
+            (None, global2.to_string_lossy().into_owned()),
+            (Some("app1".to_string()), app1.to_string_lossy().into_owned()),
+        ];
+        assert!(PolicyHot::load_merged(&specs).is_err(), "collection collision must refuse");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -11171,11 +11361,17 @@ mod tests {
         let (s, v) = call(app.clone(), "GET", "/api/auth/me", Some(&tok_a), None).await;
         assert_eq!(s, StatusCode::OK);
         assert!(v["extra"].get("email_verified").is_none(), "unverified must carry no claim: {v}");
-        // Verify request: self gets the token; requesting for another uid as non-admin 403s.
+        // Verify request: self gets NO token back (M2: delivery only via
+        // webhook/admin — self-attestation would defeat the claim);
+        // requesting for another uid as non-admin 403s.
         let (s, _) = call(app.clone(), "POST", "/api/auth/verify-email/request", Some(&tok_a), Some(serde_json::json!({"uid": "admin"}))).await;
         assert_eq!(s, StatusCode::FORBIDDEN);
         let (s, v) = call(app.clone(), "POST", "/api/auth/verify-email/request", Some(&tok_a), Some(serde_json::json!({}))).await;
         assert_eq!(s, StatusCode::OK, "verify request: {v}");
+        assert!(v.get("token").is_none(), "self request must not return a token: {v}");
+        // Admin-assisted issuance returns the token for operator delivery.
+        let (s, v) = call(app.clone(), "POST", "/api/auth/verify-email/request", Some(&tok_admin), Some(serde_json::json!({"uid": "alice"}))).await;
+        assert_eq!(s, StatusCode::OK, "admin verify request: {v}");
         let vtok = v["token"].as_str().unwrap().to_string();
         // Confirm (public), then single-use burns.
         let (s, _) = call(app.clone(), "POST", "/api/auth/verify-email/confirm", None, Some(serde_json::json!({"token": vtok.clone()}))).await;
