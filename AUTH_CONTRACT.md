@@ -161,6 +161,17 @@ provider, rebuilt live on reload. Decisions on the known gaps:
   Built-in providers hardcode their native extraction (firebase/oidc
   `sub`, github numeric `id`) and do not read the mapping. Per-provider
   mapping is a deferred P1 aimed at nonstandard OIDC IdPs.
+- **Account linking is explicit and implemented (#169).** An authenticated
+  target binds another provider identity it controls:
+  `POST /api/auth/link {token}` (fresh provider token; anonymous 403,
+  self-link 400, already-bound-elsewhere 409, idempotent for the same
+  target), `POST /api/auth/unlink {provider_uid}` (owner only),
+  `GET /api/auth/links`. Links persist as `__auth_links/{provider_uid}`
+  -> `{target, provider, linked_at}` in the default database; resolution
+  rewrites the uid to the target (provider marker retained,
+  `linked_from` added) after the token cache, so link changes take
+  effect immediately, and enrichment keys off the target user doc.
+  Linking never creates user docs and never merges by email.
 - **Uid namespacing is idempotent (#119).** A uid already carrying a
   provider prefix is kept verbatim — required for OAuth-provisioned
   local tokens whose `sub` is the namespaced doc id (`github:7`), so the
