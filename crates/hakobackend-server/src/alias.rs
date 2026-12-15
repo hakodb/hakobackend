@@ -26,6 +26,11 @@ pub struct Alias {
     pub pattern: String,
     pub target_path: String,
     pub target_query: String,
+    /// Per-db entry filter (#165): `Some(db)` entries only match
+    /// requests resolved to that database; `None` matches any db.
+    /// Orthogonal to a `db=` pin inside `target_query` (merge-time
+    /// alias-wins): this selects WHICH entry matches.
+    pub db: Option<String>,
     segs: Vec<Seg>,
     params: Vec<String>,
 }
@@ -173,7 +178,13 @@ fn check_bare_slots(text: &str, params: &[String], what: &str) -> Result<(), Str
 /// WITHOUT the `/api/alias/` prefix (the middleware strips it before
 /// matching): `/api/alias/students/:sid` compiles to `students/:sid`,
 /// so a pattern can never accidentally match outside the alias router.
-pub fn compile(pattern: &str, target_path: &str, target_query: &str) -> Result<Alias, String> {
+pub fn compile(pattern: &str, target_path: &str, target_query: &str, db: Option<&str>) -> Result<Alias, String> {
+    let db = db.filter(|s| !s.is_empty()).map(|s| s.to_string());
+    if let Some(d) = &db {
+        if !hakobackend_core::valid_db_name(d) {
+            return Err(format!("alias db name `{d}` illegal (charset/len, no __ prefix)"));
+        }
+    }
     let stripped = pattern.strip_prefix("/api/alias/").ok_or_else(|| {
         format!("alias pattern must start with `/api/alias/`: {pattern}")
     })?;
@@ -196,20 +207,28 @@ pub fn compile(pattern: &str, target_path: &str, target_query: &str) -> Result<A
         pattern: pattern.into(),
         target_path: target_path.into(),
         target_query: target_query.into(),
+        db,
         segs,
         params,
     })
 }
 
-/// Validate a whole table (duplicates refused). Order = declaration
-/// order (first match wins — deterministic, documented).
-pub fn compile_all(decls: &[(String, String, String)]) -> Result<Vec<Alias>, String> {
+/// Validate a whole table (duplicates refused per (pattern, db) —
+/// the same pattern may repeat for different databases, #165). Order
+/// = declaration order (first eligible match wins — deterministic).
+pub fn compile_all(
+    decls: &[(String, String, String, Option<String>)],
+) -> Result<Vec<Alias>, String> {
     let mut out = Vec::with_capacity(decls.len());
-    for (p, tp, tq) in decls {
-        if out.iter().any(|a: &Alias| a.pattern == *p) {
-            return Err(format!("duplicate alias pattern: {p}"));
+    for (p, tp, tq, db) in decls {
+        let dbn = db.as_deref().filter(|s| !s.is_empty());
+        if out.iter().any(|a: &Alias| a.pattern == *p && a.db.as_deref() == dbn) {
+            return Err(format!(
+                "duplicate alias pattern: {p} (db: {})",
+                dbn.unwrap_or("(any)")
+            ));
         }
-        out.push(compile(p, tp, tq)?);
+        out.push(compile(p, tp, tq, dbn)?);
     }
     Ok(out)
 }
@@ -343,12 +362,16 @@ impl AliasTable {
         self.aliases.is_empty()
     }
 
-    /// First-match rewrite (None = no alias; the router handles directly).
-    pub fn rewrite(&self, path: &str) -> Option<(String, String)> {
+    /// First-match rewrite among entries eligible for `req_db`
+    /// (db-less entries match every db; db-pinned entries only their db).
+    pub fn rewrite(&self, path: &str, req_db: &str) -> Option<(String, String)> {
         if self.aliases.is_empty() {
             return None;
         }
-        self.aliases.iter().find_map(|a| try_match(a, path))
+        self.aliases
+            .iter()
+            .filter(|a| a.db.as_deref().is_none_or(|d| d == req_db))
+            .find_map(|a| try_match(a, path))
     }
 }
 
@@ -401,6 +424,7 @@ mod tests {
             "/api/alias/students/:sid/:pin".into(),
             "/api/collections/students".into(),
             "options={\"filters\":[{\"field\":\"sid\",\"op\":\"==\",\"value\":\"{sid}\"},{\"field\":\"pin\",\"op\":\"==\",\"value\":\"{pin}\"}],\"limit\":1}".into(),
+            None,
         )]) {
             Ok(v) => AliasTable::new(v),
             Err(e) => panic!("test table must compile: {e}"),
@@ -410,7 +434,7 @@ mod tests {
     /// Test helper: rewrite through the middleware's eyes (prefix strip).
     fn via_mw(t: &AliasTable, full_path: &str) -> Option<(String, String)> {
         let sub = full_path.strip_prefix("/api/alias").unwrap_or(full_path);
-        t.rewrite(sub)
+        t.rewrite(sub, "default")
     }
 
     #[test]
@@ -421,17 +445,19 @@ mod tests {
             "/api/alias/a/:x",
             "/api/collections/c",
             "options={\"limit\":1,\"q\":\"{x}\"}",
+            None,
         )
         .is_ok());
         assert!(compile(
             "/api/alias/a/:x",
             "/api/collections/c",
             "options={\"q\":\"{y}\"}",
+            None,
         )
         .is_err());
         // Non-JSON templates keep the strict rule everywhere.
-        assert!(compile("/api/alias/a/:x", "/api/c/{x}/tail", "").is_ok());
-        assert!(compile("/api/alias/a/:x", "/api/c/{y}/tail", "").is_err());
+        assert!(compile("/api/alias/a/:x", "/api/c/{x}/tail", "", None).is_ok());
+        assert!(compile("/api/alias/a/:x", "/api/c/{y}/tail", "", None).is_err());
     }
 
     #[test]
@@ -473,21 +499,58 @@ mod tests {
 
     #[test]
     fn load_guards() {
-        assert!(compile("/nope", "/api/x", "").is_err());
-        assert!(compile("/api/other", "/api/x", "").is_err());
-        assert!(compile("/api/alias/a/:x", "/api/alias/b", "").is_err());
-        assert!(compile("/api/alias/a/:x", "/other", "").is_err());
-        assert!(compile("/api/alias/a/:x", "/api/x/{y}", "").is_err());
-        assert!(compile("/api/alias/a/:x", "/api/x", "{unclosed").is_err());
+        assert!(compile("/nope", "/api/x", "", None).is_err());
+        assert!(compile("/api/other", "/api/x", "", None).is_err());
+        assert!(compile("/api/alias/a/:x", "/api/alias/b", "", None).is_err());
+        assert!(compile("/api/alias/a/:x", "/other", "", None).is_err());
+        assert!(compile("/api/alias/a/:x", "/api/x/{y}", "", None).is_err());
+        assert!(compile("/api/alias/a/:x", "/api/x", "{unclosed", None).is_err());
         // Realtime lanes cannot be alias targets (no redispatch for
         // long-lived subscriptions).
-        assert!(compile("/api/alias/a/:x", "/ws", "").is_err());
-        assert!(compile("/api/alias/a/:x", "/api/stream/c", "").is_err());
+        assert!(compile("/api/alias/a/:x", "/ws", "", None).is_err());
+        assert!(compile("/api/alias/a/:x", "/api/stream/c", "", None).is_err());
         assert!(compile_all(&[
-            ("/api/alias/a/:x".into(), "/api/x".into(), "".into()),
-            ("/api/alias/a/:x".into(), "/api/y".into(), "".into()),
+            ("/api/alias/a/:x".into(), "/api/x".into(), "".into(), None),
+            ("/api/alias/a/:x".into(), "/api/y".into(), "".into(), None),
         ])
         .is_err());
-        assert!(AliasTable::default().rewrite("/api/alias/a/b").is_none());
+        assert!(AliasTable::default().rewrite("/api/alias/a/b", "default").is_none());
+    }
+
+    /// Per-db entries (#165): same pattern may repeat per database;
+    /// db-less entries match any db; dup per (pattern, db) refused;
+    /// illegal db names refused at compile.
+    #[test]
+    fn per_db_entries() {
+        let t = AliasTable::new(
+            compile_all(&[
+                ("/api/alias/things/:id".into(), "/api/collections/things".into(), "".into(), Some("app1".into())),
+                ("/api/alias/things/:id".into(), "/api/collections/things".into(), "".into(), None),
+                ("/api/alias/only/:id".into(), "/api/collections/only".into(), "".into(), Some("app2".into())),
+            ])
+            .unwrap(),
+        );
+        // app1 request: the app1 entry (declared first) matches.
+        assert!(t.rewrite("/things/x", "app1").is_some());
+        // default request: app1 entry skipped, global entry matches.
+        assert!(t.rewrite("/things/x", "default").is_some());
+        // app2-only pattern: invisible on default/app1, visible on app2.
+        assert!(t.rewrite("/only/x", "default").is_none());
+        assert!(t.rewrite("/only/x", "app1").is_none());
+        assert!(t.rewrite("/only/x", "app2").is_some());
+        // Duplicate (pattern, db) refused; same pattern other db ok.
+        assert!(compile_all(&[
+            ("/api/alias/a/:x".into(), "/api/x".into(), "".into(), Some("app1".into())),
+            ("/api/alias/a/:x".into(), "/api/y".into(), "".into(), Some("app1".into())),
+        ])
+        .is_err());
+        assert!(compile_all(&[
+            ("/api/alias/a/:x".into(), "/api/x".into(), "".into(), Some("app1".into())),
+            ("/api/alias/a/:x".into(), "/api/y".into(), "".into(), Some("app2".into())),
+        ])
+        .is_ok());
+        // Illegal db names refuse at compile (fail-closed).
+        assert!(compile("/api/alias/a/:x", "/api/x", "", Some("a/b")).is_err());
+        assert!(compile("/api/alias/a/:x", "/api/x", "", Some("__x")).is_err());
     }
 }

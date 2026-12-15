@@ -90,7 +90,7 @@ pub fn compile_aliases(decls: &[crate::config::AliasDecl]) -> Result<Vec<crate::
     crate::alias::compile_all(
         &decls
             .iter()
-            .map(|a| (a.pattern.clone(), a.target_path.clone(), a.target_query.clone()))
+            .map(|a| (a.pattern.clone(), a.target_path.clone(), a.target_query.clone(), a.db.clone()))
             .collect::<Vec<_>>(),
     )
 }
@@ -208,7 +208,7 @@ mod tests {
 
     #[tokio::test]
     async fn alias_compile_and_duplicates() {
-        let ok = vec![crate::config::AliasDecl { pattern: "/api/alias/x/:id".into(), target_path: "/api/collections/x".into(), target_query: String::new() }];
+        let ok = vec![crate::config::AliasDecl { pattern: "/api/alias/x/:id".into(), target_path: "/api/collections/x".into(), target_query: String::new(), db: None }];
         assert_eq!(compile_aliases(&ok).unwrap().len(), 1);
         let dup = vec![ok[0].clone(), ok[0].clone()];
         assert!(compile_aliases(&dup).is_err());

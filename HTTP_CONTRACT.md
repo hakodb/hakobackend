@@ -395,6 +395,14 @@ maps one client shape onto one target path + query, e.g.
   into `/api/alias/`; every `{name}` must resolve to a capture;
   duplicates refused. Realtime lanes (`/ws`, `/api/stream/*`) cannot be
   targets (long-lived subscriptions cannot survive a redispatch).
+- Per-db entries (#165, multidb §16): an optional `db = "app1"` on a
+  declaration scopes it to requests resolved to that database (absent
+  `?db=` counts as `default`); db-less entries match any db, and the
+  same pattern may repeat per db (duplicates refused per
+  `(pattern, db)`). Entry selection is orthogonal to a `db=` pin in
+  `target_query`, which stays alias-wins + singular at merge time —
+  so one pattern can resolve to different targets per database, and
+  `{db}` captures can feed the pin (`db={db}`).
 - No match = empty 404 (same as an unknown route).
 
 ## 15. Managed files (`/api/files/...`, issue #11)
