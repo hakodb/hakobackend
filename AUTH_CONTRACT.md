@@ -115,6 +115,15 @@ Provider secrets/params via env (never in config files): `UB_FIREBASE_PROJECT`,
 `UB_LOCAL_JWT_SECRET` (required, min 32 chars), `UB_LOCAL_USERS` (default `users`),
 `UB_LOCAL_ACCESS_TTL` (seconds, default 600),
 `UB_LOCAL_REFRESH_TTL` (seconds, default 30 days).
+Local JWT secrets also resolve from files (#40): `UB_LOCAL_JWT_SECRET_FILE`
+(and `UB_LOCAL_JWT_SECRET_PREVIOUS_FILE`) point at a secret file (trimmed,
+min 32 chars) and win over the plain env values — the Docker/K8s secret-mount
+shape. **Rotation:** set `UB_LOCAL_JWT_SECRET` to the new secret and
+`UB_LOCAL_JWT_SECRET_PREVIOUS` to the old one, restart/reload (verification
+accepts both, signing uses only the new one, DPoP jkt decoding follows the
+same fallback); after at least one access-token TTL, drop `_PREVIOUS` and
+restart/reload again — old tokens then refuse.
+
 
 GitHub OAuth (phase E): `UB_GITHUB_CLIENT_ID` (present = feature on) +
 `UB_GITHUB_CLIENT_SECRET`, `UB_PUBLIC_URL` (callback origin), optional
@@ -217,3 +226,42 @@ provider, rebuilt live on reload. Decisions on the known gaps:
 - **DPoP is `local`-only by design.** External bearers cannot be
   sender-constrained server-side after issuance; non-local tokens pass
   the DPoP check unaffected.
+
+## 9. Cookbook: one app, several login methods
+
+The canonical multi-provider app (Google + GitHub + username/password):
+
+```toml
+# hakobackend.toml
+auth = "chain:oidc,github,firebase,local"
+```
+with env `UB_OIDC_ISSUER=https://accounts.google.com`, `UB_OIDC_AUDIENCE=<google-client-id>`,
+`UB_FIREBASE_PROJECT=<project>` (if Firebase is used instead of raw GIS),
+`UB_LOCAL_JWT_SECRET[_FILE]=...`. Chain order is trust order: first verifier
+that accepts a token wins, so keep `local` last (its tokens are the only ones
+this server mints).
+
+Client flows (all converge on `setIdentity` / `bindTokenSource` in the SDK):
+- **Username/password:** `POST /api/auth/register {id, email, password}` then
+  `POST /api/auth/login` (cookies, or bearer JSON with `local_token_response`).
+- **Google:** GIS or Firebase in the browser obtains an ID token; present it
+  as the bearer / TokenSource token (OIDC verifier checks iss/aud/JWKS).
+- **GitHub:** either the app's own OAuth obtains a GitHub access token
+  (verifier path), or redirect to `GET /api/auth/github/login` (server BFF:
+  PKCE+state, provisions `github:<id>`, lands with a local session cookie).
+
+Identity consequences to design around (see §8): uids are provider-namespaced
+(`oidc:<sub>`, `github:123`, `local:alice`) and never auto-merged. Let the
+user link explicitly while signed in:
+`POST /api/auth/link {token}` with a fresh token from the second provider —
+afterwards both sign-ins resolve to the primary uid, so documents keyed by
+the primary uid are reachable either way (`linked_from` records the source).
+Gate sensitive features on verified claims, e.g.
+`create = "claim:email_verified=true"` after the §7 action-token flow
+(self-service verification delivers its token via `UB_AUTH_TOKEN_WEBHOOK` to
+your mailer; password resets likewise, or admin/service-assisted issuance
+with the `__auth_tokens:write` scope).
+
+Multi-database apps compose orthogonally: the same chain authenticates every
+database; authorization differs through dotted policy sections or per-db
+policy files (§16 of HTTP_CONTRACT / `defaults_for` in the policy crate).

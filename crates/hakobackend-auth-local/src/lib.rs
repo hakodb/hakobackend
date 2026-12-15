@@ -1426,6 +1426,57 @@ mod tests {
         assert!(a.login("v", "salah", None).await.is_err());
     }
 
+    /// Secret resolution (#40): `_FILE` wins over the plain value, files
+    /// are trimmed, missing files and short secrets fail closed.
+    #[test]
+    fn resolve_secret_file_wins_and_trims() {
+        let dir = std::env::temp_dir().join(format!("hakobackend_sec40_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("secret.txt");
+        std::fs::write(&f, "  file-secret-at-least-32-chars-long\n").unwrap();
+        let got = LocalConfig::resolve_secret(
+            Some("plain-secret-also-32-chars-long-xx".into()),
+            Some(f.to_string_lossy().into_owned()),
+            "UB_LOCAL_JWT_SECRET",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(got, b"file-secret-at-least-32-chars-long");
+        // Plain-only and file-only paths.
+        assert_eq!(
+            LocalConfig::resolve_secret(Some("plain-secret-also-32-chars-long-xx".into()), None, "X").unwrap().unwrap().len(),
+            34
+        );
+        assert!(LocalConfig::resolve_secret(None, None, "X").unwrap().is_none());
+        // Short secrets refuse; missing files refuse (never fall back silently).
+        assert!(LocalConfig::resolve_secret(Some("short".into()), None, "X").is_err());
+        assert!(LocalConfig::resolve_secret(None, Some("/nonexistent/sec40".into()), "X").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Rotation window (#40): tokens signed with the previous secret
+    /// verify (and bound_jkt decodes) on the rotated instance; signing
+    /// always uses the current secret.
+    #[tokio::test]
+    async fn rotation_previous_secret_verifies() {
+        let db: Arc<dyn Database> = Arc::new(FakeDb::new());
+        let old = LocalAuth::build_for_test_with_secrets(db.clone(), Identity::default(), vec![3u8; 32], None);
+        let jwt = old.mint_access("local:u1", None, Some("jkt-1".into()), HashMap::new()).unwrap();
+        // Rotated instance knows the previous secret: verifies + jkt reads.
+        let rotated = LocalAuth::build_for_test_with_secrets(db.clone(), Identity::default(), vec![4u8; 32], Some(vec![3u8; 32]));
+        let claims = <LocalAuth as AuthProvider>::verify(&*rotated, &jwt).await.unwrap();
+        assert_eq!(claims.uid, "local:u1");
+        assert_eq!(rotated.bound_jkt(&jwt).unwrap(), Some("jkt-1".to_string()));
+        // Without the previous secret the same token is refused.
+        let strict = LocalAuth::build_for_test_with_secrets(db.clone(), Identity::default(), vec![4u8; 32], None);
+        assert!(<LocalAuth as AuthProvider>::verify(&*strict, &jwt).await.is_err());
+        assert!(strict.bound_jkt(&jwt).is_err());
+        // New tokens sign with the CURRENT secret only.
+        let jwt2 = rotated.mint_access("local:u1", None, None, HashMap::new()).unwrap();
+        assert!(<LocalAuth as AuthProvider>::verify(&*old, &jwt2).await.is_err());
+        assert!(<LocalAuth as AuthProvider>::verify(&*strict, &jwt2).await.is_ok());
+    }
+
     #[tokio::test]
     async fn refresh_classified_labels_reuse_vs_gone() {
         let db: Arc<dyn Database> = Arc::new(FakeDb::new());
