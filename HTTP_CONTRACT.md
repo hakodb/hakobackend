@@ -453,7 +453,16 @@ today's behavior exactly.
 - Policy namespace is dotted (`akademik.mahasiswa`); `default` stays
   bare (existing files keep working). Dots are illegal in collection
   segments, so no subcollection collision. In TOML, quote dotted
-  keys: `[collections."akademik.mahasiswa"]`.
+  keys: `[collections."akademik.mahasiswa"]`. A `[databases]` entry may
+  instead be a table with its own `policy_file` (#172):
+  `app2 = { data = "...", policy_file = "./app2.toml" }` — that file's
+  collections resolve under the `app2.` namespace (own file wins
+  collisions with global dotted sections, loudly logged) and its
+  `[defaults]` govern that namespace; identity/performance settings
+  stay global-file-only. All files hot-reload together; a configured
+  file that fails to load refuses boot (fail-closed), and with per-db
+  files but no global file the default namespace is deny-default,
+  never dev-open.
 - `db` and `?options=` are siblings (envelope stays query-shaping
   only). Alias merge is per-key: `db` = alias-wins (pinned db cannot
   be escaped via the request query), `options` = request-wins.

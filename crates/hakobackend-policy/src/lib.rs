@@ -291,6 +291,12 @@ pub struct PolicyFile {
     pub defaults: Defaults,
     #[serde(default)]
     pub collections: HashMap<String, CollectionPolicy>,
+    /// Per-database defaults (#172): merged in by the server's policy
+    /// loader from per-db policy files (keyed by db name; the dotted
+    /// policy-name prefix selects them in `defaults_for`). Empty for
+    /// single-file deployments.
+    #[serde(default)]
+    pub db_defaults: HashMap<String, Defaults>,
     /// Performance switches (all default off). See [`Performance`].
     #[serde(default)]
     pub performance: Performance,
@@ -328,6 +334,7 @@ impl PolicyFile {
                 write: Rule::Public,
             },
             collections: HashMap::new(),
+            db_defaults: HashMap::new(),
             performance: Performance::default(),
         }
     }
@@ -419,26 +426,40 @@ impl PolicyFile {
         }
         let empty = CollectionPolicy::default();
         let policy = self.find(collection).unwrap_or(&empty);
-        let rule = policy.slot(method, &self.defaults);
+        let rule = policy.slot(method, self.defaults_for(collection));
         eval(rule, auth, resource)
     }
 
     /// Fields stripped from writes governed by claim rules (anti-escalation
     /// without read-before-write: dropped, not compared). Empty for all
     /// other rules. The server applies this to final write data.
+    /// Effective defaults for a policy name (#172): dotted names whose
+    /// db prefix has a per-db defaults entry resolve to it; everything
+    /// else (bare default-db names, unknown prefixes) uses the file's
+    /// global defaults.
+    pub fn defaults_for(&self, collection: &str) -> &Defaults {
+        let first = collection.split('/').next().unwrap_or(collection);
+        if let Some((db, _)) = first.split_once('.') {
+            if let Some(d) = self.db_defaults.get(db) {
+                return d;
+            }
+        }
+        &self.defaults
+    }
+
     /// True when the governing rule needs document data (`fields:`) —
     /// no-data gates (schema/index/list/subscribe) must deny these
     /// explicitly instead of relying on `allow()` deferral (#140).
     pub fn rule_is_fields(&self, collection: &str, method: Method) -> bool {
         let empty = CollectionPolicy::default();
         let policy = self.find(collection).unwrap_or(&empty);
-        matches!(policy.slot(method, &self.defaults), Rule::Fields { .. })
+        matches!(policy.slot(method, self.defaults_for(collection)), Rule::Fields { .. })
     }
 
     pub fn strip_fields(&self, collection: &str, method: Method) -> Vec<String> {
         let empty = CollectionPolicy::default();
         let policy = self.find(collection).unwrap_or(&empty);
-        match policy.slot(method, &self.defaults) {
+        match policy.slot(method, self.defaults_for(collection)) {
             Rule::Claim { strip, .. } | Rule::UidSelf { strip } | Rule::Fields { strip, .. } => {
                 strip.clone()
             }
@@ -458,7 +479,7 @@ impl PolicyFile {
     ) -> bool {
         let empty = CollectionPolicy::default();
         let policy = self.find(collection).unwrap_or(&empty);
-        match policy.slot(method, &self.defaults) {
+        match policy.slot(method, self.defaults_for(collection)) {
             Rule::Fields { conds, .. } => eval_conds(conds, auth, data),
             _ => true,
         }
@@ -710,6 +731,24 @@ mod tests {
             uid: uid.into(),
             extra: extra.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
         }
+    }
+
+    /// Per-db defaults (#172): dotted names resolve to their db's
+    /// defaults entry; bare names keep the global defaults.
+    #[test]
+    fn db_defaults_resolution() {
+        let mut p = PolicyFile::load_str("[collections.posts]\nread = \"deny\"\n").unwrap();
+        let mut app1_defaults = Defaults::default();
+        app1_defaults.read = Rule::Public;
+        p.db_defaults.insert("app1".into(), app1_defaults);
+        // app1.* falls back to app1's public read default.
+        assert!(p.allow(None, "app1.anything", Method::Get, None));
+        assert!(p.allow(None, "app1.deep/things", Method::List, None));
+        // Bare names keep global (deny) defaults; explicit deny stays denied.
+        assert!(!p.allow(None, "posts", Method::Get, None));
+        assert!(!p.allow(None, "other", Method::Get, None));
+        // Unknown db prefix: global defaults (deny).
+        assert!(!p.allow(None, "app9.posts", Method::Get, None));
     }
 
     #[test]
