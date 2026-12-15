@@ -237,6 +237,11 @@ Engine admin (#100, same gate, `?db=` supported): `GET /api/admin/engine/stats`,
 backup copies the whole root tree), `POST /api/admin/compact {collection?}`,
 `POST /api/admin/vacuum {collection}`, `POST /api/admin/flush`.
 Drivers without engine-admin support answer 501 on every one.
+`POST /api/admin/policy/eval` (#35, same gate) is a pure, read-only policy
+diagnostic — no driver access: body `{collection, method, uid?, claims?, doc?, data?}`
+(`doc` = `{"id": ..., ...fields}`, `data` = new-data payload for the fields gate)
+answers `{collection, policy, method, allowed, rule_is_fields, strip_fields, fields_allowed}`
+(`fields_allowed` is `null` when neither `data` nor `doc` is given).
 `/api/admin/config` (issue #34) is gated the same way and returns the
 *resolved* config (file + flags + env precedence), secrets redacted:
 
