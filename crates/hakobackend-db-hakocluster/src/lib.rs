@@ -329,6 +329,19 @@ impl hakobackend_core::Database for ClusterDb {
         self.writer().delete_force(collection, id).await
     }
 
+    /// Archive move (#38): delegate to the writer (source of truth for
+    /// writes; the engine relocate replicates like any writer write).
+    /// Load/unload stay refused: lazy residency is a per-instance engine
+    /// concern with no cluster-wide meaning (trait default).
+    async fn relocate(
+        &self,
+        src: &str,
+        dst: &str,
+        ids: &[String],
+    ) -> Result<(Vec<String>, Vec<String>), AppError> {
+        self.writer().relocate(src, dst, ids).await
+    }
+
     async fn subscribe(
         &self,
         collection: &str,
@@ -767,6 +780,25 @@ mod tests {
             Ok(_) => panic!("mesh+cloud must not coexist"),
             Err(e) => assert!(e.to_string().contains("exclusive"), "unexpected: {e}"),
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Relocate delegates to the writer (#38); lazy load/unload stay refused.
+    #[tokio::test]
+    async fn relocate_delegates_to_writer() {
+        let dir = tmp("relocate38");
+        let db = ClusterDb::open(&dir).unwrap();
+        db.set("src", "a", doc("a"), false).await.unwrap();
+        db.set("src", "b", doc("b"), false).await.unwrap();
+        let (moved, missing) = db.relocate("src", "dst", &["a".into(), "zz".into()]).await.unwrap();
+        assert_eq!(moved, vec!["a".to_string()]);
+        assert_eq!(missing, vec!["zz".to_string()]);
+        assert!(db.get("dst", "a").await.unwrap().is_some());
+        assert!(db.get("src", "a").await.unwrap().is_none());
+        assert!(db.get("src", "b").await.unwrap().is_some());
+        // Lazy residency has no cluster-wide meaning: still refused.
+        assert!(matches!(db.load_collection("src").await, Err(AppError::BadRequest(_))));
+        assert!(matches!(db.unload_collection("src").await, Err(AppError::BadRequest(_))));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
