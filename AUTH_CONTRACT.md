@@ -131,6 +131,30 @@ Two `__Host-` cookies (HttpOnly+Secure+SameSite=Strict, Path=/). Documented
 tradeoff: stateless access JWT (logout revokes refresh; access lives out
 its TTL) — hence short TTL + refresh rotation + reuse detection.
 
+**Action tokens (#170): password reset + email verification.** Single-use
+random tokens (32-byte hex), stored only as sha256 hashes in
+`__auth_tokens` (`{uid, purpose, email, exp, created_at}`; reset TTL 1h,
+verify TTL 24h; any presentation burns the token). The consumer owns
+email addresses and delivery — this server sends no mail:
+- `POST /api/auth/verify-email/request` (authenticated self, or
+  admin/service for a `{uid}` target) returns `{token, exp}` to the
+  authorized caller, who emails it onward. `POST
+  /api/auth/verify-email/confirm {token}` (public) stamps
+  `email_verified_at` on the user doc; the verified state mints as the
+  string claim `email_verified="true"` at next login/refresh (IdP
+  boolean `email_verified` claims normalize to the same strings in
+  `to_context`), so `claim:email_verified=true` gates uniformly.
+- `POST /api/auth/password-reset/request {login}` always answers
+  `{success:true}` (no enumeration). A token is issued only when a
+  delivery path exists: admin/service/self-authenticated callers receive
+  it in the response; anonymous requests deliver via the operator-set
+  `UB_AUTH_TOKEN_WEBHOOK` (JSON `{purpose, uid, email, token}` POST,
+  fire-and-forget) and receive no token; with neither, the request is an
+  acknowledged no-op. `POST /api/auth/password-reset/confirm {token,
+  password}` sets the new hash, revokes all the user's sessions, and
+  burns sibling reset tokens. Invalid/expired/replayed tokens are a
+  uniform 400.
+
 ## 8. Multi-provider decisions (ADR, #114 — 2026-12-13)
 
 Simultaneous multi-provider deployments (`chain:github,firebase,oidc,local`

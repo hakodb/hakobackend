@@ -909,6 +909,10 @@ fn build_router(state: AppState, allowed_hosts: Vec<String>, compress_cfg: bool)
         .route("/api/auth/link", post(auth_link))
         .route("/api/auth/unlink", post(auth_unlink))
         .route("/api/auth/links", get(auth_links_list))
+        .route("/api/auth/verify-email/request", post(auth_verify_request))
+        .route("/api/auth/verify-email/confirm", post(auth_verify_confirm))
+        .route("/api/auth/password-reset/request", post(auth_reset_request))
+        .route("/api/auth/password-reset/confirm", post(auth_reset_confirm))
         .route("/api/auth/github/login", get(github_login))
         .route("/api/auth/github/callback", get(github_callback));
     let auth_routes = auth_routes_only
@@ -7611,6 +7615,165 @@ async fn auth_links_list(
     }
 }
 
+// --- Action tokens (#170): email verification + password reset.
+// The consumer owns email addresses and delivery (this server sends no
+// mail): issuance returns the raw token only to authorized callers
+// (self / admin / service key) or delivers it to the operator-configured
+// UB_AUTH_TOKEN_WEBHOOK; confirms are public + single-use + uniform-denied.
+
+fn caller_doc_id(uid: &str) -> String {
+    uid.strip_prefix("local:").unwrap_or(uid).to_string()
+}
+
+fn is_service_caller(auth: &Option<AuthContext>) -> bool {
+    auth.as_ref().is_some_and(|c| c.uid.starts_with(hakobackend_core::SVC_UID_PREFIX))
+}
+
+fn privileged_caller(s: &AppState, auth: &Option<AuthContext>) -> bool {
+    is_admin(auth.as_ref(), &s.admin_uids) || is_service_caller(auth)
+}
+
+fn deliver_action_token(payload: serde_json::Value) {
+    let url = std::env::var("UB_AUTH_TOKEN_WEBHOOK").unwrap_or_default();
+    if url.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        let client = reqwest::Client::new();
+        match client
+            .post(&url)
+            .json(&payload)
+            .timeout(std::time::Duration::from_secs(5))
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => {}
+            Ok(r) => eprintln!("[ub] auth token webhook {url}: HTTP {}", r.status()),
+            Err(e) => eprintln!("[ub] auth token webhook {url}: {e}"),
+        }
+    });
+}
+
+fn uniform_token_denied() -> Response {
+    err(StatusCode::BAD_REQUEST, "invalid or expired token")
+}
+
+async fn auth_verify_request(
+    State(s): State<AppState>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Json(body): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    let Some(caller) = auth.clone() else {
+        return forbidden();
+    };
+    let local = match issuance_local(&s).await {
+        Ok(l) => l,
+        Err(e) => return e,
+    };
+    let requested = body.get("uid").and_then(|v| v.as_str()).map(caller_doc_id);
+    let target = match &requested {
+        Some(u) => {
+            if *u != caller_doc_id(&caller.uid) && !privileged_caller(&s, &auth) {
+                return forbidden();
+            }
+            u.clone()
+        }
+        None => caller_doc_id(&caller.uid),
+    };
+    match local.issue_action_token(&target, hakobackend_auth_local::PURPOSE_VERIFY).await {
+        Ok((token, exp)) => Json(serde_json::json!({ "token": token, "exp": exp, "uid": target })).into_response(),
+        Err(hakobackend_core::AppError::NotFound) => err(StatusCode::NOT_FOUND, "no such user"),
+        Err(e) => driver_err(e),
+    }
+}
+
+async fn auth_verify_confirm(
+    State(s): State<AppState>,
+    Json(body): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    let local = match issuance_local(&s).await {
+        Ok(l) => l,
+        Err(e) => return e,
+    };
+    let Some(token) = body.get("token").and_then(|v| v.as_str()) else {
+        return err(StatusCode::BAD_REQUEST, "token required");
+    };
+    match local.confirm_email_verification(token).await {
+        Ok(()) => Json(serde_json::json!({ "success": true })).into_response(),
+        Err(hakobackend_core::AppError::PermissionDenied) | Err(hakobackend_core::AppError::NotFound) => uniform_token_denied(),
+        Err(e) => driver_err(e),
+    }
+}
+
+async fn auth_reset_request(
+    State(s): State<AppState>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Json(body): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    let ack = || Json(serde_json::json!({ "success": true })).into_response();
+    let local = match issuance_local(&s).await {
+        Ok(l) => l,
+        Err(e) => return e,
+    };
+    let login = str_field(
+        &body.as_object().cloned().unwrap_or_default().into_iter().collect::<std::collections::HashMap<_, _>>(),
+        &["login", "id", "email", "username"],
+    );
+    let Some(login) = login else {
+        return err(StatusCode::BAD_REQUEST, "login required");
+    };
+    // Anti-enumeration: unknown/ambiguous logins get the same ack.
+    let user = match local.user_for_reset(&login).await {
+        Ok(u) => u,
+        Err(e) => return driver_err(e),
+    };
+    let Some(user) = user else {
+        return ack();
+    };
+    let self_caller = auth.as_ref().is_some_and(|c| caller_doc_id(&c.uid) == user.id);
+    if privileged_caller(&s, &auth) || self_caller {
+        return match local.issue_action_token(&user.id, hakobackend_auth_local::PURPOSE_RESET).await {
+            Ok((token, exp)) => Json(serde_json::json!({ "success": true, "token": token, "exp": exp })).into_response(),
+            Err(e) => driver_err(e),
+        };
+    }
+    // Anonymous: deliver only via the operator webhook (consumer mails
+    // it onward); without one this is an acknowledged no-op.
+    if std::env::var("UB_AUTH_TOKEN_WEBHOOK").is_ok_and(|v| !v.is_empty()) {
+        if let Ok((token, _exp)) = local.issue_action_token(&user.id, hakobackend_auth_local::PURPOSE_RESET).await {
+            let email = user.data.get("email").cloned().unwrap_or(serde_json::Value::Null);
+            deliver_action_token(serde_json::json!({
+                "purpose": hakobackend_auth_local::PURPOSE_RESET,
+                "uid": user.id.clone(),
+                "email": email,
+                "token": token,
+            }));
+        }
+    }
+    ack()
+}
+
+async fn auth_reset_confirm(
+    State(s): State<AppState>,
+    Json(body): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    let local = match issuance_local(&s).await {
+        Ok(l) => l,
+        Err(e) => return e,
+    };
+    let token = body.get("token").and_then(|v| v.as_str()).unwrap_or("");
+    let password = body.get("password").and_then(|v| v.as_str()).unwrap_or("");
+    if token.is_empty() || password.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "token + password required");
+    }
+    match local.confirm_password_reset(token, password).await {
+        Ok(()) => Json(serde_json::json!({ "success": true })).into_response(),
+        Err(hakobackend_core::AppError::BadRequest(m)) => err(StatusCode::BAD_REQUEST, m),
+        Err(hakobackend_core::AppError::PermissionDenied) | Err(hakobackend_core::AppError::NotFound) => uniform_token_denied(),
+        Err(e) => driver_err(e),
+    }
+}
+
 async fn auth_me(Extension(auth): Extension<Option<AuthContext>>) -> impl IntoResponse {
     match auth {
         Some(ctx) => Json(serde_json::to_value(ctx).unwrap()).into_response(),
@@ -10857,6 +11020,121 @@ mod tests {
         let (s, v) = call(app.clone(), "GET", "/api/auth/me", Some(&tok_b), None).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(v["uid"], serde_json::json!("local:bob"));
+    }
+
+    /// Password reset + email verification (#170): consumer-delivered
+    /// single-use tokens; verified claim mints at next login; reset
+    /// revokes sessions; anonymous requests never receive a token.
+    #[tokio::test]
+    async fn auth_reset_verify_end_to_end() {
+        use sha2::{Digest, Sha256};
+        use tower::ServiceExt;
+        let (mut st, raw) = rbw_state("[defaults]\nread = \"public\"\nwrite = \"public\"\n", "reset170").await;
+        let local = hakobackend_auth_local::LocalAuth::build_for_test(raw.clone(), Identity::default());
+        let chain = hakobackend_auth_core::AuthChain {
+            providers: vec![local.clone() as Arc<dyn hakobackend_core::AuthProvider>],
+            mapping: Default::default(),
+        };
+        *st.auth.write().await = Arc::new(chain);
+        *st.local.write().await = Some(local);
+        st.local_token_response = true;
+        st.admin_uids = Arc::new(vec!["local:admin".into()]);
+        st.limits = Arc::new(LimitLayers {
+            global: Arc::new(Limiter::new(Quota::per_minute(100_000, 100_000))),
+            auth: Arc::new(Limiter::new(Quota::per_minute(100_000, 100_000))),
+            trust_proxy: false,
+        });
+        st.hot_cache.invalidate().await;
+        let app = build_router(st.clone(), vec![], false);
+        async fn call(app: Router, method: &str, uri: &str, bearer: Option<&str>, body: Option<serde_json::Value>) -> (StatusCode, serde_json::Value) {
+            let mut b = Request::builder().method(method).uri(uri);
+            if let Some(t) = bearer {
+                b = b.header("authorization", format!("Bearer {t}"));
+            }
+            let req = match body {
+                Some(v) => b.header("content-type", "application/json").body(axum::body::Body::from(v.to_string())).unwrap(),
+                None => b.body(axum::body::Body::empty()).unwrap(),
+            };
+            let res = app.oneshot(req).await.unwrap();
+            let status = res.status();
+            let bytes = axum::body::to_bytes(res.into_body(), 65536).await.unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+        }
+        let (s, _) = call(app.clone(), "POST", "/api/auth/register", None, Some(serde_json::json!({"id": "alice", "email": "alice@example.com", "password": "password123"}))).await;
+        assert!(s == StatusCode::OK || s == StatusCode::CREATED, "register alice: {s}");
+        let (s, _) = call(app.clone(), "POST", "/api/auth/register", None, Some(serde_json::json!({"id": "admin", "password": "password123"}))).await;
+        assert!(s == StatusCode::OK || s == StatusCode::CREATED, "register admin: {s}");
+        let login = |app: Router, id: &'static str, pw: &'static str| {
+            let app = app.clone();
+            async move { call(app, "POST", "/api/auth/login", None, Some(serde_json::json!({"login": id, "password": pw}))).await }
+        };
+        let (s, v) = login(app.clone(), "alice", "password123").await;
+        assert_eq!(s, StatusCode::OK);
+        let tok_a = v["access_token"].as_str().unwrap().to_string();
+        let refresh_a = v["refresh_token"].as_str().unwrap().to_string();
+        let (s, v) = login(app.clone(), "admin", "password123").await;
+        assert_eq!(s, StatusCode::OK);
+        let tok_admin = v["access_token"].as_str().unwrap().to_string();
+        // Before verification: no email_verified claim.
+        let (s, v) = call(app.clone(), "GET", "/api/auth/me", Some(&tok_a), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(v["extra"].get("email_verified").is_none(), "unverified must carry no claim: {v}");
+        // Verify request: self gets the token; requesting for another uid as non-admin 403s.
+        let (s, _) = call(app.clone(), "POST", "/api/auth/verify-email/request", Some(&tok_a), Some(serde_json::json!({"uid": "admin"}))).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        let (s, v) = call(app.clone(), "POST", "/api/auth/verify-email/request", Some(&tok_a), Some(serde_json::json!({}))).await;
+        assert_eq!(s, StatusCode::OK, "verify request: {v}");
+        let vtok = v["token"].as_str().unwrap().to_string();
+        // Confirm (public), then single-use burns.
+        let (s, _) = call(app.clone(), "POST", "/api/auth/verify-email/confirm", None, Some(serde_json::json!({"token": vtok.clone()}))).await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, _) = call(app.clone(), "POST", "/api/auth/verify-email/confirm", None, Some(serde_json::json!({"token": vtok.clone()}))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        // Next login mints the claim.
+        let (s, v) = login(app.clone(), "alice", "password123").await;
+        assert_eq!(s, StatusCode::OK);
+        let tok_a2 = v["access_token"].as_str().unwrap().to_string();
+        let (s, v) = call(app.clone(), "GET", "/api/auth/me", Some(&tok_a2), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["extra"]["email_verified"], serde_json::json!("true"));
+        // Anonymous reset request: uniform ack, NO token in response.
+        let (s, v) = call(app.clone(), "POST", "/api/auth/password-reset/request", None, Some(serde_json::json!({"login": "alice"}))).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["success"], serde_json::json!(true));
+        assert!(v.get("token").is_none(), "anonymous must never receive a token: {v}");
+        // Unknown login: same uniform ack.
+        let (s, v) = call(app.clone(), "POST", "/api/auth/password-reset/request", None, Some(serde_json::json!({"login": "ghost"}))).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(v.get("token").is_none());
+        // Admin-assisted reset: token issued to the admin caller.
+        let (s, v) = call(app.clone(), "POST", "/api/auth/password-reset/request", Some(&tok_admin), Some(serde_json::json!({"login": "alice@example.com"}))).await;
+        assert_eq!(s, StatusCode::OK, "admin reset request: {v}");
+        let rtok = v["token"].as_str().unwrap().to_string();
+        // Short password: 400 and does NOT burn the token.
+        let (s, _) = call(app.clone(), "POST", "/api/auth/password-reset/confirm", None, Some(serde_json::json!({"token": rtok.clone(), "password": "short"}))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, _) = call(app.clone(), "POST", "/api/auth/password-reset/confirm", None, Some(serde_json::json!({"token": rtok.clone(), "password": "newpassword123"}))).await;
+        assert_eq!(s, StatusCode::OK);
+        // Single-use: replay refused.
+        let (s, _) = call(app.clone(), "POST", "/api/auth/password-reset/confirm", None, Some(serde_json::json!({"token": rtok.clone(), "password": "another12345"}))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        // Old password dead; old refresh token revoked with the sessions.
+        let (s, _) = login(app.clone(), "alice", "password123").await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        let (s, _) = call(app.clone(), "POST", "/api/auth/refresh", None, Some(serde_json::json!({"refresh_token": refresh_a.clone()}))).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        let (s, _) = login(app.clone(), "alice", "newpassword123").await;
+        assert_eq!(s, StatusCode::OK);
+        // Expired token refused: backdate a fresh verify token's stored exp.
+        let (s, v) = call(app.clone(), "POST", "/api/auth/verify-email/request", Some(&tok_admin), Some(serde_json::json!({"uid": "alice"}))).await;
+        assert_eq!(s, StatusCode::OK);
+        let etok = v["token"].as_str().unwrap().to_string();
+        let id = format!("{:x}", Sha256::digest(etok.as_bytes()));
+        let mut tok_doc = raw.get("__auth_tokens", &id).await.unwrap().expect("token doc stored");
+        tok_doc.data.insert("exp".to_string(), serde_json::json!(1));
+        raw.set("__auth_tokens", &id, tok_doc, false).await.unwrap();
+        let (s, _) = call(app.clone(), "POST", "/api/auth/verify-email/confirm", None, Some(serde_json::json!({"token": etok.clone()}))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
     }
 
     /// Soft-delete admin surface (issue #63): routes exist, admin-gated,
