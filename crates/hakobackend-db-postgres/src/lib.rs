@@ -343,7 +343,7 @@ fn push_filter(sql: &mut String, f: &Filter, n: &mut i32, params: &mut Vec<serde
             // guarantee AND evaluation order, and length() on a scalar
             // raises 22023 instead of yielding false.
             sql.push_str(&format!(
-                "(CASE WHEN jsonb_typeof({col}) <> 'array' THEN FALSE WHEN jsonb_array_length({col}) = 0 THEN FALSE ELSE NOT EXISTS (SELECT 1 FROM jsonb_array_elements({col}) e WHERE NOT ({pred})) END)"
+                "(CASE WHEN jsonb_typeof({col}) IS DISTINCT FROM 'array' THEN FALSE WHEN jsonb_array_length({col}) = 0 THEN FALSE ELSE NOT EXISTS (SELECT 1 FROM jsonb_array_elements({col}) e WHERE NOT ({pred})) END)"
             ));
         }
         // #84: every element equal (IS DISTINCT FROM is null-safe);
@@ -351,7 +351,7 @@ fn push_filter(sql: &mut String, f: &Filter, n: &mut i32, params: &mut Vec<serde
         FilterOp::ArrayAllEq => {
             // CASE guards jsonb_array_length (see ArrayAll above).
             sql.push_str(&format!(
-                "(CASE WHEN jsonb_typeof({col}) <> 'array' THEN FALSE WHEN jsonb_array_length({col}) = 0 THEN FALSE ELSE NOT EXISTS (SELECT 1 FROM jsonb_array_elements({col}) e WHERE e IS DISTINCT FROM {}) END)",
+                "(CASE WHEN jsonb_typeof({col}) IS DISTINCT FROM 'array' THEN FALSE WHEN jsonb_array_length({col}) = 0 THEN FALSE ELSE NOT EXISTS (SELECT 1 FROM jsonb_array_elements({col}) e WHERE e IS DISTINCT FROM {}) END)",
                 ph()
             ));
             params.push(f.value.clone());
