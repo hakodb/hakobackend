@@ -871,6 +871,7 @@ fn build_router(state: AppState, allowed_hosts: Vec<String>, compress_cfg: bool)
         .route("/api/admin/reload", post(reload))
         .route("/api/admin/backend/{section}", get(admin_backend_get).put(admin_backend_put).delete(admin_backend_delete))
         .route("/api/admin/config", get(admin_config))
+        .route("/api/admin/policy/eval", post(admin_policy_eval))
         .route("/api/admin/restore-available", get(restore_available_list))
         .route("/api/admin/restore", post(restore_doc))
         .route("/api/admin/delete-queue", get(delete_queue_list))
@@ -2252,6 +2253,94 @@ async fn admin_engine_db(s: &AppState, q: &HashMap<String, String>) -> Result<Ar
 /// Engine admin (#100): stats / config / readiness / lifecycle /
 /// maintenance. All gated by `admin_uids` (no policy slots), `?db=`
 /// selects the database like every other route.
+#[derive(Debug, serde::Deserialize)]
+struct PolicyEvalBody {
+    collection: String,
+    method: String,
+    #[serde(default)]
+    uid: Option<String>,
+    #[serde(default)]
+    claims: std::collections::HashMap<String, serde_json::Value>,
+    /// Existing/new document under evaluation: `{"id": ..., ...fields}`.
+    #[serde(default)]
+    doc: Option<serde_json::Map<String, serde_json::Value>>,
+    /// New-data payload for the fields gate (create/PUT data or PATCH
+    /// merge result); falls back to `doc` fields when absent.
+    #[serde(default)]
+    data: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+/// Policy evaluation (#35): why would this caller be allowed/denied?
+/// Admin-gated (`admin_uids`, like every /api/admin/* route), read-only,
+/// and driver-free — a pure function over the hot policy snapshot:
+/// `allow` (ownership/claim/auth/public), `rule_is_fields` (schema-gate
+/// deny condition), `strip_fields` (write strips), and `fields_allowed`
+/// (`fields:` conditions over `data`, or `doc` when data is absent).
+async fn admin_policy_eval(
+    State(s): State<AppState>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Query(q): Query<HashMap<String, String>>,
+    Json(body): Json<PolicyEvalBody>,
+) -> impl IntoResponse {
+    if !is_admin(auth.as_ref(), &s.admin_uids) {
+        return forbidden();
+    }
+    if body.collection.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "eval needs a collection");
+    }
+    let method = match body.method.to_ascii_lowercase().as_str() {
+        "get" => Method::Get,
+        "list" => Method::List,
+        "create" => Method::Create,
+        "update" => Method::Update,
+        "delete" => Method::Delete,
+        other => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                format!("unknown method `{other}` (get|list|create|update|delete)"),
+            )
+        }
+    };
+    let dbname = match resolve_db_name(&q) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let hot = s.hot().await;
+    let pol = dotted(&dbname, &body.collection);
+    let eval_auth = body.uid.as_ref().map(|uid| AuthContext {
+        uid: uid.clone(),
+        extra: body.claims.clone(),
+    });
+    let doc = body.doc.as_ref().map(|m| {
+        let id = m.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let data = m
+            .iter()
+            .filter(|(k, _)| k.as_str() != "id")
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect::<std::collections::HashMap<_, _>>();
+        hakobackend_core::Doc { id, data }
+    });
+    let allowed = hot.policy.allow(eval_auth.as_ref(), &pol, method, doc.as_ref());
+    let fields_allowed = match (&body.data, &doc) {
+        (Some(data), _) => {
+            let map: std::collections::HashMap<String, serde_json::Value> = data.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            Some(hot.policy.allow_fields(eval_auth.as_ref(), &pol, method, &map))
+        }
+        (None, Some(d)) => Some(hot.policy.allow_fields(eval_auth.as_ref(), &pol, method, &d.data)),
+        (None, None) => None,
+    };
+    Json(serde_json::json!({
+        "collection": body.collection,
+        "policy": pol,
+        "method": body.method.to_ascii_lowercase(),
+        "allowed": allowed,
+        "rule_is_fields": hot.policy.rule_is_fields(&pol, method),
+        "strip_fields": hot.policy.strip_fields(&pol, method),
+        "fields_allowed": fields_allowed,
+    }))
+    .into_response()
+}
+
 async fn admin_engine_stats(
     State(s): State<AppState>,
     Extension(auth): Extension<Option<AuthContext>>,
@@ -8548,6 +8637,68 @@ mod tests {
         let (s, b) = call(app.clone(), "POST", "/api/vector-index",
             Some(serde_json::json!({"collection": "pts2", "field": "emb", "dim": 2, "metric": "inner_product"}))).await;
         assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    }
+
+    /// Policy eval endpoint (#35): admin-gated, pure evaluation —
+    /// claim rules, fields gates, anonymous identity, method parsing.
+    #[tokio::test]
+    async fn admin_policy_eval_endpoint() {
+        use axum::response::IntoResponse as _;
+        let (mut st, _db) = rbw_state(
+            "[collections.docs]\nread = \"claim:role=maintainer,admin\"\ncreate = \"fields:unit=auth.unit\"\n[collections.open]\nread = \"public\"\n",
+            "polic35",
+        )
+        .await;
+        st.admin_uids = Arc::new(vec!["local:admin".into()]);
+        let admin = Some(AuthContext { uid: "local:admin".into(), extra: Default::default() });
+        let body = |collection: &str, method: &str, uid: Option<&str>, claims: serde_json::Value, doc: Option<serde_json::Value>, data: Option<serde_json::Value>| {
+            PolicyEvalBody {
+                collection: collection.into(),
+                method: method.into(),
+                uid: uid.map(|s| s.to_string()),
+                claims: serde_json::from_value(claims).unwrap(),
+                doc: doc.map(|d| d.as_object().unwrap().clone()),
+                data: data.map(|d| d.as_object().unwrap().clone()),
+            }
+        };
+        let call = |auth: Option<AuthContext>, b: PolicyEvalBody| {
+            let st = st.clone();
+            async move {
+                let resp = admin_policy_eval(State(st), Extension(auth), Query(std::collections::HashMap::new()), Json(b)).await.into_response();
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+                (status, serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or(serde_json::Value::Null))
+            }
+        };
+        // Anonymous against a claim-gated read: denied, with diagnostics.
+        let (s, v) = call(admin.clone(), body("docs", "get", None, serde_json::json!({}), None, None)).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["allowed"], serde_json::json!(false));
+        assert_eq!(v["rule_is_fields"], serde_json::json!(false));
+        // Matching claim: allowed.
+        let (s, v) = call(admin.clone(), body("docs", "get", Some("local:u1"), serde_json::json!({"role": "admin"}), None, None)).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["allowed"], serde_json::json!(true));
+        // Wrong claim: denied.
+        let (_, v) = call(admin.clone(), body("docs", "get", Some("local:u1"), serde_json::json!({"role": "viewer"}), None, None)).await;
+        assert_eq!(v["allowed"], serde_json::json!(false));
+        // Public read, anonymous: allowed.
+        let (_, v) = call(admin.clone(), body("open", "get", None, serde_json::json!({}), None, None)).await;
+        assert_eq!(v["allowed"], serde_json::json!(true));
+        // Fields rule on create: rule flagged, data gate decides.
+        let (_, v) = call(admin.clone(), body("docs", "create", Some("local:u1"), serde_json::json!({"unit": "ops"}), None, Some(serde_json::json!({"unit": "ops"})))).await;
+        assert_eq!(v["rule_is_fields"], serde_json::json!(true));
+        assert_eq!(v["fields_allowed"], serde_json::json!(true));
+        let (_, v) = call(admin.clone(), body("docs", "create", Some("local:u1"), serde_json::json!({"unit": "ops"}), None, Some(serde_json::json!({"unit": "sec"})))).await;
+        assert_eq!(v["fields_allowed"], serde_json::json!(false));
+        // Non-admin caller: 403 before any evaluation.
+        let (s, _) = call(None, body("open", "get", None, serde_json::json!({}), None, None)).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        let (s, _) = call(Some(AuthContext { uid: "local:mallory".into(), extra: Default::default() }), body("open", "get", None, serde_json::json!({}), None, None)).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        // Unknown method: 400.
+        let (s, _) = call(admin, body("docs", "teleport", None, serde_json::json!({}), None, None)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
     }
 
     /// Aggregates over HTTP (#86): min/max (native on hako) + grouped
