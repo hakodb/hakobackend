@@ -684,11 +684,12 @@ pub trait Database: Send + Sync {
         })
     }
     /// Grouped aggregation (#86): one row per distinct value at
-    /// `group_field`, first-encounter order. Default is a gateway
-    /// list-reduce (uniform across drivers, TTL-correct through
-    /// decorators); native drivers override when the engine grows a
-    /// grouped path (hakodb ≥0.25 `execute_grouped_aggregation`; the
-    /// pinned 0.21 engine has none, so hako uses this default for now).
+    /// `group_field`, ordered by group key ascending. Default is a
+    /// gateway list-reduce (uniform across drivers, TTL-correct through
+    /// decorators — TtlDb deliberately never forwards so expiry stays
+    /// exact); the hako driver overrides with the engine's general
+    /// grouped path (hakodb ≥0.25.8 `execute_grouped_aggregation`:
+    /// every op, any filter; the 1M-group cap surfaces as 400).
     async fn group_aggregation(
         &self,
         collection: &str,
