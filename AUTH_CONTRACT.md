@@ -136,9 +136,14 @@ random tokens (32-byte hex), stored only as sha256 hashes in
 `__auth_tokens` (`{uid, purpose, email, exp, created_at}`; reset TTL 1h,
 verify TTL 24h; any presentation burns the token). The consumer owns
 email addresses and delivery — this server sends no mail:
-- `POST /api/auth/verify-email/request` (authenticated self, or
-  admin/service for a `{uid}` target) returns `{token, exp}` to the
-  authorized caller, who emails it onward. `POST
+- `POST /api/auth/verify-email/request` never returns a token to a self
+  caller (that would make verification self-attested): privileged
+  callers (admin, or a service key that is unscoped or carries the
+  `__auth_tokens:write` scope) receive `{token, exp}` for operator-assisted
+  delivery; self requests deliver only via `UB_AUTH_TOKEN_WEBHOOK`
+  (cooldown-bounded, single active token per user+purpose), else they
+  are acknowledged no-ops. Confirmation also requires the doc's current
+  email to still equal the token's snapshot. `POST
   /api/auth/verify-email/confirm {token}` (public) stamps
   `email_verified_at` on the user doc; the verified state mints as the
   string claim `email_verified="true"` at next login/refresh (IdP
@@ -146,14 +151,20 @@ email addresses and delivery — this server sends no mail:
   `to_context`), so `claim:email_verified=true` gates uniformly.
 - `POST /api/auth/password-reset/request {login}` always answers
   `{success:true}` (no enumeration). A token is issued only when a
-  delivery path exists: admin/service/self-authenticated callers receive
-  it in the response; anonymous requests deliver via the operator-set
-  `UB_AUTH_TOKEN_WEBHOOK` (JSON `{purpose, uid, email, token}` POST,
-  fire-and-forget) and receive no token; with neither, the request is an
-  acknowledged no-op. `POST /api/auth/password-reset/confirm {token,
-  password}` sets the new hash, revokes all the user's sessions, and
-  burns sibling reset tokens. Invalid/expired/replayed tokens are a
-  uniform 400.
+  delivery path exists, and issuance burns sibling tokens first (one
+  active token per user+purpose): admin/scoped-service/self-authenticated
+  callers receive it in the response; anonymous requests deliver via the
+  operator-set `UB_AUTH_TOKEN_WEBHOOK` (JSON `{purpose, uid, email,
+  token}` POST, https/loopback-http only, no redirects, 60 s per-user
+  cooldown, failures logged by origin only) and receive no token; with
+  neither, the request is an acknowledged no-op. `POST
+  /api/auth/password-reset/confirm {token, password}` sets the new hash,
+  revokes all the user's sessions, deletes any provider link bound to
+  this identity as its source, and burns sibling reset tokens.
+  Invalid/expired/replayed tokens are a uniform 400. All linking and
+  token lifecycle events are audited (`auth.link`, `auth.unlink`,
+  `auth.token.issue`, `auth.token.confirm` — token material never
+  logged).
 
 ## 8. Multi-provider decisions (ADR, #114 — 2026-12-13)
 

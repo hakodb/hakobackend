@@ -163,6 +163,24 @@ pub fn reload(admin: &str, ip: &str, ok: bool, detail: &str) {
         &[("admin", admin.into()), ("ip", ip.into()), ("ok", ok.to_string()), ("detail", detail.into())],
     );
 }
+/// Account linking lifecycle (#170 wave-3 M5): trail for takeover signals.
+pub fn auth_link(uid: &str, provider_uid: &str, ip: &str) {
+    emit("auth.link", &[("uid", uid.into()), ("provider_uid", provider_uid.into()), ("ip", ip.into())]);
+}
+pub fn auth_unlink(uid: &str, provider_uid: &str, ip: &str) {
+    emit("auth.unlink", &[("uid", uid.into()), ("provider_uid", provider_uid.into()), ("ip", ip.into())]);
+}
+/// Action-token issuance (#170 wave-3 M5): purpose + uid only, never the token.
+pub fn token_issue(purpose: &str, uid: &str, ip: &str) {
+    emit("auth.token.issue", &[("purpose", purpose.into()), ("uid", uid.into()), ("ip", ip.into())]);
+}
+/// Action-token confirmation verdict (#170 wave-3 M5); uid empty on failure.
+pub fn token_confirm(purpose: &str, uid: &str, ok: bool, ip: &str) {
+    emit(
+        "auth.token.confirm",
+        &[("purpose", purpose.into()), ("uid", uid.into()), ("ok", ok.to_string()), ("ip", ip.into())],
+    );
+}
 pub fn policy_reload(path: &str, ok: bool) {
     emit(
         "policy.reload",
