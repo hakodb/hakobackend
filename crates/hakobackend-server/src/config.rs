@@ -958,10 +958,13 @@ pub fn validate(cfg: &UbConfig) -> Result<String, String> {
     if cfg.file_max_batch < 1 {
         return Err("file_max_batch must be >= 1".into());
     }
-    // Multidatabase (issue #13): embedded drivers serve `default` only.
-    // Non-empty [databases] would pretend otherwise — refuse at boot.
-    if (cfg.driver == "hako" || cfg.driver == "sqlite") && !cfg.databases.is_empty() {
-        return Err("driver hako/sqlite is single-database (default only); remove [databases]".into());
+    // Multidatabase (issue #13 + #164): every driver opens each
+    // [databases] entry as its own instance (own dir/file/DSN). Socket
+    // peering is a single-database topology: sync flags with extras
+    // would share one serve path across instances — refuse at boot
+    // instead (run one instance per database for peering).
+    if !cfg.databases.is_empty() && (cfg.sync_serve.is_some() || !cfg.sync_peer.is_empty()) {
+        return Err("sync_serve/sync_peer are single-database only; remove [databases] or the sync flags (one instance per database for peering)".into());
     }
     for name in cfg.databases.keys() {
         if !hakobackend_core::valid_db_name(name) {
@@ -1151,9 +1154,11 @@ limit_auth_burst = 5
 # merged after inline (inline wins). Re-read by /api/admin/reload.
 # alias_file = "./aliases.toml"
 # index_file = "./indexes.toml"
-# Multidatabase (issue #13): extra named databases (name -> driver
-# `data`; `data` stays `default`). Absent = single-db. Embedded
-# drivers (hako/sqlite) refuse this section (default only).
+# Multidatabase (issue #13/#164): extra named databases (name -> driver
+# `data`; `data` stays `default`). Absent = single-db. Every driver
+# opens each entry as its own instance (own hako dir / sqlite file /
+# DSN). sync_serve/sync_peer with extras refuse at boot (peering is a
+# single-database topology).
 # [databases]
 # app2 = "./data/app2.ub"
 # Cluster knobs (#32, hakocluster driver only; absent = defaults).
@@ -1987,11 +1992,12 @@ mod tests {
     fn multidb_databases_validate() {
         // Absent = single-db, no constraint.
         assert!(validate(&resolve(&args())).is_ok());
-        // Embedded drivers refuse [databases] (default only).
-        let f = write_tmp("hakobackend_db_test.toml", "[databases]\napp1 = \"x.db\"\n");
+        // Embedded drivers accept [databases] (#164): each entry opens
+        // its own instance (default driver here is hako via resolve).
+        let f = write_tmp("hakobackend_db_test.toml", "[databases]\napp1 = \"x.ub\"\n");
         let mut a = args();
         a.config = Some(f.clone());
-        assert!(validate(&resolve(&a)).is_err());
+        assert!(validate(&resolve(&a)).is_ok());
         let _ = std::fs::remove_file(f);
         // Name gate + `default` reservation (any driver).
         for bad in ["[databases]\n\"a/b\" = \"x\"\n", "[databases]\n__x = \"x\"\n", "[databases]\ndefault = \"x\"\n"] {
@@ -2050,6 +2056,28 @@ mod tests {
         a.config = Some(write_tmp("hakobackend_empty_test.toml", ""));
         let cfg = resolve(&a);
         assert!(validate(&cfg).is_err());
+    }
+
+    #[test]
+    fn validate_multidb_embedded_dan_sync() {
+        // #164: hako/sqlite + [databases] boots (each entry its own
+        // instance); sync flags + extras refuse (single-db topology).
+        let f = write_tmp("hakobackend_multidb_test.toml", "[databases]\napp2 = \"./app2.ub\"\n");
+        let mut a = args();
+        a.config = Some(f.clone());
+        a.driver = Some("hako".into());
+        assert!(validate(&resolve(&a)).is_ok(), "hako + [databases] must validate");
+        let mut a = args();
+        a.config = Some(f.clone());
+        a.driver = Some("sqlite".into());
+        assert!(validate(&resolve(&a)).is_ok(), "sqlite + [databases] must validate");
+        let f2 = write_tmp("hakobackend_multidb_sync_test.toml", "sync_serve = \"/tmp/x.sock\"\n[databases]\napp2 = \"./app2.ub\"\n");
+        let mut a = args();
+        a.config = Some(f2.clone());
+        a.driver = Some("hako".into());
+        assert!(validate(&resolve(&a)).is_err(), "sync + [databases] must refuse at boot");
+        let _ = std::fs::remove_file(&f);
+        let _ = std::fs::remove_file(&f2);
     }
 
     #[test]
