@@ -1118,12 +1118,17 @@ impl Database for HakoDb {
         self.aggregate_op(collection, field, q, "max").await
     }
 
-    // #97: native grouped COUNT via the engine's stage-1 grouped path
-    // (0.25.x: COUNT-only, no filters, needs a secondary index on the
-    // group field — posting lists exclude absent fields, matching the
-    // contract). Every other shape (sum/avg/min/max ops, filters,
-    // cursor, emulated ops, missing index) falls back to the exact
-    // gateway reduce over `list`.
+    // Grouped aggregation (#97 stage-1 COUNT lane; #88 general lane on
+    // engine 0.25.8): the engine's general hash grouping (#595, capped
+    // at 1M groups #600) now serves every op (count/sum/avg/min/max)
+    // with any filter shape, natively translated like `list`. Shapes
+    // that stay on the exact gateway reduce: cursor bounds and
+    // doc-level limit/offset (the contract applies them pre-grouping;
+    // the engine applies them to groups), empty belt groups (empty
+    // not/or group, empty elemMatch — conformance belt semantics), and
+    // no ops. Absent group-field docs are excluded on both lanes
+    // (unified-match); engine min/max report a missing key for a group
+    // with no numeric values, mapped to the contract's 0.0.
     async fn group_aggregation(
         &self,
         collection: &str,
@@ -1132,46 +1137,87 @@ impl Database for HakoDb {
         q: &QueryOptions,
     ) -> Result<Vec<hakobackend_core::GroupAggRow>, AppError> {
         use hakobackend_core::AggOp;
-        let count_only = ops.len() == 1 && matches!(ops[0], AggOp::Count);
-        let native_ok = count_only
+        let belt = q.not_groups.iter().any(|g| g.is_empty())
+            || q.not_or_groups.iter().any(|g| g.is_empty())
+            || q.elem_match.iter().any(|em| em.filters.is_empty());
+        let native_ok = !ops.is_empty()
+            && !belt
             && !has_cursor(q)
-            && !q.has_complex()
-            && q.filters.is_empty()
-            && self
-                .list_indexes(collection)
-                .await
-                .map(|idxs| {
-                    idxs.iter()
-                        .any(|i| i.kind == hakobackend_core::IndexKind::Simple && i.fields == [group_field.to_string()])
-                })
-                .unwrap_or(false);
+            && q.limit.is_none()
+            && q.offset.is_none();
         if native_ok {
-            let db = self.inner.clone();
-            let (c, gf) = (collection.to_string(), group_field.to_string());
-            let rows = tokio::task::spawn_blocking(move || {
-                let query = hakodb::query::query::Query::new(&c)
-                    .group_by(&gf)
-                    .aggregate(hakodb::query::query::AggregateOp::Count);
-                db.execute_grouped_aggregation(query)
-            })
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-            match rows {
-                Ok(rows) => {
-                    return Ok(rows
-                        .into_iter()
-                        .map(|r| {
-                            let key = r.key.first().map(|(_, v)| v.to_json()).unwrap_or(serde_json::Value::Null);
-                            let count = r.values.get("count").copied().unwrap_or(0.0);
-                            hakobackend_core::GroupAggRow { key, values: vec![count] }
-                        })
-                        .collect());
-                }
-                // Stage-1 shape requirement was pre-checked above, so a
-                // native failure here is a real error — never swallow it
-                // into the reduce (masking internal faults as wrong rows).
-                Err(e) => return Err(AppError::Internal(e.to_string())),
+            // Same native translation as `list` (filters/or/not/elem).
+            let mut query = hakodb::query::query::Query::new(collection);
+            for f in &q.filters {
+                let hf = map_filter(f)?;
+                query = query.where_filter(&hf.field, hf.op, hf.value);
             }
+            for group in &q.or_groups {
+                for f in group {
+                    let hf = map_filter(f)?;
+                    query = query.or_where(&hf.field, hf.op, hf.value);
+                }
+            }
+            for group in &q.not_groups {
+                let mut subs = Vec::with_capacity(group.len());
+                for f in group {
+                    subs.push(map_filter(f)?);
+                }
+                query = query.where_not(subs);
+            }
+            for group in &q.not_or_groups {
+                let mut subs = Vec::with_capacity(group.len());
+                for f in group {
+                    subs.push(map_filter(f)?);
+                }
+                query = query.where_not_any(subs);
+            }
+            for em in &q.elem_match {
+                let mut subs = Vec::with_capacity(em.filters.len());
+                for f in &em.filters {
+                    subs.push(map_filter(f)?);
+                }
+                query = query.elem_match(&em.field, subs);
+            }
+            query = query.group_by(group_field);
+            for op in ops {
+                query = query.aggregate(match op {
+                    AggOp::Count => hakodb::query::query::AggregateOp::Count,
+                    AggOp::Sum(f) => hakodb::query::query::AggregateOp::Sum(f.clone()),
+                    AggOp::Avg(f) => hakodb::query::query::AggregateOp::Avg(f.clone()),
+                    AggOp::Min(f) => hakodb::query::query::AggregateOp::Min(f.clone()),
+                    AggOp::Max(f) => hakodb::query::query::AggregateOp::Max(f.clone()),
+                });
+            }
+            let db = self.inner.clone();
+            let keys: Vec<String> = ops.iter().map(|o| o.key()).collect();
+            let rows = tokio::task::spawn_blocking(move || db.execute_grouped_aggregation(query))
+                .await
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            return match rows {
+                Ok(rows) => Ok(rows
+                    .into_iter()
+                    .map(|r| {
+                        let key = r.key.first().map(|(_, v)| v.to_json()).unwrap_or(serde_json::Value::Null);
+                        let values = keys
+                            .iter()
+                            .map(|k| r.values.get(k).copied().unwrap_or(0.0))
+                            .collect();
+                        hakobackend_core::GroupAggRow { key, values }
+                    })
+                    .collect()),
+                // The group cap (#600) is a client-narrowable condition:
+                // surface it as 400 with the engine's own guidance,
+                // never swallow it into the reduce.
+                Err(e) => {
+                    let m = e.to_string();
+                    if m.contains("too many groups") {
+                        Err(AppError::BadRequest(m))
+                    } else {
+                        Err(AppError::Internal(m))
+                    }
+                }
+            };
         }
         let docs = self.list(collection, q).await?;
         Ok(hakobackend_core::conformance::group_reduce(&docs, group_field, ops))
@@ -2873,9 +2919,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Native min/max (#86) agree with the reduced values, and grouped
-    /// aggregation serves correctly via the trait default (no engine
-    /// grouped path in pinned 0.21 — native override follows #85).
+    /// Native min/max (#86) agree with the reduced values; grouped
+    /// aggregation rides the native lane (general lane test below).
     #[tokio::test]
     async fn native_minmax_and_group_default() {
         use hakobackend_core::{AggOp, QueryOptions};
@@ -2902,6 +2947,63 @@ mod tests {
         let by = |k: &str| rows.iter().find(|r| r.key == serde_json::json!(k)).unwrap().values.clone();
         assert_eq!(by("x"), vec![2.0, 30.0]);
         assert_eq!(by("y"), vec![1.0, 5.0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// General grouped lane (#88, engine 0.25.8 #595): every op with
+    /// filters rides `execute_grouped_aggregation` natively and agrees
+    /// with the conformance reduce; absent group field excluded;
+    /// min/max over a group with no numeric values read 0.0.
+    #[tokio::test]
+    async fn grouped_native_general_lane() {
+        use hakobackend_core::{AggOp, Filter, FilterOp, QueryOptions};
+        let dir = std::env::temp_dir().join(format!("hakobackend_grp88_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = HakoDb::open(dir.to_string_lossy().as_ref()).unwrap();
+        let d = |id: &str, cat: Option<&str>, age: Option<i64>| {
+            let mut data = std::collections::HashMap::new();
+            if let Some(c) = cat { data.insert("cat".to_string(), serde_json::json!(c)); }
+            if let Some(a) = age { data.insert("age".to_string(), serde_json::json!(a)); }
+            hakobackend_core::Doc { id: id.into(), data }
+        };
+        for doc in [
+            d("a", Some("x"), Some(10)),
+            d("b", Some("x"), Some(30)),
+            d("c", Some("y"), Some(5)),
+            d("e", Some("z"), None),
+            d("f", None, Some(99)),
+        ] {
+            db.set("items", &doc.id.clone(), doc, false).await.unwrap();
+        }
+        let ops = vec![
+            AggOp::Count,
+            AggOp::Sum("age".into()),
+            AggOp::Avg("age".into()),
+            AggOp::Min("age".into()),
+            AggOp::Max("age".into()),
+        ];
+        let q = QueryOptions::default();
+        let rows = db.group_aggregation("items", "cat", &ops, &q).await.unwrap();
+        let by = |k: &str| rows.iter().find(|r| r.key == serde_json::json!(k)).map(|r| r.values.clone());
+        assert_eq!(by("x"), Some(vec![2.0, 40.0, 20.0, 10.0, 30.0]));
+        assert_eq!(by("y"), Some(vec![1.0, 5.0, 5.0, 5.0, 5.0]));
+        assert_eq!(by("z"), Some(vec![1.0, 0.0, 0.0, 0.0, 0.0]), "no numeric values -> 0.0s");
+        assert_eq!(rows.len(), 3, "absent group field excluded: {rows:?}");
+        // Cross-check against the conformance reduce on the same data.
+        let docs = db.list("items", &q).await.unwrap();
+        let reduced = hakobackend_core::conformance::group_reduce(&docs, "cat", &ops);
+        assert_eq!(rows.len(), reduced.len());
+        for r in &rows {
+            let m = reduced.iter().find(|x| x.key == r.key).unwrap();
+            assert_eq!(r.values, m.values, "key {:?}", r.key);
+        }
+        // Filtered grouped: age >= 10 keeps a, b only.
+        let mut qf = QueryOptions::default();
+        qf.filters = vec![Filter { field: "age".into(), op: FilterOp::Gte, value: serde_json::json!(10) }];
+        let rows = db.group_aggregation("items", "cat", &ops, &qf).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key, serde_json::json!("x"));
+        assert_eq!(rows[0].values, vec![2.0, 40.0, 20.0, 10.0, 30.0]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3141,11 +3243,11 @@ mod tests {
     }
 
 
-    /// Grouped native lane (#97): COUNT-only requests ride the engine
-    /// stage-1 grouped path (secondary-index posting lists — absent
-    /// group field excluded, present-null grouped); every other shape
-    /// (sum ops, unindexed group field) falls back to the exact reduce.
-    /// Both lanes must agree with conformance group_reduce semantics.
+    /// Grouped native lane (#97, generalized #88): grouped requests ride
+    /// the engine's general grouped path (absent group field excluded,
+    /// present-null grouped); belt/cursor/limit shapes fall back to the
+    /// exact reduce. Both lanes must agree with group_reduce semantics
+    /// (the general-lane test below cross-checks directly).
     #[tokio::test]
     async fn group_native_count_and_fallbacks() {
         use hakobackend_core::{AggOp, QueryOptions};
@@ -3169,13 +3271,13 @@ mod tests {
         let by_key = |rows: &[hakobackend_core::GroupAggRow], k: serde_json::Value| {
             rows.iter().find(|r| r.key == k).map(|r| r.values.clone())
         };
-        // COUNT-only → native stage-1 lane (absent d excluded, null grouped).
+        // COUNT-only → native grouped lane (absent d excluded, null grouped).
         let rows = db.group_aggregation("t", "cat", &[AggOp::Count], &q).await.unwrap();
         assert_eq!(rows.len(), 3, "rows: {rows:?}");
         assert_eq!(by_key(&rows, serde_json::json!("x")), Some(vec![1.0]));
         assert_eq!(by_key(&rows, serde_json::json!("y")), Some(vec![1.0]));
         assert_eq!(by_key(&rows, serde_json::Value::Null), Some(vec![1.0]));
-        // SUM → stage-1 cannot serve it: exact reduce fallback.
+        // SUM → general native lane (0.25.8), same values as the reduce.
         let rows = db.group_aggregation("t", "cat", &[AggOp::Sum("n".into())], &q).await.unwrap();
         assert_eq!(by_key(&rows, serde_json::json!("x")), Some(vec![10.0]));
         assert_eq!(by_key(&rows, serde_json::Value::Null), Some(vec![7.0]));
