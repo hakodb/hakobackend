@@ -1223,6 +1223,129 @@ impl Database for HakoDb {
         Ok(hakobackend_core::conformance::group_reduce(&docs, group_field, ops))
     }
 
+    // Join (#88): native engine lanes on hakodb >=0.25.8 — keyed
+    // (by id, or by indexed inner field), hashed (unindexed inner
+    // field, engine-capped build), reference (outer {"__ref__": ..}
+    // values). Belt shapes (empty not/or groups, empty elemMatch) fall
+    // back to the conformance gateway reduce over `list`, exactly like
+    // `list` itself. Cursor shapes reject loudly (both lanes).
+    async fn join(
+        &self,
+        collection: &str,
+        q: &QueryOptions,
+        spec: &hakobackend_core::JoinSpec,
+    ) -> Result<Vec<hakobackend_core::JoinRow>, AppError> {
+        use hakobackend_core::{JoinMode, JoinRow};
+        if spec.on_outer.is_empty() || spec.collection.is_empty() {
+            return Err(AppError::BadRequest("join needs on_outer and an inner collection".into()));
+        }
+        if spec.mode == JoinMode::Hash && spec.on_inner.as_deref().is_none_or(|s| s.is_empty()) {
+            return Err(AppError::BadRequest("hash join needs on_inner".into()));
+        }
+        if has_cursor(q) {
+            return Err(AppError::BadRequest("join does not support cursor options".into()));
+        }
+        let belt = q.not_groups.iter().any(|g| g.is_empty())
+            || q.not_or_groups.iter().any(|g| g.is_empty())
+            || q.elem_match.iter().any(|em| em.filters.is_empty());
+        if belt {
+            let inner_docs = self.list(&spec.collection, &QueryOptions::default()).await?;
+            let mut outer_q = q.clone();
+            outer_q.limit = None;
+            outer_q.offset = None;
+            let outer_docs = self.list(collection, &outer_q).await?;
+            let rows = hakobackend_core::conformance::join_reduce(&outer_docs, &inner_docs, spec);
+            let sliced: Vec<JoinRow> = rows.into_iter().skip(q.offset.unwrap_or(0)).collect();
+            return Ok(match q.limit {
+                Some(n) => sliced.into_iter().take(n).collect(),
+                None => sliced,
+            });
+        }
+        let mut query = hakodb::query::query::Query::new(collection);
+        for f in &q.filters {
+            let hf = map_filter(f)?;
+            query = query.where_filter(&hf.field, hf.op, hf.value);
+        }
+        for group in &q.or_groups {
+            for f in group {
+                let hf = map_filter(f)?;
+                query = query.or_where(&hf.field, hf.op, hf.value);
+            }
+        }
+        for group in &q.not_groups {
+            let mut subs = Vec::with_capacity(group.len());
+            for f in group {
+                subs.push(map_filter(f)?);
+            }
+            query = query.where_not(subs);
+        }
+        for group in &q.not_or_groups {
+            let mut subs = Vec::with_capacity(group.len());
+            for f in group {
+                subs.push(map_filter(f)?);
+            }
+            query = query.where_not_any(subs);
+        }
+        for em in &q.elem_match {
+            let mut subs = Vec::with_capacity(em.filters.len());
+            for f in &em.filters {
+                subs.push(map_filter(f)?);
+            }
+            query = query.elem_match(&em.field, subs);
+        }
+        for o in &q.order_by {
+            query = query.order_by(&o.field, matches!(o.direction, hakobackend_core::Direction::Asc));
+        }
+        if let Some(n) = q.limit {
+            query = query.limit(n);
+        }
+        if let Some(n) = q.offset {
+            query = query.offset(n);
+        }
+        let inner_col = spec.collection.clone();
+        let on_inner = spec.on_inner.clone().unwrap_or_default();
+        let fields: Vec<String> = spec.fields.clone();
+        let on_outer = spec.on_outer.clone();
+        let mode = spec.mode;
+        let db = self.inner.clone();
+        let rows = tokio::task::spawn_blocking(move || {
+            let mut join = match mode {
+                JoinMode::Reference => hakodb::query::join::Join::by_reference(&inner_col, &on_outer),
+                JoinMode::Hash => hakodb::query::join::Join::by_field(&inner_col, &on_outer, &on_inner),
+                JoinMode::Keyed if on_inner.is_empty() => hakodb::query::join::Join::by_id(&inner_col, &on_outer),
+                JoinMode::Keyed => hakodb::query::join::Join::by_field(&inner_col, &on_outer, &on_inner),
+            };
+            if !fields.is_empty() {
+                let refs: Vec<&str> = fields.iter().map(|s| s.as_str()).collect();
+                join = join.with_fields(&refs);
+            }
+            match mode {
+                JoinMode::Reference => db.join_references(query, join),
+                JoinMode::Hash => db.join_hashed(query, join),
+                JoinMode::Keyed => db.join(query, join),
+            }
+        })
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+        match rows {
+            Ok(rows) => Ok(rows
+                .into_iter()
+                .map(|r| JoinRow {
+                    outer: Self::to_doc(r.outer_id, r.outer),
+                    inner: Self::to_doc(r.inner_id, r.inner),
+                })
+                .collect()),
+            Err(e) => {
+                let m = e.to_string();
+                if m.contains("join:") {
+                    Err(AppError::BadRequest(m))
+                } else {
+                    Err(AppError::Internal(m))
+                }
+            }
+        }
+    }
+
     async fn count(&self, collection: &str, q: &QueryOptions) -> Result<u64, AppError> {
         // ponytail: native aggregation instead of fetch-all + len (O(1)
         // unfiltered, O(index) eq-filtered, sweep otherwise — no per-doc
@@ -3004,6 +3127,47 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].key, serde_json::json!("x"));
         assert_eq!(rows[0].values, vec![2.0, 40.0, 20.0, 10.0, 30.0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Native join lanes (#88, engine 0.25.8): keyed by id, keyed by
+    /// indexed inner field, hashed by unindexed inner field, and
+    /// reference joins — unmatched outer rows drop out on every lane.
+    #[tokio::test]
+    async fn join_native_lanes() {
+        use hakobackend_core::{JoinMode, JoinSpec, QueryOptions};
+        let dir = std::env::temp_dir().join(format!("hakobackend_join88_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = HakoDb::open(dir.to_string_lossy().as_ref()).unwrap();
+        let d = |id: &str, v: serde_json::Value| hakobackend_core::Doc {
+            id: id.into(),
+            data: v.as_object().unwrap().iter().map(|(k, val)| (k.clone(), val.clone())).collect(),
+        };
+        db.set("authors", "a1", d("a1", serde_json::json!({"name": "Ada", "code": "ada", "tag": "t1"})), false).await.unwrap();
+        db.set("authors", "a2", d("a2", serde_json::json!({"name": "Bo", "code": "bo", "tag": "t2"})), false).await.unwrap();
+        db.set("posts", "p1", d("p1", serde_json::json!({"author": "a1", "code": "bo", "tag": "t2", "ref": {"__ref__": "authors/a2"}})), false).await.unwrap();
+        db.set("posts", "p2", d("p2", serde_json::json!({"author": "missing", "code": "bo", "tag": "tx"})), false).await.unwrap();
+        db.create_index("authors", &hakobackend_core::IndexSpec { name: None, fields: vec!["code".into()], unique: false, kind: hakobackend_core::IndexKind::Simple }).await.unwrap();
+        let inner = db.inner.clone();
+        tokio::task::spawn_blocking(move || inner.await_quiescent(std::time::Duration::from_secs(60))).await.unwrap();
+        let q = QueryOptions::default();
+        let pairs = |rows: &[hakobackend_core::JoinRow]| {
+            let mut v: Vec<(String, String)> = rows.iter().map(|r| (r.outer.id.clone(), r.inner.id.clone())).collect();
+            v.sort();
+            v
+        };
+        let rows = db.join("posts", &q, &JoinSpec { collection: "authors".into(), on_outer: "author".into(), on_inner: None, mode: JoinMode::Keyed, fields: vec![] }).await.unwrap();
+        assert_eq!(pairs(&rows), vec![("p1".to_string(), "a1".to_string())], "keyed by id");
+        let rows = db.join("posts", &q, &JoinSpec { collection: "authors".into(), on_outer: "code".into(), on_inner: Some("code".into()), mode: JoinMode::Keyed, fields: vec![] }).await.unwrap();
+        assert_eq!(pairs(&rows), vec![("p1".to_string(), "a2".to_string()), ("p2".to_string(), "a2".to_string())], "keyed by indexed field");
+        let rows = db.join("posts", &q, &JoinSpec { collection: "authors".into(), on_outer: "tag".into(), on_inner: Some("tag".into()), mode: JoinMode::Hash, fields: vec!["name".into()] }).await.unwrap();
+        assert_eq!(pairs(&rows), vec![("p1".to_string(), "a2".to_string())], "hashed by unindexed field");
+        assert_eq!(rows[0].inner.data.get("name"), Some(&serde_json::json!("Bo")), "inner fields pruned");
+        let rows = db.join("posts", &q, &JoinSpec { collection: "authors".into(), on_outer: "ref".into(), on_inner: None, mode: JoinMode::Reference, fields: vec![] }).await.unwrap();
+        assert_eq!(pairs(&rows), vec![("p1".to_string(), "a2".to_string())], "reference join");
+        // Keyed by an unindexed inner field is a loud client error.
+        let bad = db.join("posts", &q, &JoinSpec { collection: "authors".into(), on_outer: "tag".into(), on_inner: Some("tag".into()), mode: JoinMode::Keyed, fields: vec![] }).await;
+        assert!(matches!(bad, Err(AppError::BadRequest(_))), "unindexed keyed join must refuse: {bad:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

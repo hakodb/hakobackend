@@ -458,6 +458,17 @@ impl hakobackend_core::Database for ClusterDb {
         self.writer().vector_index_ready(collection, field).await
     }
 
+    async fn join(
+        &self,
+        collection: &str,
+        q: &QueryOptions,
+        spec: &hakobackend_core::JoinSpec,
+    ) -> Result<Vec<hakobackend_core::JoinRow>, AppError> {
+        // Writer is source of truth (its HakoDb override takes the
+        // native engine join lanes).
+        self.writer().join(collection, q, spec).await
+    }
+
     async fn group_aggregation(
         &self,
         collection: &str,

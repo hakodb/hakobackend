@@ -842,6 +842,7 @@ fn build_router(state: AppState, allowed_hosts: Vec<String>, compress_cfg: bool)
         .route("/api/files/{*path}", post(files::upload).get(files::download).delete(files::remove))
         .route("/api/collectionGroup/{name}", get(collection_group))
         .route("/api/aggregate/{*path}", post(aggregate))
+        .route("/api/join/{*path}", post(join_handler))
         .route("/api/patch-where/{*path}", post(patch_where_handler))
         .route("/api/delete-where/{*path}", post(delete_where_handler))
         // Vector KNN (issue: uniform contract, native-or-exact serving).
@@ -5138,6 +5139,87 @@ struct AggSpec {
     alias: Option<String>,
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct JoinBody {
+    #[serde(default)]
+    options: QueryOptions,
+    join: hakobackend_core::JoinSpec,
+}
+
+/// Join (#88): outer rows of the path collection inner-joined against
+/// `body.join.collection`. Policy: outer `List` gate (fields-ruled List
+/// denied fail-closed, wave-2a); both sides then respect their own
+/// `Get` boundary per doc (#141 discipline) unless the Get slot is
+/// doc-independent for this caller. Drivers without a native lane
+/// serve the capped gateway reduce (trait default); limit/offset slice
+/// joined rows. Cursor options are rejected by the trait lanes.
+async fn join_handler(
+    State(s): State<AppState>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Path(path): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    Json(body): Json<JoinBody>,
+) -> impl IntoResponse {
+    let collection = path.trim_matches('/').to_string();
+    if collection.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "join needs a collection path");
+    }
+    if denied_internal(&collection).is_some() {
+        return err(StatusCode::FORBIDDEN, "reserved __ prefix");
+    }
+    if let Some(r) = valid_names(&collection, None) {
+        return r;
+    }
+    let spec = &body.join;
+    if denied_internal(&spec.collection).is_some() {
+        return err(StatusCode::FORBIDDEN, "reserved __ prefix");
+    }
+    if let Some(r) = valid_names(&spec.collection, None) {
+        return r;
+    }
+    let dbname = match resolve_db_name(&q) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let hot = s.hot().await;
+    let dbh = match hot.db_for(&dbname) {
+        Ok(h) => h,
+        Err(r) => return r,
+    };
+    let pol = dotted(&dbname, &collection);
+    if !hot.policy.allow(auth.as_ref(), &pol, Method::List, None) || hot.policy.rule_is_fields(&pol, Method::List) {
+        return forbidden();
+    }
+    let inner_pol = dotted(&dbname, &spec.collection);
+    let stored = stored(&collection);
+    match dbh.join(&stored, &body.options, spec).await {
+        Ok(mut rows) => {
+            let outer_fast = get_allows_all(&hot.policy, &auth, &pol);
+            let inner_fast = get_allows_all(&hot.policy, &auth, &inner_pol);
+            if !outer_fast || !inner_fast {
+                rows.retain(|r| {
+                    (outer_fast || hot.policy.allow(auth.as_ref(), &pol, Method::Get, Some(&r.outer)))
+                        && (inner_fast || hot.policy.allow(auth.as_ref(), &inner_pol, Method::Get, Some(&r.inner)))
+                });
+            }
+            let flat = |d: &hakobackend_core::Doc| {
+                let mut m = serde_json::Map::new();
+                m.insert("id".to_string(), serde_json::json!(d.id));
+                for (k, v) in &d.data {
+                    m.insert(k.clone(), v.clone());
+                }
+                serde_json::Value::Object(m)
+            };
+            let arr: Vec<serde_json::Value> = rows
+                .iter()
+                .map(|r| serde_json::json!({ "outer": flat(&r.outer), "inner": flat(&r.inner) }))
+                .collect();
+            Json(serde_json::Value::Array(arr)).into_response()
+        }
+        Err(e) => driver_err(e),
+    }
+}
+
 async fn aggregate(
     State(s): State<AppState>,
     Extension(auth): Extension<Option<AuthContext>>,
@@ -8327,6 +8409,49 @@ mod tests {
     /// #141: List admits but Get is doc-dependent ("auth") — vector hits
     /// must be Get-filtered (anonymous sees none), aggregate likewise
     /// covers only Get-visible docs. Fast path (get=public) unchanged.
+    /// Join endpoint (#88): gateway lane on sqlite serves keyed joins;
+    /// List admits outer, but doc-dependent Get on EITHER side filters
+    /// rows per doc (#141 discipline).
+    #[tokio::test]
+    async fn join_endpoint_gateway_and_get_boundary() {
+        use tower::ServiceExt;
+        for (tag, policy, expect_rows) in [
+            ("joinpub", "[defaults]\nread = \"public\"\nwrite = \"public\"\n", 1usize),
+            ("joinouter", "[defaults]\nread = \"public\"\nwrite = \"public\"\n[collections.posts]\nget = \"auth\"\n", 0usize),
+            ("joininner", "[defaults]\nread = \"public\"\nwrite = \"public\"\n[collections.authors]\nget = \"auth\"\n", 0usize),
+        ] {
+            let (st, db) = rbw_state(policy, tag).await;
+            let mkdoc = |id: &str, v: serde_json::Value| hakobackend_core::Doc {
+                id: id.into(),
+                data: v.as_object().unwrap().iter().map(|(k, val)| (k.clone(), val.clone())).collect(),
+            };
+            db.set("authors", "a1", mkdoc("a1", serde_json::json!({"name": "Ada"})), false).await.unwrap();
+            db.set("posts", "p1", mkdoc("p1", serde_json::json!({"author": "a1"})), false).await.unwrap();
+            let app = build_router(st, vec![], false);
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/join/posts")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(
+                            serde_json::json!({ "join": { "collection": "authors", "on_outer": "author", "mode": "keyed" } }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "tag={tag}");
+            let bytes = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+            let rows: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(rows.as_array().unwrap().len(), expect_rows, "tag={tag} rows={rows}");
+            if expect_rows == 1 {
+                assert_eq!(rows[0]["outer"]["id"], serde_json::json!("p1"));
+                assert_eq!(rows[0]["inner"]["name"], serde_json::json!("Ada"));
+            }
+        }
+    }
+
     /// #142: generic writes cannot forge file metadata; downloads
     /// verify content against the declared type and never serve
     /// relabeled payloads inline on the API origin.
