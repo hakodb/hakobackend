@@ -458,6 +458,20 @@ impl hakobackend_core::Database for ClusterDb {
         self.writer().vector_index_ready(collection, field).await
     }
 
+    // Schemas live on the writer (the gate applies where writes land).
+    async fn set_schema(&self, collection: &str, schema: &hakobackend_core::CollectionSchema) -> Result<(), AppError> {
+        self.writer().set_schema(collection, schema).await
+    }
+    async fn get_schema(&self, collection: &str) -> Result<Option<hakobackend_core::CollectionSchema>, AppError> {
+        self.writer().get_schema(collection).await
+    }
+    async fn clear_schema(&self, collection: &str) -> Result<(), AppError> {
+        self.writer().clear_schema(collection).await
+    }
+    async fn list_schemas(&self) -> Result<std::collections::HashMap<String, hakobackend_core::CollectionSchema>, AppError> {
+        self.writer().list_schemas().await
+    }
+
     async fn join(
         &self,
         collection: &str,

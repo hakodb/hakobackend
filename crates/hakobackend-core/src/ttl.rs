@@ -11,7 +11,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::{agg_number, AppError, Capabilities, Change, Database, Doc, Filter, FilterOp, HybridDoc, IndexInfo, IndexSpec, JoinRow, JoinSpec, PagerankRow, PathHit, QueryOptions, RawDoc, RestoreRecord, ScoredDoc, TraverseDirection, TraverseOptions, VectorIndexSpec, VectorMetric};
+use super::{agg_number, AppError, Capabilities, Change, CollectionSchema, Database, Doc, Filter, FilterOp, HybridDoc, IndexInfo, IndexSpec, JoinRow, JoinSpec, PagerankRow, PathHit, QueryOptions, RawDoc, RestoreRecord, ScoredDoc, TraverseDirection, TraverseOptions, VectorIndexSpec, VectorMetric};
 
 /// Expiry field: microsecond epoch. Values that are not positive integers
 /// are ignored (doc stays immortal) — fail-open on malformed stamps.
@@ -241,6 +241,21 @@ impl<D: Database + Send + Sync> Database for TtlDb<D> {
             }
         }
         Ok(out)
+    }
+
+    /// Collection schemas (#156): plain forwarding (no expiry
+    /// semantics); the inner driver's gate enforces on writes.
+    async fn set_schema(&self, collection: &str, schema: &CollectionSchema) -> Result<(), AppError> {
+        self.inner.set_schema(collection, schema).await
+    }
+    async fn get_schema(&self, collection: &str) -> Result<Option<CollectionSchema>, AppError> {
+        self.inner.get_schema(collection).await
+    }
+    async fn clear_schema(&self, collection: &str) -> Result<(), AppError> {
+        self.inner.clear_schema(collection).await
+    }
+    async fn list_schemas(&self) -> Result<std::collections::HashMap<String, CollectionSchema>, AppError> {
+        self.inner.list_schemas().await
     }
 
     async fn subscribe(

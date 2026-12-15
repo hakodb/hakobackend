@@ -827,6 +827,8 @@ fn build_router(state: AppState, allowed_hosts: Vec<String>, compress_cfg: bool)
             get(get_or_list).post(create).put(put).patch(patch).delete(remove),
         )
         .route("/api/indexes", post(index_create).get(index_list).delete(index_drop))
+        .route("/api/schema/{*path}", axum::routing::put(schema_set).get(schema_get).delete(schema_clear))
+        .route("/api/schemas", get(schema_list))
         .route("/api/batch", post(batch))
         .route("/api/transaction", post(transaction))
         // Archive moves + lazy residency (issue #21): static paths win
@@ -3916,6 +3918,151 @@ async fn index_create_legacy(
     dbname: &str,
 ) -> Response {
     index_create_inner(s, auth, collection, body, dbname).await
+}
+
+// --- Collection schemas (#156): engine-native declaration surface.
+/// Writes are Update-gated with the fields-rule fail-closed deny
+/// (wave-2a pattern); reads are List-gated. Non-hako drivers reject
+/// loudly (501 Unsupported from the trait default).
+fn schema_coll_check(path: &str) -> Result<String, Response> {
+    let collection = path.trim_matches('/').to_string();
+    if collection.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "schema needs a collection path"));
+    }
+    if denied_internal(&collection).is_some() {
+        return Err(err(StatusCode::FORBIDDEN, "reserved __ prefix"));
+    }
+    if let Some(r) = valid_names(&collection, None) {
+        return Err(r);
+    }
+    Ok(collection)
+}
+
+async fn schema_set(
+    State(s): State<AppState>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Path(path): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    Json(body): Json<hakobackend_core::CollectionSchema>,
+) -> impl IntoResponse {
+    if let Some(r) = deny_if_read_only(&s) {
+        return r;
+    }
+    let collection = match schema_coll_check(&path) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let dbname = match resolve_db_name(&q) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let hot = s.hot().await;
+    let dbh = match hot.db_for(&dbname) {
+        Ok(h) => h,
+        Err(r) => return r,
+    };
+    let pol = dotted(&dbname, &collection);
+    if !hot.policy.allow(auth.as_ref(), &pol, Method::Update, None) || hot.policy.rule_is_fields(&pol, Method::Update) {
+        return forbidden();
+    }
+    match dbh.set_schema(&stored(&collection), &body).await {
+        Ok(()) => Json(serde_json::json!({ "success": true, "schema": body })).into_response(),
+        Err(e) => driver_err(e),
+    }
+}
+
+async fn schema_get(
+    State(s): State<AppState>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Path(path): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let collection = match schema_coll_check(&path) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let dbname = match resolve_db_name(&q) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let hot = s.hot().await;
+    let dbh = match hot.db_for(&dbname) {
+        Ok(h) => h,
+        Err(r) => return r,
+    };
+    let pol = dotted(&dbname, &collection);
+    if !hot.policy.allow(auth.as_ref(), &pol, Method::List, None) || hot.policy.rule_is_fields(&pol, Method::List) {
+        return forbidden();
+    }
+    match dbh.get_schema(&stored(&collection)).await {
+        Ok(Some(schema)) => Json(schema).into_response(),
+        Ok(None) => err(StatusCode::NOT_FOUND, "no schema for collection"),
+        Err(e) => driver_err(e),
+    }
+}
+
+async fn schema_clear(
+    State(s): State<AppState>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Path(path): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    if let Some(r) = deny_if_read_only(&s) {
+        return r;
+    }
+    let collection = match schema_coll_check(&path) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let dbname = match resolve_db_name(&q) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let hot = s.hot().await;
+    let dbh = match hot.db_for(&dbname) {
+        Ok(h) => h,
+        Err(r) => return r,
+    };
+    let pol = dotted(&dbname, &collection);
+    if !hot.policy.allow(auth.as_ref(), &pol, Method::Update, None) || hot.policy.rule_is_fields(&pol, Method::Update) {
+        return forbidden();
+    }
+    match dbh.clear_schema(&stored(&collection)).await {
+        Ok(()) => Json(serde_json::json!({ "success": true })).into_response(),
+        Err(e) => driver_err(e),
+    }
+}
+
+async fn schema_list(
+    State(s): State<AppState>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let dbname = match resolve_db_name(&q) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let hot = s.hot().await;
+    let dbh = match hot.db_for(&dbname) {
+        Ok(h) => h,
+        Err(r) => return r,
+    };
+    match dbh.list_schemas().await {
+        Ok(all) => {
+            // Same enumeration guard as list_collections: only names
+            // whose List rule passes for this caller.
+            let visible: Vec<String> = all
+                .into_keys()
+                .filter(|name| {
+                    denied_internal(name).is_none()
+                        && hot.policy.allow(auth.as_ref(), &dotted(&dbname, name), Method::List, None)
+                        && !hot.policy.rule_is_fields(&dotted(&dbname, name), Method::List)
+                })
+                .collect();
+            Json(visible).into_response()
+        }
+        Err(e) => driver_err(e),
+    }
 }
 
 async fn index_create_inner(
@@ -8409,6 +8556,38 @@ mod tests {
     /// #141: List admits but Get is doc-dependent ("auth") — vector hits
     /// must be Get-filtered (anonymous sees none), aggregate likewise
     /// covers only Get-visible docs. Fast path (get=public) unchanged.
+    /// Schema endpoints (#156): sqlite has no schema surface (loud 501);
+    /// a fields-ruled Update slot denies fail-closed before the driver.
+    #[tokio::test]
+    async fn schema_endpoints_gates() {
+        use tower::ServiceExt;
+        // Public update: driver Unsupported -> 501 on PUT and GET.
+        let (st, _db) = rbw_state("[defaults]\nread = \"public\"\nwrite = \"public\"\n", "schemapub").await;
+        let app = build_router(st, vec![], false);
+        let req = |m: &str, uri: &str, body: Option<serde_json::Value>| {
+            let b = Request::builder().method(m).uri(uri).header("content-type", "application/json");
+            match body {
+                Some(v) => b.body(axum::body::Body::from(v.to_string())).unwrap(),
+                None => b.body(axum::body::Body::empty()).unwrap(),
+            }
+        };
+        let resp = app.clone().oneshot(req("PUT", "/api/schema/users", Some(serde_json::json!({"fields": [{"name": "nip", "kind": "string", "required": true}]})))).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED, "sqlite schema PUT must 501");
+        let resp = app.clone().oneshot(req("GET", "/api/schema/users", None)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED, "sqlite schema GET must 501");
+        let resp = app.oneshot(req("GET", "/api/schemas", None)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED, "sqlite schema list must 501");
+        // Fields-ruled update on the collection: denied before driver.
+        let (st, _db) = rbw_state(
+            "[defaults]\nread = \"public\"\nwrite = \"public\"\n[collections.users]\nupdate = \"fields:nip=auth.unit\"\n",
+            "schemafields",
+        )
+        .await;
+        let app = build_router(st, vec![], false);
+        let resp = app.oneshot(req("PUT", "/api/schema/users", Some(serde_json::json!({"fields": []})))).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "fields-ruled update must deny schema writes");
+    }
+
     /// Join endpoint (#88): gateway lane on sqlite serves keyed joins;
     /// List admits outer, but doc-dependent Get on EITHER side filters
     /// rows per doc (#141 discipline).
