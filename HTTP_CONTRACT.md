@@ -72,6 +72,12 @@ like a sequential put-after-delete. Result shapes: batch → every op `{id, succ
 | `POST /api/indexes {collection, fields[], name?, unique?, kind?}` | Update | `create_index` | 200 `{success, index}` / 400 |
 | `GET /api/indexes?collection=` | List | `list_indexes` | 200 / 400 |
 | `DELETE /api/indexes?collection=&name=` | Update | `drop_index` | 200 `{success}` / 400 / 404 |
+| `PUT /api/schema/{collection} {fields:[{name, kind, required?, default?}]}` | Update (fields-ruled denied) | `set_schema` (engine gate; kinds: string/int/float/bool/null/array/map/bytes/timestamp/any) | 200 `{success, schema}` / 400 / 403 / 501 (non-hako drivers) |
+| `GET /api/schema/{collection}` | List | `get_schema` | 200 schema / 404 / 501 |
+| `DELETE /api/schema/{collection}` | Update (fields-ruled denied) | `clear_schema` | 200 `{success}` / 501 |
+| `GET /api/schemas` | List (per name) | `list_schemas` (names filtered by caller's List) | 200 `[names]` / 501 |
+
+Schema semantics (#156, hako/cluster only): declarations constrain only named top-level fields (undeclared stay free); writes missing a `required` field or carrying a mismatched `kind` are rejected (400, batch-atomic); `default` fills **missing** fields on write and is persisted with the document (present values are never overwritten); enforcement is non-retroactive (existing documents are not re-validated); schemas persist across restarts (engine `schemas.json`).
 | `POST /api/collections/<coll>/index {name, fields}` (legacy) | Update | `create_index` | 200 `{success: true}` |
 | `POST /api/vector-index {collection, field, dim, metric?}` | Update | `create_vector_index` | 200 `{success, index}` / 400 |
 | `POST /api/vector-search/{collection} {field, query[], k?, metric?}` | List | `vector_search` | 200 `[{id, score, doc}]` / 400 |

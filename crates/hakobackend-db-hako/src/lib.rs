@@ -574,6 +574,76 @@ fn engine_err(e: hakodb::error::HakoError) -> AppError {
     }
 }
 
+/// Engine write errors that are client data faults (#156): schema-gate
+/// rejections must surface as 400, never 500.
+fn is_schema_violation(m: &str) -> bool {
+    m.contains("schema violation")
+}
+
+fn engine_kind(k: hakobackend_core::FieldKind) -> hakodb::schema::FieldKind {
+    use hakobackend_core::FieldKind as K;
+    use hakodb::schema::FieldKind as E;
+    match k {
+        K::String => E::String,
+        K::Int => E::Int,
+        K::Float => E::Float,
+        K::Bool => E::Bool,
+        K::Null => E::Null,
+        K::Array => E::Array,
+        K::Map => E::Map,
+        K::Bytes => E::Bytes,
+        K::Timestamp => E::Timestamp,
+        K::Any => E::Any,
+    }
+}
+
+fn core_kind(k: hakodb::schema::FieldKind) -> hakobackend_core::FieldKind {
+    use hakobackend_core::FieldKind as K;
+    use hakodb::schema::FieldKind as E;
+    match k {
+        E::String => K::String,
+        E::Int => K::Int,
+        E::Float => K::Float,
+        E::Bool => K::Bool,
+        E::Null => K::Null,
+        E::Array => K::Array,
+        E::Map => K::Map,
+        E::Bytes => K::Bytes,
+        E::Timestamp => K::Timestamp,
+        E::Any => K::Any,
+    }
+}
+
+fn engine_schema(s: &hakobackend_core::CollectionSchema) -> hakodb::schema::CollectionSchema {
+    hakodb::schema::CollectionSchema {
+        fields: s
+            .fields
+            .iter()
+            .map(|r| hakodb::schema::FieldRule {
+                name: r.name.clone(),
+                kind: engine_kind(r.kind),
+                required: r.required,
+                default: r.default.as_ref().map(json_to_value),
+            })
+            .collect(),
+    }
+}
+
+fn core_schema(s: &hakodb::schema::CollectionSchema) -> hakobackend_core::CollectionSchema {
+    hakobackend_core::CollectionSchema {
+        fields: s
+            .fields
+            .iter()
+            .map(|r| hakobackend_core::FieldRule {
+                name: r.name.clone(),
+                kind: core_kind(r.kind),
+                required: r.required,
+                default: r.default.as_ref().map(|v| v.to_json()),
+            })
+            .collect(),
+    }
+}
+
 fn json_to_value(v: &serde_json::Value) -> hakodb::document::value::Value {    use hakodb::document::value::Value as HV;
     match v {
         serde_json::Value::Null => HV::Null,
@@ -894,8 +964,14 @@ impl Database for HakoDb {
         let hako = Self::to_hako_vector(&merged, &vector_fields);
         let (c, i) = (collection.to_string(), id.to_string());
         tokio::task::spawn_blocking(move || {
-            db.put(&c, &i, &hako)
-                .map_err(|e| AppError::Internal(e.to_string()))?;
+            db.put(&c, &i, &hako).map_err(|e| {
+                let m = e.to_string();
+                if is_schema_violation(&m) {
+                    AppError::BadRequest(m)
+                } else {
+                    AppError::Internal(m)
+                }
+            })?;
             Ok::<_, AppError>(Doc { id: i, data: merged.data })
         })
         .await
@@ -1344,6 +1420,57 @@ impl Database for HakoDb {
                 }
             }
         }
+    }
+
+    // Collection schemas (#156): engine passthrough. set/clear persist
+    // (schemas.json) inside the engine call; declaration errors are
+    // client faults (400), everything else internal.
+    async fn set_schema(
+        &self,
+        collection: &str,
+        schema: &hakobackend_core::CollectionSchema,
+    ) -> Result<(), AppError> {
+        let es = engine_schema(schema);
+        let db = self.inner.clone();
+        let c = collection.to_string();
+        tokio::task::spawn_blocking(move || db.set_schema(&c, es))
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?
+            .map_err(|e| {
+                let m = e.to_string();
+                if m.contains("schema:") || m.contains("InvalidInput") {
+                    AppError::BadRequest(m)
+                } else {
+                    AppError::Internal(m)
+                }
+            })
+    }
+
+    async fn get_schema(
+        &self,
+        collection: &str,
+    ) -> Result<Option<hakobackend_core::CollectionSchema>, AppError> {
+        Ok(self.inner.schema(collection).as_ref().map(core_schema))
+    }
+
+    async fn clear_schema(&self, collection: &str) -> Result<(), AppError> {
+        let db = self.inner.clone();
+        let c = collection.to_string();
+        tokio::task::spawn_blocking(move || db.clear_schema(&c))
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?
+            .map_err(|e| AppError::Internal(e.to_string()))
+    }
+
+    async fn list_schemas(
+        &self,
+    ) -> Result<std::collections::HashMap<String, hakobackend_core::CollectionSchema>, AppError> {
+        Ok(self
+            .inner
+            .list_schemas()
+            .into_iter()
+            .map(|(k, v)| (k, core_schema(&v)))
+            .collect())
     }
 
     async fn count(&self, collection: &str, q: &QueryOptions) -> Result<u64, AppError> {
@@ -2533,6 +2660,8 @@ impl Database for HakoDb {
                 let m = e.to_string();
                 if m.contains("transaction conflict") {
                     AppError::Conflict(m)
+                } else if is_schema_violation(&m) {
+                    AppError::BadRequest(m)
                 } else {
                     AppError::Internal(m)
                 }
@@ -3168,6 +3297,64 @@ mod tests {
         // Keyed by an unindexed inner field is a loud client error.
         let bad = db.join("posts", &q, &JoinSpec { collection: "authors".into(), on_outer: "tag".into(), on_inner: Some("tag".into()), mode: JoinMode::Keyed, fields: vec![] }).await;
         assert!(matches!(bad, Err(AppError::BadRequest(_))), "unindexed keyed join must refuse: {bad:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Collection schema gate (#156): engine-native required/kind
+    /// enforcement + persisted defaults through the adapter; violations
+    /// surface as 400; clear frees writes; schema survives reopen.
+    #[tokio::test]
+    async fn schema_gate_roundtrip() {
+        use hakobackend_core::{CollectionSchema, FieldKind, FieldRule};
+        let dir = std::env::temp_dir().join(format!("hakobackend_schema_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let d = |id: &str, v: serde_json::Value| hakobackend_core::Doc {
+            id: id.into(),
+            data: v.as_object().unwrap().iter().map(|(k, val)| (k.clone(), val.clone())).collect(),
+        };
+        let schema = CollectionSchema {
+            fields: vec![
+                FieldRule { name: "nip".into(), kind: FieldKind::String, required: true, default: None },
+                FieldRule { name: "age".into(), kind: FieldKind::Int, required: false, default: Some(serde_json::json!(0)) },
+            ],
+        };
+        {
+            let db = HakoDb::open(dir.to_string_lossy().as_ref()).unwrap();
+            db.set_schema("users", &schema).await.unwrap();
+            let got = db.get_schema("users").await.unwrap().expect("schema stored");
+            assert_eq!(got.fields.len(), 2);
+            assert!(db.list_schemas().await.unwrap().contains_key("users"));
+            // Missing required -> 400 (schema violation mapping).
+            let bad = db.set("users", "u1", d("u1", serde_json::json!({"age": 5})), false).await;
+            assert!(matches!(bad, Err(AppError::BadRequest(_))), "missing required must 400: {bad:?}");
+            // Wrong kind -> 400.
+            let bad = db.set("users", "u1", d("u1", serde_json::json!({"nip": 123})), false).await;
+            assert!(matches!(bad, Err(AppError::BadRequest(_))), "kind mismatch must 400: {bad:?}");
+            // Valid write: default fills age, undeclared fields stay free.
+            db.set("users", "u1", d("u1", serde_json::json!({"nip": "77", "extra": true})), false).await.unwrap();
+            let stored = db.get("users", "u1").await.unwrap().unwrap();
+            assert_eq!(stored.data.get("age"), Some(&serde_json::json!(0)), "default persisted on the stored doc");
+            assert_eq!(stored.data.get("extra"), Some(&serde_json::json!(true)));
+            // Invalid declarations are client errors.
+            let dup = CollectionSchema { fields: vec![
+                FieldRule { name: "x".into(), kind: FieldKind::String, required: false, default: None },
+                FieldRule { name: "x".into(), kind: FieldKind::Int, required: false, default: None },
+            ] };
+            assert!(matches!(db.set_schema("users", &dup).await, Err(AppError::BadRequest(_))));
+            let dotted = CollectionSchema { fields: vec![
+                FieldRule { name: "a.b".into(), kind: FieldKind::String, required: false, default: None },
+            ] };
+            assert!(matches!(db.set_schema("users", &dotted).await, Err(AppError::BadRequest(_))));
+        }
+        // Schema persists across reopen (schemas.json).
+        {
+            let db = HakoDb::open(dir.to_string_lossy().as_ref()).unwrap();
+            assert!(db.get_schema("users").await.unwrap().is_some(), "schema must survive reopen");
+            db.clear_schema("users").await.unwrap();
+            assert!(db.get_schema("users").await.unwrap().is_none());
+            assert!(!db.list_schemas().await.unwrap().contains_key("users"));
+            db.set("users", "u2", d("u2", serde_json::json!({"age": 5})), false).await.unwrap();
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -127,6 +127,46 @@ pub struct JoinRow {
     pub inner: Doc,
 }
 
+/// Declared type of a schema field (#156). Mirrors the engine's
+/// `FieldKind` wire names (lower-case); no implicit coercion anywhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FieldKind {
+    String,
+    Int,
+    Float,
+    Bool,
+    Null,
+    Array,
+    Map,
+    Bytes,
+    Timestamp,
+    /// Any value, including Null ("required but untyped").
+    Any,
+}
+
+/// One declared field rule (#156): top-level field name, declared kind,
+/// required-ness, and an optional default filled when the field is
+/// absent on write (never overwrites a present value).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FieldRule {
+    pub name: String,
+    pub kind: FieldKind,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<serde_json::Value>,
+}
+
+/// Per-collection schema declaration (#156): constrains only the fields
+/// it declares (undeclared fields stay free), enforced by the engine
+/// write gate on the hako driver; other drivers reject loudly (501).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CollectionSchema {
+    #[serde(default)]
+    pub fields: Vec<FieldRule>,
+}
+
 // --- Query: ported from FILTER_OPS (query.ts) + RethinkDBOptions (rdb.ts) ---
 
 /// Filter operators supported by the gateway. The HakoDB superset covers all of them
@@ -781,6 +821,24 @@ pub trait Database: Send + Sync {
             None => sliced,
         })
     }
+    /// Collection schema management (#156): declare/replace a schema
+    /// (`set_schema`), read it back, clear it, list all. Defaults reject
+    /// loudly (501); the hako driver overrides with the engine's native
+    /// gate (hakodb >=0.25.8 `set_schema`/`schema`/`clear_schema`/
+    /// `list_schemas`, persisted; writes are validated + defaults filled
+    /// engine-side, non-retroactively).
+    async fn set_schema(&self, _collection: &str, _schema: &CollectionSchema) -> Result<(), AppError> {
+        Err(AppError::Unsupported("collection schemas".into()))
+    }
+    async fn get_schema(&self, _collection: &str) -> Result<Option<CollectionSchema>, AppError> {
+        Err(AppError::Unsupported("collection schemas".into()))
+    }
+    async fn clear_schema(&self, _collection: &str) -> Result<(), AppError> {
+        Err(AppError::Unsupported("collection schemas".into()))
+    }
+    async fn list_schemas(&self) -> Result<std::collections::HashMap<String, CollectionSchema>, AppError> {
+        Err(AppError::Unsupported("collection schemas".into()))
+    }
     // --- Engine admin surface (#100): defaults reject clearly (501);
     // the hako driver overrides with native engine calls. Admin-gated
     // at the HTTP layer (`admin_uids`), never policy slots. ---
@@ -1270,6 +1328,18 @@ impl<D: Database + Send + Sync> Database for Arc<D> {
         spec: &JoinSpec,
     ) -> Result<Vec<JoinRow>, AppError> {
         self.as_ref().join(collection, q, spec).await
+    }
+    async fn set_schema(&self, collection: &str, schema: &CollectionSchema) -> Result<(), AppError> {
+        self.as_ref().set_schema(collection, schema).await
+    }
+    async fn get_schema(&self, collection: &str) -> Result<Option<CollectionSchema>, AppError> {
+        self.as_ref().get_schema(collection).await
+    }
+    async fn clear_schema(&self, collection: &str) -> Result<(), AppError> {
+        self.as_ref().clear_schema(collection).await
+    }
+    async fn list_schemas(&self) -> Result<std::collections::HashMap<String, CollectionSchema>, AppError> {
+        self.as_ref().list_schemas().await
     }
     async fn engine_stats(&self) -> Result<serde_json::Value, AppError> {
         self.as_ref().engine_stats().await
