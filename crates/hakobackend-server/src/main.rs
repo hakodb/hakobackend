@@ -2173,6 +2173,15 @@ fn err_internal() -> Response {
         .into_response()
 }
 
+/// Driver errors on read paths: validation refusals (BadRequest) stay
+/// specific 400s; everything else scrubs to the opaque 500 (S3 audit).
+fn driver_or_internal(e: hakobackend_core::AppError) -> Response {
+    match e {
+        hakobackend_core::AppError::BadRequest(m) => err(StatusCode::BAD_REQUEST, m),
+        _ => err_internal(),
+    }
+}
+
 /// Constant JSON bodies, pre-serialized (see health): `serde_json` emits
 /// these byte-identical (compact, sorted keys), so skip the Value build +
 /// serialize per response. Only for bodies that NEVER vary — dynamic
@@ -3176,7 +3185,7 @@ async fn list_collections(
                 .collect();
             Json(visible).into_response()
         }
-        Err(_) => err_internal(),
+        Err(e) => driver_or_internal(e),
     }
 }
 
@@ -3622,7 +3631,7 @@ async fn get_owned(
                 None => err(StatusCode::NOT_FOUND, "Document not found"),
             }
         }
-        Err(_) => err_internal(),
+        Err(e) => driver_or_internal(e),
     }
 }
 
@@ -4018,7 +4027,7 @@ async fn get_or_list(
                             expand_refs_response(r, dbh.clone(), &hot.policy, &auth, &dbname, &expand_fields).await
                         }
                     }
-                    Err(_) => err_internal(),
+                    Err(e) => driver_or_internal(e),
                     }
                 }
             }
@@ -4309,7 +4318,7 @@ async fn index_list(
     }
     match dbh.list_indexes(&stored(&collection)).await {
         Ok(indexes) => Json(indexes).into_response(),
-                Err(_) => err_internal(),
+                Err(e) => driver_or_internal(e),
     }
 }
 
@@ -5400,7 +5409,7 @@ async fn collection_group(
     };
     let collections = match dbh.list_collections().await {
         Ok(c) => c,
-        Err(_) => return err_internal(),
+        Err(e) => return driver_or_internal(e),
     };
     let mut out = Vec::new();
     for stored in collections {

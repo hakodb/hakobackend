@@ -219,6 +219,14 @@ pub enum FilterOp {
     Like,
     /// Case-sensitive suffix match, strings only. (Engine `EndsWith`.)
     EndsWith,
+    /// Array contains EVERY listed value; empty operand list fails
+    /// closed. (Engine `ArrayContainsAll`, #612.)
+    ArrayContainsAll,
+    /// Every element satisfies the element predicate. Operand is
+    /// `{"op": "<element op>", "value": <rhs>}` (element op may be any
+    /// wire op, recursively). Non-array/empty doc arrays fail closed.
+    /// (Engine `ArrayAll`, #612.)
+    ArrayAll,
 }
 
 impl FilterOp {
@@ -245,6 +253,8 @@ impl FilterOp {
             FilterOp::Exists => "exists",
             FilterOp::Like => "like",
             FilterOp::EndsWith => "ends-with",
+            FilterOp::ArrayContainsAll => "array-contains-all",
+            FilterOp::ArrayAll => "array-all",
         }
     }
 
@@ -271,6 +281,8 @@ impl FilterOp {
             "exists" => FilterOp::Exists,
             "like" => FilterOp::Like,
             "ends-with" | "endsWith" => FilterOp::EndsWith,
+            "array-contains-all" | "arrayContainsAll" => FilterOp::ArrayContainsAll,
+            "array-all" | "arrayAll" => FilterOp::ArrayAll,
             _ => return None,
         })
     }
@@ -285,7 +297,7 @@ impl Serialize for FilterOp {
 impl<'de> Deserialize<'de> for FilterOp {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
-        FilterOp::parse(&s).ok_or_else(|| serde::de::Error::unknown_variant(&s, &["==", "!=", ">", "<", ">=", "<=", "array-contains", "array-contains-any", "in", "match", "match-prefix", "contains", "starts-with", "not-in", "array-all-eq", "between", "is-null", "is-not-null", "exists", "like", "ends-with"]))
+        FilterOp::parse(&s).ok_or_else(|| serde::de::Error::unknown_variant(&s, &["==", "!=", ">", "<", ">=", "<=", "array-contains", "array-contains-any", "in", "match", "match-prefix", "contains", "starts-with", "not-in", "array-all-eq", "between", "is-null", "is-not-null", "exists", "like", "ends-with", "array-contains-all", "array-all"]))
     }
 }
 
@@ -2079,14 +2091,108 @@ pub mod conformance {
         cur
     }
 
+    /// Engine ordering comparator port (hakodb#613, type weights
+    /// Null<Bool<Number<String<Array<Object; numeric-string and
+    /// bool-int bridges; bool-string bridge fails closed (None)).
+    /// Ordering ops only — Eq/Ne keep serde equality in the matcher.
     fn cmp_json(a: &serde_json::Value, b: &serde_json::Value) -> Option<Ordering> {
-        match (a, b) {
-            (serde_json::Value::Number(x), serde_json::Value::Number(y)) => {
-                x.as_f64()?.partial_cmp(&y.as_f64()?)
+        use serde_json::Value as J;
+        fn weight(v: &J) -> u8 {
+            match v {
+                J::Null => 0,
+                J::Bool(_) => 1,
+                J::Number(_) => 2,
+                J::String(_) => 4,
+                J::Array(_) => 7,
+                J::Object(_) => 8,
             }
-            (serde_json::Value::String(x), serde_json::Value::String(y)) => Some(x.cmp(y)),
-            (serde_json::Value::Bool(x), serde_json::Value::Bool(y)) => Some(x.cmp(y)),
-            _ => (a == b).then_some(Ordering::Equal),
+        }
+        fn num_cmp(x: &serde_json::Number, y: &serde_json::Number) -> Option<Ordering> {
+            if let (Some(xi), Some(yi)) = (x.as_i64(), y.as_i64()) {
+                return Some(xi.cmp(&yi));
+            }
+            if let (Some(xu), Some(yu)) = (x.as_u64(), y.as_u64()) {
+                return Some(xu.cmp(&yu));
+            }
+            x.as_f64()?.partial_cmp(&y.as_f64()?)
+        }
+        fn parse_bool_like(s: &str) -> Option<bool> {
+            match s.trim().to_ascii_lowercase().as_str() {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            }
+        }
+        match (a, b) {
+            (J::Number(x), J::Number(y)) => num_cmp(x, y),
+            (J::String(x), J::String(y)) => Some(x.cmp(y)),
+            (J::Bool(x), J::Bool(y)) => Some(x.cmp(y)),
+            (J::Null, J::Null) => Some(Ordering::Equal),
+            // Numeric-string bridges (engine arms): parseable strings
+            // compare numerically; unparseable fall to type weight.
+            (J::String(s), J::Number(n)) => {
+                let parsed = if n.is_i64() || n.is_u64() {
+                    s.parse::<i64>().ok().map(serde_json::Number::from).and_then(|p| num_cmp(&p, n))
+                } else {
+                    s.parse::<f64>().ok().and_then(serde_json::Number::from_f64).and_then(|p| num_cmp(&p, n))
+                };
+                Some(parsed.unwrap_or(Ordering::Greater)) // String(4) > Number(2)
+            }
+            (J::Number(n), J::String(s)) => {
+                let parsed = if n.is_i64() || n.is_u64() {
+                    s.parse::<i64>().ok().map(serde_json::Number::from).and_then(|p| num_cmp(n, &p))
+                } else {
+                    s.parse::<f64>().ok().and_then(serde_json::Number::from_f64).and_then(|p| num_cmp(n, &p))
+                };
+                Some(parsed.unwrap_or(Ordering::Less))
+            }
+            // Bool-int bridge (engine compat arm).
+            (J::Bool(x), J::Number(n)) => {
+                let xi = serde_json::Number::from(*x as i64);
+                num_cmp(&xi, n)
+            }
+            (J::Number(n), J::Bool(y)) => {
+                let yi = serde_json::Number::from(*y as i64);
+                num_cmp(n, &yi)
+            }
+            // Bool-string bridge: unparseable fails closed (None).
+            (J::Bool(x), J::String(s)) => parse_bool_like(s).map(|y| x.cmp(&y)),
+            (J::String(s), J::Bool(y)) => parse_bool_like(s).map(|x| x.cmp(y)),
+            (J::Array(x), J::Array(y)) => {
+                let len = x.len().cmp(&y.len());
+                if len != Ordering::Equal {
+                    return Some(len);
+                }
+                for (xi, yi) in x.iter().zip(y.iter()) {
+                    let c = cmp_json(xi, yi).unwrap_or_else(|| weight(xi).cmp(&weight(yi)));
+                    if c != Ordering::Equal {
+                        return Some(c);
+                    }
+                }
+                Some(Ordering::Equal)
+            }
+            (J::Object(x), J::Object(y)) => {
+                let len = x.len().cmp(&y.len());
+                if len != Ordering::Equal {
+                    return Some(len);
+                }
+                let mut xe: Vec<_> = x.iter().collect();
+                let mut ye: Vec<_> = y.iter().collect();
+                xe.sort_by(|a, b| a.0.cmp(b.0));
+                ye.sort_by(|a, b| a.0.cmp(b.0));
+                for ((kx, vx), (ky, vy)) in xe.iter().zip(ye.iter()) {
+                    let kc = kx.cmp(ky);
+                    if kc != Ordering::Equal {
+                        return Some(kc);
+                    }
+                    let c = cmp_json(vx, vy).unwrap_or_else(|| weight(vx).cmp(&weight(vy)));
+                    if c != Ordering::Equal {
+                        return Some(c);
+                    }
+                }
+                Some(Ordering::Equal)
+            }
+            _ => Some(weight(a).cmp(&weight(b))),
         }
     }
 
@@ -2183,6 +2289,49 @@ pub mod conformance {
             FilterOp::IsNull => v == Some(&serde_json::Value::Null),
             FilterOp::IsNotNull => matches!(v, Some(x) if !x.is_null()),
             FilterOp::Exists => v.is_some(),
+            FilterOp::ArrayContainsAll => match (v.and_then(|x| x.as_array()), f.value.as_array()) {
+                (Some(hay), Some(wanted)) => {
+                    !wanted.is_empty() && wanted.iter().all(|n| hay.contains(n))
+                }
+                _ => false,
+            },
+            FilterOp::ArrayAll => {
+                let items = v.and_then(|x| x.as_array());
+                let pred = f.value.as_object();
+                match (items, pred) {
+                    (Some(items), Some(pred)) if !items.is_empty() => {
+                        let elem_op = pred.get("op").and_then(|o| o.as_str()).and_then(FilterOp::parse);
+                        let elem_rhs = pred.get("value");
+                        match (elem_op, elem_rhs) {
+                            (Some(op), Some(rhs)) => {
+                                // Evaluate the element predicate by
+                                // rebuilding a one-field doc at the same
+                                // (possibly dotted) path — recursion gives
+                                // nested array-all for free.
+                                let segs: Vec<&str> = f.field.split('.').collect();
+                                items.iter().all(|item| {
+                                    let mut root = serde_json::Map::new();
+                                    let mut cur = &mut root;
+                                    for seg in &segs[..segs.len() - 1] {
+                                        cur = cur
+                                            .entry(seg.to_string())
+                                            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+                                            .as_object_mut()
+                                            .expect("matcher-built path object");
+                                    }
+                                    cur.insert(segs[segs.len() - 1].to_string(), item.clone());
+                                    let data: std::collections::HashMap<String, serde_json::Value> =
+                                        root.into_iter().collect();
+                                    let mini = Doc { id: doc.id.clone(), data };
+                                    filter_matches(&mini, &Filter { field: f.field.clone(), op, value: rhs.clone() })
+                                })
+                            }
+                            _ => false,
+                        }
+                    }
+                    _ => false,
+                }
+            }
             FilterOp::EndsWith => match (v.and_then(|x| x.as_str()), f.value.as_str()) {
                 (Some(doc), Some(suffix)) => doc.ends_with(suffix),
                 _ => false,
@@ -2957,6 +3106,68 @@ pub mod conformance {
             assert_eq!(count_f("s", FilterOp::Like, serde_json::json!("HELLO%")).await, 0);
             assert_eq!(count_f("s", FilterOp::EndsWith, serde_json::json!("world")).await, 2);
             assert_eq!(count_f("s", FilterOp::EndsWith, serde_json::json!("World")).await, 0);
+        }
+
+        // 5g. Element-wise array ops (#612/#179) + NULL-ordering
+        // conformance (#613): empty operands/arrays fail closed,
+        // absent fields fail, null bounds decide by type weight.
+        {
+            let tc = format!("{coll}_arr26");
+            for doc in [
+                serde_json::json!({"tags": ["a", "b", "c"], "scores": [10, 20], "one": [5]}),
+                serde_json::json!({"tags": ["a", "b"], "scores": [5, -1]}),
+                serde_json::json!({"tags": "nope", "scores": []}),
+                serde_json::json!({"other": 1}),
+            ] {
+                db.insert(&tc, mk(doc)).await.unwrap();
+            }
+            let count_f = |field: &str, op: FilterOp, value: serde_json::Value| {
+                let tc = tc.clone();
+                let field = field.to_string();
+                async move {
+                    let mut q = QueryOptions::default();
+                    q.filters.push(Filter { field, op, value });
+                    db.list(&tc, &q).await.unwrap().len()
+                }
+            };
+            assert_eq!(count_f("tags", FilterOp::ArrayContainsAll, serde_json::json!(["a", "c"])).await, 1);
+            assert_eq!(count_f("tags", FilterOp::ArrayContainsAll, serde_json::json!(["a"])).await, 2);
+            assert_eq!(count_f("tags", FilterOp::ArrayContainsAll, serde_json::json!([])).await, 0, "empty operand fails closed");
+            assert_eq!(count_f("tags", FilterOp::ArrayContainsAll, serde_json::json!(["a", "z"])).await, 0);
+            assert_eq!(count_f("scores", FilterOp::ArrayAll, serde_json::json!({"op": "gt", "value": 0})).await, 1);
+            assert_eq!(count_f("scores", FilterOp::ArrayAll, serde_json::json!({"op": ">=", "value": 5})).await, 1);
+            assert_eq!(count_f("scores", FilterOp::ArrayAll, serde_json::json!({"op": "==", "value": 5})).await, 0);
+            assert_eq!(count_f("one", FilterOp::ArrayAll, serde_json::json!({"op": "==", "value": 5})).await, 1);
+            assert_eq!(count_f("tags", FilterOp::ArrayAll, serde_json::json!({"op": "in", "value": ["a", "b", "c"]})).await, 2);
+            assert_eq!(count_f("scores", FilterOp::ArrayAll, serde_json::json!({"op": "between", "value": [0, 100]})).await, 1);
+            assert_eq!(count_f("nope", FilterOp::ArrayAll, serde_json::json!({"op": "==", "value": 1})).await, 0);
+        }
+        {
+            let tc = format!("{coll}_null26");
+            for doc in [
+                serde_json::json!({"v": null}),
+                serde_json::json!({"v": 5}),
+                serde_json::json!({"v": "x"}),
+                serde_json::json!({"other": 1}),
+                serde_json::json!({"v": false}),
+            ] {
+                db.insert(&tc, mk(doc)).await.unwrap();
+            }
+            let count_f = |field: &str, op: FilterOp, value: serde_json::Value| {
+                let tc = tc.clone();
+                let field = field.to_string();
+                async move {
+                    let mut q = QueryOptions::default();
+                    q.filters.push(Filter { field, op, value });
+                    db.list(&tc, &q).await.unwrap().len()
+                }
+            };
+            // #613: Null is the lowest type weight.
+            assert_eq!(count_f("v", FilterOp::Gt, serde_json::json!(null)).await, 3, "gt:null = present non-null");
+            assert_eq!(count_f("v", FilterOp::Gte, serde_json::json!(null)).await, 4, "gte:null = all present");
+            assert_eq!(count_f("v", FilterOp::Lt, serde_json::json!(null)).await, 0, "lt:null = nothing");
+            assert_eq!(count_f("v", FilterOp::Lte, serde_json::json!(null)).await, 1, "lte:null = present-null only");
+            assert_eq!(count_f("v", FilterOp::Between, serde_json::json!([null, null])).await, 1);
         }
 
         // 5f. Bulk mutation (#103): patch/delete by filter, exact counts.

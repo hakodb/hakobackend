@@ -204,32 +204,60 @@ fn push_filter(sql: &mut String, f: &Filter, params: &mut Vec<P>) -> Result<(), 
             None => sql.push_str(&format!("{col} IS NOT NULL")),
         },
         FilterOp::Gt => {
-            let Some(p) = to_param(&f.value) else {
-                return Err(AppError::BadRequest("comparison needs a scalar".into()));
-            };
-            sql.push_str(&format!("{col} > ?"));
-            params.push(p);
+            if f.value.is_null() {
+                // #613 type-weight rule: Null is the lowest weight, so
+                // gt/gte/lte against null decide on presence alone.
+                let path = jpath_str(&f.field);
+                sql.push_str(&format!("(json_type(data, {p}) IS NOT NULL AND json_type(data, {p}) <> 'null')", p = path));
+            } else {
+                let Some(p) = to_param(&f.value) else {
+                    return Err(AppError::BadRequest("comparison needs a scalar".into()));
+                };
+                sql.push_str(&format!("{col} > ?"));
+                params.push(p);
+            }
         }
         FilterOp::Gte => {
-            let Some(p) = to_param(&f.value) else {
-                return Err(AppError::BadRequest("comparison needs a scalar".into()));
-            };
-            sql.push_str(&format!("{col} >= ?"));
-            params.push(p);
+            if f.value.is_null() {
+                // #613 type-weight rule: Null is the lowest weight, so
+                // gt/gte/lte against null decide on presence alone.
+                let path = jpath_str(&f.field);
+                sql.push_str(&format!("json_type(data, {p}) IS NOT NULL", p = path));
+            } else {
+                let Some(p) = to_param(&f.value) else {
+                    return Err(AppError::BadRequest("comparison needs a scalar".into()));
+                };
+                sql.push_str(&format!("{col} >= ?"));
+                params.push(p);
+            }
         }
         FilterOp::Lt => {
-            let Some(p) = to_param(&f.value) else {
-                return Err(AppError::BadRequest("comparison needs a scalar".into()));
-            };
-            sql.push_str(&format!("{col} < ?"));
-            params.push(p);
+            if f.value.is_null() {
+                // #613 type-weight rule: Null is the lowest weight, so
+                // gt/gte/lte against null decide on presence alone.
+                let path = jpath_str(&f.field);
+                sql.push_str("FALSE");
+            } else {
+                let Some(p) = to_param(&f.value) else {
+                    return Err(AppError::BadRequest("comparison needs a scalar".into()));
+                };
+                sql.push_str(&format!("{col} < ?"));
+                params.push(p);
+            }
         }
         FilterOp::Lte => {
-            let Some(p) = to_param(&f.value) else {
-                return Err(AppError::BadRequest("comparison needs a scalar".into()));
-            };
-            sql.push_str(&format!("{col} <= ?"));
-            params.push(p);
+            if f.value.is_null() {
+                // #613 type-weight rule: Null is the lowest weight, so
+                // gt/gte/lte against null decide on presence alone.
+                let path = jpath_str(&f.field);
+                sql.push_str(&format!("json_type(data, {p}) = 'null'", p = path));
+            } else {
+                let Some(p) = to_param(&f.value) else {
+                    return Err(AppError::BadRequest("comparison needs a scalar".into()));
+                };
+                sql.push_str(&format!("{col} <= ?"));
+                params.push(p);
+            }
         }
         FilterOp::In => {
             let arr = f.value.as_array().ok_or_else(|| AppError::BadRequest("in needs an array".into()))?;
@@ -311,6 +339,183 @@ fn push_filter(sql: &mut String, f: &Filter, params: &mut Vec<P>) -> Result<(), 
             params.push(P::T(s.to_string()));
             params.push(P::T(s.to_string()));
         }
+        // #612 mirror of ArrayContainsAny with AND; empty list fails
+        // closed (engine rule), matching the Any arm's FALSE.
+        FilterOp::ArrayContainsAll => {
+            let arr = f.value.as_array().ok_or_else(|| AppError::BadRequest("array-contains-all needs an array".into()))?;
+            if arr.is_empty() {
+                sql.push_str("FALSE");
+                return Ok(());
+            }
+            let mut parts = Vec::new();
+            for v in arr {
+                let Some(p) = to_param(v) else {
+                    return Err(AppError::BadRequest("array-contains-all needs scalars".into()));
+                };
+                parts.push(format!("EXISTS (SELECT 1 FROM json_each(data, {}) WHERE value = ?)", jpath_str(&f.field)));
+                params.push(p);
+            }
+            sql.push_str(&format!("({})", parts.join(" AND ")));
+        }
+        // #612: every element satisfies the predicate. Element ops are
+        // the scalar/presence subset over json_each's `value`; nested
+        // array/match element predicates reject loudly (hako native).
+        FilterOp::ArrayAll => {
+            let obj = f.value.as_object().ok_or_else(|| {
+                AppError::BadRequest("array-all needs {\"op\": \"<element-op>\", \"value\": <rhs>}".into())
+            })?;
+            let elem_op_s = obj.get("op").and_then(|o| o.as_str()).ok_or_else(|| {
+                AppError::BadRequest("array-all predicate needs an \"op\" string".into())
+            })?;
+            let elem_op = hakobackend_core::FilterOp::parse(elem_op_s).ok_or_else(|| {
+                AppError::BadRequest(format!("array-all element op \"{elem_op_s}\" unknown"))
+            })?;
+            let rhs = obj.get("value").ok_or_else(|| {
+                AppError::BadRequest("array-all predicate needs a \"value\"".into())
+            })?;
+            let scalar_err = || AppError::BadRequest("array-all element comparison needs a scalar".into());
+            let pred: String = match elem_op {
+                FilterOp::Eq => {
+                    if rhs.is_null() {
+                        "value IS NULL".to_string()
+                    } else {
+                        match to_param(rhs) {
+                            Some(p) => { params.push(p); "value = ?".to_string() }
+                            None => "0".to_string(),
+                        }
+                    }
+                }
+                FilterOp::Ne => {
+                    if rhs.is_null() {
+                        "value IS NOT NULL".to_string()
+                    } else {
+                        match to_param(rhs) {
+                            Some(p) => { params.push(p); "value <> ?".to_string() }
+                            None => "1".to_string(),
+                        }
+                    }
+                }
+                FilterOp::Gt | FilterOp::Gte | FilterOp::Lt | FilterOp::Lte => {
+                    let sym = match elem_op {
+                        FilterOp::Gt => ">",
+                        FilterOp::Gte => ">=",
+                        FilterOp::Lt => "<",
+                        _ => "<=",
+                    };
+                    if rhs.is_null() {
+                        // #613 weight rules, element is always present.
+                        match elem_op {
+                            FilterOp::Gt => "value IS NOT NULL".to_string(),
+                            FilterOp::Gte => "1".to_string(),
+                            FilterOp::Lt => "0".to_string(),
+                            _ => "value IS NULL".to_string(),
+                        }
+                    } else {
+                        let p = to_param(rhs).ok_or_else(scalar_err)?;
+                        params.push(p);
+                        format!("value {sym} ?")
+                    }
+                }
+                FilterOp::In => {
+                    let arr = rhs.as_array().ok_or_else(|| AppError::BadRequest("array-all element in needs an array".into()))?;
+                    if arr.is_empty() {
+                        "0".to_string()
+                    } else {
+                        let mut parts = Vec::new();
+                        for v in arr {
+                            if v.is_null() {
+                                parts.push("value IS NULL".to_string());
+                            } else {
+                                let p = to_param(v).ok_or_else(scalar_err)?;
+                                parts.push("value = ?".to_string());
+                                params.push(p);
+                            }
+                        }
+                        format!("({})", parts.join(" OR "))
+                    }
+                }
+                FilterOp::NotIn => match rhs.as_array().map(|v| v.as_slice()) {
+                    None | Some([]) => "1".to_string(),
+                    Some(arr) => {
+                        let mut parts = Vec::new();
+                        for v in arr {
+                            if v.is_null() {
+                                parts.push("value IS NOT NULL".to_string());
+                            } else {
+                                let p = to_param(v).ok_or_else(scalar_err)?;
+                                parts.push("value <> ?".to_string());
+                                params.push(p);
+                            }
+                        }
+                        format!("({})", parts.join(" AND "))
+                    }
+                },
+                FilterOp::Between => {
+                    let bounds = rhs.as_array().filter(|b| b.len() == 2)
+                        .ok_or_else(|| AppError::BadRequest("array-all element between needs [lo, hi]".into()))?;
+                    let mut parts: Vec<String> = Vec::new();
+                    if bounds[0].is_null() {
+                        parts.push("1".to_string());
+                    } else {
+                        let lo = to_param(&bounds[0]).ok_or_else(scalar_err)?;
+                        parts.push("value >= ?".to_string());
+                        params.push(lo);
+                    }
+                    if bounds[1].is_null() {
+                        parts.push("value IS NULL".to_string());
+                    } else {
+                        let hi = to_param(&bounds[1]).ok_or_else(scalar_err)?;
+                        parts.push("value <= ?".to_string());
+                        params.push(hi);
+                    }
+                    format!("({})", parts.join(" AND "))
+                }
+                FilterOp::IsNull => "value IS NULL".to_string(),
+                FilterOp::IsNotNull | FilterOp::Exists => {
+                    if elem_op == FilterOp::Exists { "1".to_string() } else { "value IS NOT NULL".to_string() }
+                }
+                FilterOp::Contains => {
+                    let Some(s) = rhs.as_str() else {
+                        return Err(AppError::BadRequest("array-all element contains needs a string".into()));
+                    };
+                    params.push(P::T(s.to_string()));
+                    "(typeof(value) = 'text' AND instr(value, ?) > 0)".to_string()
+                }
+                FilterOp::StartsWith => {
+                    let Some(s) = rhs.as_str() else {
+                        return Err(AppError::BadRequest("array-all element starts-with needs a string".into()));
+                    };
+                    params.push(P::T(s.to_string()));
+                    params.push(P::T(s.to_string()));
+                    "(typeof(value) = 'text' AND substr(value, 1, length(?)) = ?)".to_string()
+                }
+                FilterOp::EndsWith => {
+                    let Some(s) = rhs.as_str() else {
+                        return Err(AppError::BadRequest("array-all element ends-with needs a string".into()));
+                    };
+                    params.push(P::T(s.to_string()));
+                    params.push(P::T(s.to_string()));
+                    "(typeof(value) = 'text' AND substr(value, -length(?)) = ?)".to_string()
+                }
+                FilterOp::Like => {
+                    let Some(s) = rhs.as_str() else {
+                        return Err(AppError::BadRequest("array-all element like needs a string pattern".into()));
+                    };
+                    params.push(P::T(like_to_glob(s)));
+                    "(typeof(value) = 'text' AND value GLOB ?)".to_string()
+                }
+                other => {
+                    return Err(AppError::BadRequest(format!(
+                        "array-all element op {} needs the hako driver (nested element predicates unsupported on sqlite)",
+                        other.as_wire()
+                    )));
+                }
+            };
+            let path = jpath_str(&f.field);
+            sql.push_str(&format!(
+                "(EXISTS (SELECT 1 FROM json_each(data, {path})) AND NOT EXISTS (SELECT 1 FROM json_each(data, {path}) WHERE NOT ({pred})))"
+            ));
+        }
         // #84: every element equal; empty/non-array never matches.
         FilterOp::ArrayAllEq => {
             let path = jpath_str(&f.field);
@@ -335,11 +540,25 @@ fn push_filter(sql: &mut String, f: &Filter, params: &mut Vec<P>) -> Result<(), 
         FilterOp::Between => {
             let bounds = f.value.as_array().filter(|b| b.len() == 2)
                 .ok_or_else(|| AppError::BadRequest("between needs [lo, hi]".into()))?;
-            let lo = to_param(&bounds[0]).ok_or_else(|| AppError::BadRequest("between bounds need scalars".into()))?;
-            let hi = to_param(&bounds[1]).ok_or_else(|| AppError::BadRequest("between bounds need scalars".into()))?;
-            sql.push_str(&format!("({col} >= ? AND {col} <= ?)"));
-            params.push(lo);
-            params.push(hi);
+            // #613: null bounds compare by type weight (lo: present;
+            // hi: present-null only) instead of rejecting scalars.
+            let path = jpath_str(&f.field);
+            let mut parts: Vec<String> = Vec::new();
+            if bounds[0].is_null() {
+                parts.push(format!("json_type(data, {path}) IS NOT NULL"));
+            } else {
+                let lo = to_param(&bounds[0]).ok_or_else(|| AppError::BadRequest("between bounds need scalars".into()))?;
+                parts.push(format!("{col} >= ?"));
+                params.push(lo);
+            }
+            if bounds[1].is_null() {
+                parts.push(format!("json_type(data, {path}) = 'null'"));
+            } else {
+                let hi = to_param(&bounds[1]).ok_or_else(|| AppError::BadRequest("between bounds need scalars".into()))?;
+                parts.push(format!("{col} <= ?"));
+                params.push(hi);
+            }
+            sql.push_str(&format!("({})", parts.join(" AND ")));
         }
         FilterOp::IsNull => {
             sql.push_str(&format!("json_type(data, {}) = 'null'", jpath_str(&f.field)));
