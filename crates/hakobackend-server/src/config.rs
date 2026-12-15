@@ -274,7 +274,8 @@ pub struct UbConfig {
 }
 
 /// One alias declaration (`[[aliases]]`): pattern with `:param`
-/// segments, target path + query with `{param}` slots.
+/// segments, target path + query with `{param}` slots. Optional `db`
+/// scopes the entry to one database (#165); absent = any database.
 #[derive(Debug, Default, Clone, serde::Deserialize)]
 pub struct AliasDecl {
     #[serde(default)]
@@ -283,6 +284,8 @@ pub struct AliasDecl {
     pub target_path: String,
     #[serde(default)]
     pub target_query: String,
+    #[serde(default)]
+    pub db: Option<String>,
 }
 
 /// Cluster N+1 sync tailer (issue hakocluster#23): one bridge for the
@@ -811,7 +814,7 @@ pub fn resolve(args: &Args) -> UbConfig {
             &file
                 .aliases
                 .iter()
-                .map(|d| (d.pattern.clone(), d.target_path.clone(), d.target_query.clone()))
+                .map(|d| (d.pattern.clone(), d.target_path.clone(), d.target_query.clone(), d.db.clone()))
                 .collect::<Vec<_>>(),
         )
         .unwrap_or_else(|e| panic!("[ub] aliases: {e}")),

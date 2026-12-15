@@ -7203,7 +7203,21 @@ async fn alias_dispatch(State(s): State<AppState>, req: Request) -> Response {
         // No aliases declared: an /api/alias/* path matches nothing.
         return StatusCode::NOT_FOUND.into_response();
     }
-    let Some((target_path, target_q)) = table.rewrite(sub) else {
+    // Per-db entries (#165): resolve the request db for matching only
+    // (invalid names fall back to default here; the dispatched target
+    // handler still 400s on them downstream).
+    let req_db = req
+        .uri()
+        .query()
+        .and_then(|q| {
+            q.split('&')
+                .filter_map(|p| p.strip_prefix("db="))
+                .last()
+                .map(|d| d.to_string())
+        })
+        .filter(|d| hakobackend_core::valid_db_name(d))
+        .unwrap_or_else(|| "default".to_string());
+    let Some((target_path, target_q)) = table.rewrite(sub, &req_db) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let merged = alias::merge_query(&target_q, req.uri().query());
@@ -8089,11 +8103,12 @@ mod tests {
                 "/api/alias/students/:sid/:pin".into(),
                 "/api/collections/students".into(),
                 "options={\"filters\":[{\"field\":\"sid\",\"op\":\"==\",\"value\":\"{sid}\"},{\"field\":\"pin\",\"op\":\"==\",\"value\":\"{pin}\"}],\"limit\":1}".into(),
+                None,
             )])
             .unwrap(),
         );
         let sub = "/students/S1/987";
-        let (target_path, target_q) = table.rewrite(sub).expect("match");
+        let (target_path, target_q) = table.rewrite(sub, "default").expect("match");
         let merged = alias::merge_query(&target_q, None);
         let pq = format!("{target_path}?{merged}");
         let pq = reencode_query(&pq);
@@ -8126,6 +8141,7 @@ mod tests {
                 "/api/alias/students/:sid/:pin".into(),
                 "/api/collections/students".into(),
                 "options={\"filters\":[{\"field\":\"sid\",\"op\":\"==\",\"value\":\"{sid}\"},{\"field\":\"pin\",\"op\":\"==\",\"value\":\"{pin}\"}],\"limit\":1}".into(),
+                None,
             )])
             .unwrap(),
         ));
@@ -8156,6 +8172,66 @@ mod tests {
         // Unmatched alias pattern: empty 404, like an unknown route.
         let (ns, _) = get(app, "/api/alias/students/only-one").await;
         assert_eq!(ns, StatusCode::NOT_FOUND);
+    }
+
+    /// Alias x multidb (#165): per-db entries select by resolved request
+    /// db, db-less entries match any db, a target_query db pin beats the
+    /// request ?db=, and dotted policy applies on the target.
+    #[tokio::test]
+    async fn alias_multidb_end_to_end() {
+        use tower::ServiceExt;
+        let st = rbw_cluster_state(
+            "[defaults]\nread = \"public\"\nwrite = \"public\"\n[collections.\"app1.secret\"]\nread = \"deny\"\n",
+            "aliasmdb",
+            &[("default", "db0"), ("app1", "db1")],
+        )
+        .await;
+        *st.aliases.write().unwrap() = Arc::new(alias::AliasTable::new(
+            alias::compile_all(&[
+                // Per-db entry: only matches ?db=app1 requests.
+                ("/api/alias/things/:id".into(), "/api/collections/things".into(), "".into(), Some("app1".into())),
+                // Global entry (any db), reached when no per-db entry matches.
+                ("/api/alias/things/:id".into(), "/api/collections/things".into(), "".into(), None),
+                // Pinned-db entry: target_query pin wins over request ?db=.
+                ("/api/alias/pinned/:id".into(), "/api/collections/things".into(), "db=app1".into(), None),
+                // Dotted-policy probe through an alias.
+                ("/api/alias/secret/:id".into(), "/api/collections/secret".into(), "db=app1".into(), None),
+            ])
+            .unwrap(),
+        ));
+        let app = build_router(st.clone(), vec![], false);
+        async fn call(app: Router, method: &str, uri: &str, body: Option<serde_json::Value>) -> (StatusCode, Vec<u8>) {
+            let b = Request::builder().method(method).uri(uri);
+            let req = match body {
+                Some(v) => b.header("content-type", "application/json").body(axum::body::Body::from(v.to_string())).unwrap(),
+                None => b.body(axum::body::Body::empty()).unwrap(),
+            };
+            let res = app.oneshot(req).await.unwrap();
+            let status = res.status();
+            let body = axum::body::to_bytes(res.into_body(), 8 * 1024 * 1024).await.unwrap().to_vec();
+            (status, body)
+        }
+        // Seed the same id in both databases with different payloads.
+        let (s, _) = call(app.clone(), "PUT", "/api/collections/things/x", Some(serde_json::json!({"db": "default"}))).await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, _) = call(app.clone(), "PUT", "/api/collections/things/x?db=app1", Some(serde_json::json!({"db": "app1"}))).await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, _) = call(app.clone(), "PUT", "/api/collections/secret/s?db=app1", Some(serde_json::json!({"z": 1}))).await;
+        assert_eq!(s, StatusCode::OK);
+        // Per-db entry: ?db=app1 selects the app1 entry (and db), absent db selects global/default.
+        let (s, b) = call(app.clone(), "GET", "/api/alias/things/x?db=app1", None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&b).contains("app1"), "got: {}", String::from_utf8_lossy(&b));
+        let (s, b) = call(app.clone(), "GET", "/api/alias/things/x", None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&b).contains("default"), "got: {}", String::from_utf8_lossy(&b));
+        // Pinned db beats a conflicting request ?db= (alias-wins, singular).
+        let (s, b) = call(app.clone(), "GET", "/api/alias/pinned/x?db=default", None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&b).contains("app1"), "got: {}", String::from_utf8_lossy(&b));
+        // Dotted policy on the alias target: app1.secret read=deny -> 403 via alias.
+        let (s, _) = call(app.clone(), "GET", "/api/alias/secret/s", None).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
     }
 
     /// Ops knobs end-to-end (issue #4): read_only 503s writes with
