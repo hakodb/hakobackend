@@ -437,8 +437,11 @@ today's behavior exactly.
 - Uniform channel: `?db=` on every route, all verbs (bodies never
   carry db). Absent = `default`. `POST /api/batch?db=akademik` keeps
   today's body shape; cross-db batches are structurally impossible.
-- Embedded drivers (hako/sqlite) serve `default` only: explicit
-  non-default is 400, unknown on multi-db is 404.
+- Every driver opens each `[databases]` entry as its own instance
+  (own hako dir, sqlite file, DSN, or cluster): `hako`/`sqlite` are
+  no longer single-db only (#164). Unknown name on multi-db is 404;
+  explicit non-default on a single-db deployment is 400 (teaches the
+  rule, never a silent default).
 - Policy namespace is dotted (`akademik.mahasiswa`); `default` stays
   bare (existing files keep working). Dots are illegal in collection
   segments, so no subcollection collision. In TOML, quote dotted
@@ -457,10 +460,10 @@ today's behavior exactly.
   that means a separate cluster per entry (own comma-separated dirs,
   own `<first-dir>.sync` socket dir); there is no shared cluster
   registry, and reload re-opens all entries.
-- Sync flags (`sync_serve`/`sync_peer`, see §20) are global: they apply
-  identically to every database. Socket peering is a single-database
-  topology — multidb deployments must not set them (all instances
-  would share one serve path/peers).
+- Sync flags (`sync_serve`/`sync_peer`, see §20) are single-database
+  only: combining them with `[databases]` refuses at boot (#164) —
+  peering is one serve path/peers set per process, and instances must
+  never share it. Extras never receive sync flags at open.
 
 ## 17. Archive moves + lazy residency (issue #21 A)
 

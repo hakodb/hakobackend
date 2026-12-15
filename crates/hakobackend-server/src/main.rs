@@ -777,10 +777,12 @@ async fn open_driver(
     Ok(db)
 }
 
-/// Open `default` (`data`) + every `[databases]` entry (issue #13)
+/// Open `default` (`data`) + every `[databases]` entry (issue #13/#164)
 /// through the SAME driver. Each open spawns its own TTL sweeper
 /// (inside open_driver) — expiry stays per-database, never shared.
 /// The cluster tailer (if configured) attaches to `default` only.
+/// Sync peering is single-database topology (#164): extras never
+/// receive sync flags (boot validation refuses the combination).
 async fn open_dbs(
     driver: &str,
     data: &str,
@@ -802,7 +804,7 @@ async fn open_dbs(
     for n in names {
         m.insert(
             n.clone(),
-            open_driver(driver, &extra[n], sync_serve.clone(), sync_peer.clone(), ttl_sweep_secs, None, engine, cluster)
+            open_driver(driver, &extra[n], None, Vec::new(), ttl_sweep_secs, None, engine, cluster)
                 .await
                 .map_err(|e| format!("database `{n}`: {e}"))?,
         );
@@ -10018,6 +10020,36 @@ mod tests {
         assert_eq!(s, StatusCode::NOT_FOUND);
         let (s, _) = call(app.clone(), "GET", "/api/collections/m/b1?db=app1", None).await;
         assert_eq!(s, StatusCode::OK);
+    }
+
+    /// Embedded multi-db (#164): open_dbs opens a hako instance per
+    /// [databases] entry; handles stay isolated (same id, two dirs).
+    #[tokio::test]
+    async fn open_dbs_hako_two_instances_isolated() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let d0 = std::env::temp_dir().join(format!("hakobackend_mdb164_{nanos}_d"));
+        let d1 = std::env::temp_dir().join(format!("hakobackend_mdb164_{nanos}_a"));
+        let mut extra = std::collections::HashMap::new();
+        extra.insert("app1".to_string(), d1.to_string_lossy().into_owned());
+        let m = open_dbs("hako", &d0.to_string_lossy(), &extra, None, Vec::new(), 0, None, None, None)
+            .await
+            .expect("open two hako instances");
+        let doc = |id: &str, v: i64| hakobackend_core::Doc {
+            id: id.into(),
+            data: [("v".to_string(), serde_json::json!(v))].into_iter().collect(),
+        };
+        m["default"].set("c", "x", doc("x", 1), false).await.unwrap();
+        m["app1"].set("c", "x", doc("x", 2), false).await.unwrap();
+        assert_eq!(m["default"].get("c", "x").await.unwrap().unwrap().data.get("v"), Some(&serde_json::json!(1)));
+        assert_eq!(m["app1"].get("c", "x").await.unwrap().unwrap().data.get("v"), Some(&serde_json::json!(2)));
+        m["app1"].delete("c", "x").await.unwrap();
+        assert!(m["app1"].get("c", "x").await.unwrap().is_none());
+        assert!(m["default"].get("c", "x").await.unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&d0);
+        let _ = std::fs::remove_dir_all(&d1);
     }
 
     /// Single-db deployments serve `default` only (issue #13): explicit
