@@ -33,6 +33,14 @@ pub const ACCESS_COOKIE: &str = "__Host-ub_at";
 pub const REFRESH_COOKIE: &str = "__Host-ub_rt";
 /// Internal session collection — `__` prefix, never exposed over HTTP (SECURITY_RULES §4).
 pub const SESSIONS_COLLECTION: &str = "__sessions";
+/// Single-use action tokens (#170): password reset + email verification.
+/// Doc id = sha256(raw token); raw material only ever leaves the server
+/// through an authorized caller or the delivery webhook.
+pub const ACTION_TOKENS_COLLECTION: &str = "__auth_tokens";
+pub const PURPOSE_RESET: &str = "reset";
+pub const PURPOSE_VERIFY: &str = "verify";
+pub const RESET_TOKEN_TTL_SECS: i64 = 3600;
+pub const VERIFY_TOKEN_TTL_SECS: i64 = 86400;
 const PASSWORD_FIELD: &str = "password_hash";
 const ISSUER: &str = "universalbackend";
 const AUDIENCE: &str = "ub";
@@ -221,8 +229,19 @@ impl LocalAuth {
         Ok((SessionTokens { access_jwt, refresh_opaque }, session_id))
     }
 
+    /// Minting attrs (#170): allowlisted doc attrs plus the string claim
+    /// `email_verified="true"` when the doc carries `email_verified_at`
+    /// (string so claim: rules match it uniformly; absent when unverified).
+    fn mint_attrs(identity: &Identity, doc: &Doc) -> HashMap<String, serde_json::Value> {
+        let mut m = Self::attrs_of(identity, doc);
+        if doc.data.contains_key("email_verified_at") {
+            m.insert("email_verified".to_string(), serde_json::Value::String("true".into()));
+        }
+        m
+    }
+
     fn ctx_of(&self, uid: &str, doc: &Doc) -> AuthContext {
-        let mut extra = Self::attrs_of(&self.identity, doc);
+        let mut extra = Self::mint_attrs(&self.identity, doc);
         match doc.data.get("email").and_then(|v| v.as_str()) {
             Some(e) => {
                 extra.insert("email".to_string(), serde_json::Value::String(e.into()));
@@ -322,7 +341,7 @@ impl LocalAuth {
         }
         let email = doc.data.get("email").and_then(|v| v.as_str()).map(str::to_string);
         let ctx_uid = format!("{NAME}:{}", doc.id);
-        let (tokens, _) = self.mint(&doc.id, &ctx_uid, email, self.bind_dpop(dpop)?, Self::attrs_of(&self.identity, &doc)).await?;
+        let (tokens, _) = self.mint(&doc.id, &ctx_uid, email, self.bind_dpop(dpop)?, Self::mint_attrs(&self.identity, &doc)).await?;
         Ok((self.ctx_of(&ctx_uid, &doc), tokens))
     }
 
@@ -367,7 +386,7 @@ impl LocalAuth {
                 Ok(c) => c,
                 Err(_) => return Err(RefreshDeny::Gone),
             };
-            let access = match self.mint_access(&uid, email, cnf, Self::attrs_of(&self.identity, &doc)) {
+            let access = match self.mint_access(&uid, email, cnf, Self::mint_attrs(&self.identity, &doc)) {
                 Ok(a) => a,
                 Err(_) => return Err(RefreshDeny::Gone),
             };
@@ -401,6 +420,138 @@ impl LocalAuth {
         Ok(())
     }
 
+    // --- Action tokens (#170): password reset + email verification.
+    // The consumer owns email addresses + delivery (this server sends no
+    // mail): issuance returns the raw token only to authorized callers
+    // (self/admin/service) or the configured delivery webhook; confirm
+    // endpoints are public, single-use, and burn on any attempt.
+
+    /// Issue a single-use action token for a user doc id (bare, unprefixed).
+    /// Returns (raw token, expiry epoch secs). Unknown purpose = 400.
+    pub async fn issue_action_token(&self, uid: &str, purpose: &str) -> Result<(String, i64), AppError> {
+        let ttl = match purpose {
+            PURPOSE_RESET => RESET_TOKEN_TTL_SECS,
+            PURPOSE_VERIFY => VERIFY_TOKEN_TTL_SECS,
+            other => return Err(AppError::BadRequest(format!("unknown token purpose `{other}`"))),
+        };
+        let doc = self
+            .db
+            .get(self.users(), uid)
+            .await
+            .map_err(internal)?
+            .ok_or(AppError::NotFound)?;
+        let raw = rand_hex(32);
+        let now = now_secs();
+        let exp: i64 = (now + ttl as u64) as i64;
+        let email = doc.data.get("email").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let tok = Doc {
+            id: sha_hex(&raw),
+            data: [
+                ("uid".to_string(), serde_json::Value::String(uid.to_string())),
+                ("purpose".to_string(), serde_json::Value::String(purpose.to_string())),
+                ("email".to_string(), serde_json::Value::String(email)),
+                ("created_at".to_string(), serde_json::Value::from(now)),
+                ("exp".to_string(), serde_json::Value::from(exp)),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        self.db.insert(ACTION_TOKENS_COLLECTION, tok).await.map_err(internal)?;
+        Ok((raw, exp))
+    }
+
+    /// Resolve a user by login identifier for reset requests: `None` on
+    /// zero/ambiguous hits (anti-enumeration), internal errors propagate.
+    pub async fn user_for_reset(&self, login: &str) -> Result<Option<Doc>, AppError> {
+        match self.find_user(login).await {
+            Ok(d) => Ok(Some(d)),
+            Err(AppError::PermissionDenied) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Burn-and-check a presented token: the doc is deleted on ANY
+    /// presentation (single-use even across purpose confusion), then
+    /// purpose + expiry are verified. Denials are uniformly PermissionDenied.
+    async fn consume_action_token(&self, raw: &str, purpose: &str) -> Result<Doc, AppError> {
+        let id = sha_hex(raw);
+        let prev = self
+            .db
+            .delete(ACTION_TOKENS_COLLECTION, &id)
+            .await
+            .map_err(internal)?
+            .ok_or(AppError::PermissionDenied)?;
+        if prev.data.get("purpose").and_then(|v| v.as_str()) != Some(purpose) {
+            return Err(AppError::PermissionDenied);
+        }
+        let exp = prev.data.get("exp").and_then(|v| v.as_i64()).unwrap_or(0);
+        if exp <= now_secs() as i64 {
+            return Err(AppError::PermissionDenied);
+        }
+        Ok(prev)
+    }
+
+    async fn purge_sibling_tokens(&self, uid: &str, purpose: &str) {
+        let mut q = QueryOptions::default();
+        q.filters.push(Filter {
+            field: "uid".into(),
+            op: FilterOp::Eq,
+            value: serde_json::Value::String(uid.to_string()),
+        });
+        q.filters.push(Filter {
+            field: "purpose".into(),
+            op: FilterOp::Eq,
+            value: serde_json::Value::String(purpose.to_string()),
+        });
+        if let Ok(rows) = self.db.list(ACTION_TOKENS_COLLECTION, &q).await {
+            for r in rows {
+                let _ = self.db.delete(ACTION_TOKENS_COLLECTION, &r.id).await;
+            }
+        }
+    }
+
+    async fn load_user_doc(&self, uid: &str) -> Result<Doc, AppError> {
+        self.db
+            .get(self.users(), uid)
+            .await
+            .map_err(internal)?
+            .ok_or(AppError::PermissionDenied)
+    }
+
+    /// Confirm email verification (#170): stamps `email_verified_at` on
+    /// the user doc (the `email_verified="true"` claim mints from it at
+    /// next login/refresh) and burns sibling verify tokens.
+    pub async fn confirm_email_verification(&self, raw: &str) -> Result<(), AppError> {
+        let tok = self.consume_action_token(raw, PURPOSE_VERIFY).await?;
+        let uid = tok.data.get("uid").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let mut doc = self.load_user_doc(&uid).await?;
+        doc.data.insert("email_verified_at".to_string(), serde_json::Value::from(now_secs()));
+        self.db.set(self.users(), &doc.id.clone(), doc, false).await.map_err(internal)?;
+        self.purge_sibling_tokens(&uid, PURPOSE_VERIFY).await;
+        Ok(())
+    }
+
+    /// Confirm a password reset (#170): length is checked BEFORE the
+    /// token burns (a typo must not consume the token); on success the
+    /// hash rotates, every session is revoked, and sibling reset tokens
+    /// are burned.
+    pub async fn confirm_password_reset(&self, raw: &str, new_password: &str) -> Result<(), AppError> {
+        if new_password.len() < self.cfg.password_min_length {
+            return Err(AppError::BadRequest(
+                format!("password must be at least {} characters", self.cfg.password_min_length).into(),
+            ));
+        }
+        let tok = self.consume_action_token(raw, PURPOSE_RESET).await?;
+        let uid = tok.data.get("uid").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let mut doc = self.load_user_doc(&uid).await?;
+        let hash = hash_password(new_password.to_string(), &self.cfg).await?;
+        doc.data.insert(PASSWORD_FIELD.to_string(), serde_json::Value::String(hash));
+        self.db.set(self.users(), &doc.id.clone(), doc, false).await.map_err(internal)?;
+        self.revoke_user(&uid).await?;
+        self.purge_sibling_tokens(&uid, PURPOSE_RESET).await;
+        Ok(())
+    }
+
     /// Login via an external provider (OAuth result): find-or-create the user document
     /// with a namespaced id (`github:7`), then issue a local session (BFF).
     /// No auto-merge by email (prevents takeover via unverified email).
@@ -425,7 +576,7 @@ impl LocalAuth {
             }
         };
         let email = email.or_else(|| doc.data.get("email").and_then(|v| v.as_str()).map(str::to_string));
-        let (tokens, _) = self.mint(&doc.id, &doc.id, email, None, Self::attrs_of(&self.identity, &doc)).await?;
+        let (tokens, _) = self.mint(&doc.id, &doc.id, email, None, Self::mint_attrs(&self.identity, &doc)).await?;
         Ok((self.ctx_of(&doc.id, &doc), tokens))
     }
 
