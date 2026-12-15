@@ -56,7 +56,12 @@ batch treats them as creates. Gates run per op against the existing doc
 (or the incoming one for creates); collections are created only after
 their gate passes. Then the whole write set applies in ONE driver
 `run_transaction`: all or none, reads inside observe the batch's own
-writes. Result shapes: batch → every op `{id, success}`; transaction →
+writes. Doc ids are **per-collection** everywhere, batch/tx included
+(#136): the same id in two collections stages independently (no
+cross-collection staging collision), an absent-read in one collection
+is not shadowed by the same id existing in another, and resurrecting a
+soft-deleted id after a delete in the same batch transaction behaves
+like a sequential put-after-delete. Result shapes: batch → every op `{id, success}`; transaction →
 `get` returns the doc (or null), writes return `{success: true}`.
 
 ## 3. Indexes (§index)
