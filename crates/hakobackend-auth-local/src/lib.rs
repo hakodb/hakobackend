@@ -131,6 +131,28 @@ impl LocalAuth {
     /// `#[cfg(any(test, feature = "test-utils"))]` so downstream crates
     /// (the server's issuance tests) can use it: unit tests always enable
     /// `cfg(test)` for their own crate, not for dependencies.
+    /// Test constructor with a real database + fixed secret (server
+    /// issuance tests; production never calls this).
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn build_for_test(db: Arc<dyn Database>, identity: Identity) -> Arc<Self> {
+        use std::sync::Mutex;
+        Arc::new(Self {
+            cfg: LocalConfig {
+                jwt_secret: vec![7u8; 32],
+                access_ttl_secs: 600,
+                refresh_ttl_secs: 30 * 86400,
+                password_min_length: 8,
+                argon2_m_kb: 19456,
+                argon2_t_cost: 2,
+                argon2_p_cost: 1,
+            },
+            db,
+            identity,
+            dpop_mode: Mutex::new(DpopMode::Off),
+            dpop_replay: Mutex::new(dpop::ReplayCache::default()),
+        })
+    }
+
     #[cfg(any(test, feature = "test-utils"))]
     pub fn build_test() -> Arc<Self> {
         use std::sync::Mutex;

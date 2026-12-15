@@ -906,6 +906,9 @@ fn build_router(state: AppState, allowed_hosts: Vec<String>, compress_cfg: bool)
         .route("/api/auth/refresh", post(auth_refresh))
         .route("/api/auth/logout", post(auth_logout))
         .route("/api/auth/me", get(auth_me))
+        .route("/api/auth/link", post(auth_link))
+        .route("/api/auth/unlink", post(auth_unlink))
+        .route("/api/auth/links", get(auth_links_list))
         .route("/api/auth/github/login", get(github_login))
         .route("/api/auth/github/callback", get(github_callback));
     let auth_routes = auth_routes_only
@@ -1645,6 +1648,9 @@ async fn resolve_token(s: &AppState, token: &str) -> Option<AuthContext> {
     // every request even on a cache hit (issue #68).
     if let Some(c) = ctx.as_mut() {
         let hot = s.hot().await;
+        // Account linking (#169) sits with enrichment: per-user state
+        // re-applied after the token cache on every request.
+        apply_link_mapping(hot.db.as_ref(), c).await;
         enrich::apply(hot.db.as_ref(), &hot.policy.identity, c, &s.enrich).await;
     }
     ctx
@@ -7457,6 +7463,154 @@ async fn auth_logout(
     (StatusCode::OK, h, Json(serde_json::json!({ "success": true }))).into_response()
 }
 
+/// Account linking (#169, ADR AUTH_CONTRACT section 8): an authenticated
+/// target explicitly binds a provider identity it controls. Links live
+/// in the default db's `__auth_links` (HTTP-denied internal collection):
+/// doc id = provider uid, data {target, provider, linked_at}. Resolution
+/// (apply_link_mapping in resolve_token) rewrites the uid to the target;
+/// the provider identity rides along in `linked_from`.
+const LINKS_COLLECTION: &str = "__auth_links";
+
+async fn apply_link_mapping(db: &dyn Database, ctx: &mut AuthContext) {
+    if let Ok(Some(link)) = db.get(LINKS_COLLECTION, &ctx.uid).await {
+        if let Some(target) = link.data.get("target").and_then(|v| v.as_str()) {
+            if !target.is_empty() && target != ctx.uid {
+                ctx.extra.insert(
+                    "linked_from".to_string(),
+                    serde_json::Value::String(ctx.uid.clone()),
+                );
+                ctx.uid = target.to_string();
+            }
+        }
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct LinkBody {
+    token: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct UnlinkBody {
+    provider_uid: String,
+}
+
+fn link_caller(auth: &Option<AuthContext>) -> Result<AuthContext, Response> {
+    match auth {
+        // Service identities never link targets (no user doc behind them).
+        Some(c) if !c.uid.starts_with(hakobackend_core::SVC_UID_PREFIX) => Ok(c.clone()),
+        _ => Err(forbidden()),
+    }
+}
+
+async fn auth_link(
+    State(s): State<AppState>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Json(body): Json<LinkBody>,
+) -> impl IntoResponse {
+    let caller = match link_caller(&auth) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let hot = s.hot().await;
+    // Raw chain resolution (no link mapping): the presented identity
+    // itself is what gets linked.
+    let presented = hot
+        .auth
+        .resolve(&hot.policy.identity, Some(hot.db.as_ref()), &body.token)
+        .await;
+    let Some(p) = presented else {
+        return err(StatusCode::UNAUTHORIZED, "invalid provider token");
+    };
+    if p.uid == caller.uid {
+        return err(StatusCode::BAD_REQUEST, "already this identity");
+    }
+    let existing = hot.db.get(LINKS_COLLECTION, &p.uid).await.unwrap_or(None);
+    let already = match &existing {
+        Some(link) => link.data.get("target").and_then(|v| v.as_str()) == Some(caller.uid.as_str()),
+        None => false,
+    };
+    if existing.is_some() && !already {
+        return err(StatusCode::CONFLICT, "provider identity already linked to another account");
+    }
+    if !already {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let provider = p.extra.get("provider").cloned().unwrap_or(serde_json::Value::Null);
+        let doc = hakobackend_core::Doc {
+            id: p.uid.clone(),
+            data: [
+                ("target".to_string(), serde_json::Value::String(caller.uid.clone())),
+                ("provider".to_string(), provider),
+                ("linked_at".to_string(), serde_json::Value::from(now)),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        if let Err(e) = hot.db.set(LINKS_COLLECTION, &p.uid, doc, false).await {
+            return driver_err(e);
+        }
+        s.tokcache.clear();
+    }
+    Json(serde_json::json!({ "success": true, "linked": p.uid, "already": already })).into_response()
+}
+
+async fn auth_unlink(
+    State(s): State<AppState>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Json(body): Json<UnlinkBody>,
+) -> impl IntoResponse {
+    let caller = match link_caller(&auth) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let hot = s.hot().await;
+    match hot.db.get(LINKS_COLLECTION, &body.provider_uid).await {
+        Ok(Some(link)) if link.data.get("target").and_then(|v| v.as_str()) == Some(caller.uid.as_str()) => {
+            if let Err(e) = hot.db.delete(LINKS_COLLECTION, &body.provider_uid).await {
+                return driver_err(e);
+            }
+            s.tokcache.clear();
+            Json(serde_json::json!({ "success": true })).into_response()
+        }
+        _ => err(StatusCode::NOT_FOUND, "no such link for this account"),
+    }
+}
+
+async fn auth_links_list(
+    State(s): State<AppState>,
+    Extension(auth): Extension<Option<AuthContext>>,
+) -> impl IntoResponse {
+    let caller = match link_caller(&auth) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let hot = s.hot().await;
+    let mut q = hakobackend_core::QueryOptions::default();
+    q.filters.push(hakobackend_core::Filter {
+        field: "target".into(),
+        op: hakobackend_core::FilterOp::Eq,
+        value: serde_json::Value::String(caller.uid.clone()),
+    });
+    match hot.db.list(LINKS_COLLECTION, &q).await {
+        Ok(docs) => Json(
+            docs.into_iter()
+                .map(|d| {
+                    serde_json::json!({
+                        "provider_uid": d.id,
+                        "provider": d.data.get("provider").cloned().unwrap_or(serde_json::Value::Null),
+                        "linked_at": d.data.get("linked_at").cloned().unwrap_or(serde_json::Value::Null),
+                    })
+                })
+                .collect::<Vec<_>>(),
+        )
+        .into_response(),
+        Err(e) => driver_err(e),
+    }
+}
+
 async fn auth_me(Extension(auth): Extension<Option<AuthContext>>) -> impl IntoResponse {
     match auth {
         Some(ctx) => Json(serde_json::to_value(ctx).unwrap()).into_response(),
@@ -10615,6 +10769,94 @@ mod tests {
             HashMap::from([("default".to_string(), raw.clone())]);
         let st = finish_state(raw.clone(), dbs, policy_hot, chain_root, dir).await;
         (st, raw)
+    }
+
+    /// Account linking (#169): explicit provider binding while
+    /// authenticated as the target; resolution rewrites the uid to the
+    /// target; conflicts/self/anon refused; unlink restores separation.
+    #[tokio::test]
+    async fn account_linking_end_to_end() {
+        use tower::ServiceExt;
+        let (mut st, raw) = rbw_state("[defaults]\nread = \"public\"\nwrite = \"public\"\n", "link169").await;
+        let local = hakobackend_auth_local::LocalAuth::build_for_test(raw.clone(), Identity::default());
+        let chain = hakobackend_auth_core::AuthChain {
+            providers: vec![local.clone() as Arc<dyn hakobackend_core::AuthProvider>],
+            mapping: Default::default(),
+        };
+        *st.auth.write().await = Arc::new(chain);
+        *st.local.write().await = Some(local);
+        st.local_token_response = true;
+        // Auth-lane limiter would 429 the many logins/links below.
+        st.limits = Arc::new(LimitLayers {
+            global: Arc::new(Limiter::new(hakobackend_ratelimit::Quota::per_minute(100_000, 100_000))),
+            auth: Arc::new(Limiter::new(hakobackend_ratelimit::Quota::per_minute(100_000, 100_000))),
+            trust_proxy: false,
+        });
+        st.hot_cache.invalidate().await;
+        let app = build_router(st.clone(), vec![], false);
+        async fn call(app: Router, method: &str, uri: &str, bearer: Option<&str>, body: Option<serde_json::Value>) -> (StatusCode, serde_json::Value) {
+            let mut b = Request::builder().method(method).uri(uri);
+            if let Some(t) = bearer {
+                b = b.header("authorization", format!("Bearer {t}"));
+            }
+            let req = match body {
+                Some(v) => b.header("content-type", "application/json").body(axum::body::Body::from(v.to_string())).unwrap(),
+                None => b.body(axum::body::Body::empty()).unwrap(),
+            };
+            let res = app.oneshot(req).await.unwrap();
+            let status = res.status();
+            let bytes = axum::body::to_bytes(res.into_body(), 65536).await.unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+        }
+        let login_token = |app: Router, id: &'static str| {
+            let app = app.clone();
+            async move {
+                let (s, v) = call(app, "POST", "/api/auth/login", None, Some(serde_json::json!({"login": id, "password": "password123"}))).await;
+                assert_eq!(s, StatusCode::OK, "login {id}");
+                v["access_token"].as_str().unwrap().to_string()
+            }
+        };
+        for id in ["alice", "bob", "carol"] {
+            let (s, _) = call(app.clone(), "POST", "/api/auth/register", None, Some(serde_json::json!({"id": id, "password": "password123"}))).await;
+            assert!(s == StatusCode::OK || s == StatusCode::CREATED, "register {id}: {s}");
+        }
+        let tok_a = login_token(app.clone(), "alice").await;
+        let tok_b = login_token(app.clone(), "bob").await;
+        let tok_c = login_token(app.clone(), "carol").await;
+        // Anonymous link: refused.
+        let (s, _) = call(app.clone(), "POST", "/api/auth/link", None, Some(serde_json::json!({"token": tok_b.clone()}))).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        // Self-link: 400.
+        let (s, _) = call(app.clone(), "POST", "/api/auth/link", Some(&tok_a), Some(serde_json::json!({"token": tok_a.clone()}))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        // Alice links bob's identity.
+        let (s, v) = call(app.clone(), "POST", "/api/auth/link", Some(&tok_a), Some(serde_json::json!({"token": tok_b.clone()}))).await;
+        assert_eq!(s, StatusCode::OK, "link: {v}");
+        assert_eq!(v["linked"], serde_json::json!("local:bob"));
+        // Bob's token now resolves to alice (target), linked_from preserved.
+        let (s, v) = call(app.clone(), "GET", "/api/auth/me", Some(&tok_b), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["uid"], serde_json::json!("local:alice"));
+        assert_eq!(v["extra"]["linked_from"], serde_json::json!("local:bob"));
+        // Idempotent re-link by the same target.
+        let (s, v) = call(app.clone(), "POST", "/api/auth/link", Some(&tok_a), Some(serde_json::json!({"token": tok_b.clone()}))).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["already"], serde_json::json!(true));
+        // Carol cannot steal bob's linked identity.
+        let (s, _) = call(app.clone(), "POST", "/api/auth/link", Some(&tok_c), Some(serde_json::json!({"token": tok_b.clone()}))).await;
+        assert_eq!(s, StatusCode::CONFLICT);
+        // Links list shows ownership.
+        let (s, v) = call(app.clone(), "GET", "/api/auth/links", Some(&tok_a), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v.as_array().unwrap().len(), 1);
+        // Unlink by a non-owner: 404. By the owner: bob resolves as himself again.
+        let (s, _) = call(app.clone(), "POST", "/api/auth/unlink", Some(&tok_c), Some(serde_json::json!({"provider_uid": "local:bob"}))).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        let (s, _) = call(app.clone(), "POST", "/api/auth/unlink", Some(&tok_a), Some(serde_json::json!({"provider_uid": "local:bob"}))).await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, v) = call(app.clone(), "GET", "/api/auth/me", Some(&tok_b), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["uid"], serde_json::json!("local:bob"));
     }
 
     /// Soft-delete admin surface (issue #63): routes exist, admin-gated,
