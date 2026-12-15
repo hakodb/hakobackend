@@ -5,7 +5,7 @@ port = 3000
 
 # CHANGE DATABASE: edit 2 lines + POST /api/admin/reload. No rebuild.
 # hako (default, embedded) | hakocluster (N Hako dirs, comma-separated) |
-# postgres | sqlite | mysql | rethinkdb
+# postgres | sqlite | mysql
 driver = "hako"
 # file path (hako/sqlite), comma-separated dirs (hakocluster), or DSN (postgres/mysql)
 data = "./data/hako.ub"

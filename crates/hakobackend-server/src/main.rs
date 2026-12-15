@@ -54,7 +54,6 @@ use hakobackend_db_hakocluster::ClusterDb;
 use hakobackend_db_postgres::PgDb;
 use hakobackend_db_sqlite::SqliteDb;
 use hakobackend_db_mysql::MysqlDb;
-use hakobackend_db_rethinkdb::RethinkDb;
 use hakobackend_policy::{Identity, PolicyFile};
 use hakobackend_ratelimit::{Limiter, Quota};
 use sha2::{Digest, Sha256};
@@ -747,7 +746,7 @@ async fn open_driver(
                 .map_err(|e| e.to_string())?;
             Arc::new(TtlDb::new(cluster)) as Arc<dyn Database>
         }
-        "postgres" | "sqlite" | "mysql" | "rethinkdb" => {
+        "postgres" | "sqlite" | "mysql" => {
             if sync_serve.is_some() || !sync_peer.is_empty() {
                 return Err("sync_serve/sync_peer need driver `hako`".into());
             }
@@ -755,8 +754,6 @@ async fn open_driver(
                 "postgres" => PgDb::open(path).await.map(|db| Arc::new(TtlDb::new(db)) as Arc<dyn Database>).map_err(|e| e.to_string())?,
                 "sqlite" => SqliteDb::open(path).await.map(|db| Arc::new(TtlDb::new(db)) as Arc<dyn Database>).map_err(|e| e.to_string())?,
                 "mysql" => MysqlDb::open(path).await.map(|db| Arc::new(TtlDb::new(db)) as Arc<dyn Database>).map_err(|e| e.to_string())?,
-                // Tier 3 deprecated (#115): compiles + maps the trait; conformance suite #[ignore]d.
-                "rethinkdb" => RethinkDb::open(path).await.map(|db| Arc::new(TtlDb::new(db)) as Arc<dyn Database>).map_err(|e| e.to_string())?,
                 _ => unreachable!("outer match guards driver names"),
             }
         }

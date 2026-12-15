@@ -1,6 +1,6 @@
 //! hakobackend-core: the shared hakobackend contract.
 //! Ported from `rethink-firestore/backend/src/lib/{query,rdb}.ts`.
-//! All DB drivers (hako, postgres, mysql, sqlite, rethink) implement the [`Database`] trait
+//! All DB drivers (hako, postgres, mysql, sqlite) implement the [`Database`] trait
 //! and must pass the same contract test.
 
 use serde::{Deserialize, Serialize};

@@ -278,7 +278,7 @@ event wins, lanes converge idempotently — no duplicates):
   foreign writes are invisible here by design. Covers single writes,
   batch/transaction ops, user creates (auth), and coalescer flushes
   (full doc, never partial bodies).
-- **Driver push:** hako watch / rethinkdb changefeeds, one per
+- **Driver push:** hako watch, one per
   collection shared by all watchers; lagged receivers resync.
 - **Poll (always on):** one `list` per collection per 2 s tick shared by
   all polling watchers; catches external writes and heals anything the
