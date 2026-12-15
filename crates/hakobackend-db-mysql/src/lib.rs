@@ -569,16 +569,24 @@ impl MysqlDb {
                 let doc = Self::insert_tx(&mut *tx, collection, Doc { id: id.into(), data }).await?;
                 return Ok((doc, existed));
             }
+        } else if existed {
+            // Overwrite own row: UPDATE so a unique-index conflict with
+            // ANOTHER doc surfaces as 1062 (ON DUPLICATE KEY UPDATE would
+            // silently rewrite the conflicting doc's data instead).
+            let mut sql = format!("UPDATE {} SET data = ? WHERE id = ?", qi(&table));
+            let mut q = sqlx::query(&sql).bind(&text).bind(id);
+            if collection.contains('/') {
+                sql.push_str(&format!(" AND JSON_UNQUOTE(JSON_EXTRACT(data, '$.\"{PATH_FIELD}\"')) = ?"));
+                q = sqlx::query(&sql).bind(&text).bind(id).bind(collection);
+            }
+            q.execute(&mut **tx).await.map_err(constraint_err)?;
         } else {
-            sqlx::query(&format!(
-                "INSERT INTO {} (id, data) VALUES (?, ?) ON DUPLICATE KEY UPDATE data = VALUES(data)",
-                qi(&table)
-            ))
-            .bind(id)
-            .bind(&text)
-            .execute(&mut **tx)
-            .await
-            .map_err(constraint_err)?;
+            sqlx::query(&format!("INSERT INTO {} (id, data) VALUES (?, ?)", qi(&table)))
+                .bind(id)
+                .bind(&text)
+                .execute(&mut **tx)
+                .await
+                .map_err(constraint_err)?;
         }
         data.remove(PATH_FIELD);
         Ok((Doc { id: id.into(), data }, existed))
@@ -747,20 +755,27 @@ impl Database for MysqlDb {
                 sql.push_str(&format!(" AND JSON_UNQUOTE(JSON_EXTRACT(data, '$.\"{PATH_FIELD}\"')) = ?"));
                 q = sqlx::query(&sql).bind(&text).bind(id).bind(collection);
             }
-            let r = q.execute(&self.pool).await.map_err(|_| AppError::Internal("db error".into()))?;
+            let r = q.execute(&self.pool).await.map_err(constraint_err)?;
             if r.rows_affected() == 0 {
                 return self.insert(collection, Doc { id: id.into(), data: doc.data }).await;
             }
+        } else if self.get(collection, id).await?.is_some() {
+            // Own-row overwrite via UPDATE (see set_tx): keeps unique
+            // conflicts with other docs surfacing as constraint errors.
+            let mut sql = format!("UPDATE {} SET data = ? WHERE id = ?", qi(&table));
+            let mut q = sqlx::query(&sql).bind(&text).bind(id);
+            if collection.contains('/') {
+                sql.push_str(&format!(" AND JSON_UNQUOTE(JSON_EXTRACT(data, '$.\"{PATH_FIELD}\"')) = ?"));
+                q = sqlx::query(&sql).bind(&text).bind(id).bind(collection);
+            }
+            q.execute(&self.pool).await.map_err(constraint_err)?;
         } else {
-            sqlx::query(&format!(
-                "INSERT INTO {} (id, data) VALUES (?, ?) ON DUPLICATE KEY UPDATE data = VALUES(data)",
-                qi(&table)
-            ))
-            .bind(id)
-            .bind(&text)
-            .execute(&self.pool)
-            .await
-            .map_err(|_| AppError::Internal("db error".into()))?;
+            sqlx::query(&format!("INSERT INTO {} (id, data) VALUES (?, ?)", qi(&table)))
+                .bind(id)
+                .bind(&text)
+                .execute(&self.pool)
+                .await
+                .map_err(constraint_err)?;
         }
         doc.data.remove(PATH_FIELD);
         Ok(Doc { id: id.into(), data: doc.data })
