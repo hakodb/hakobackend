@@ -1992,11 +1992,12 @@ mod tests {
     fn multidb_databases_validate() {
         // Absent = single-db, no constraint.
         assert!(validate(&resolve(&args())).is_ok());
-        // Embedded drivers refuse [databases] (default only).
-        let f = write_tmp("hakobackend_db_test.toml", "[databases]\napp1 = \"x.db\"\n");
+        // Embedded drivers accept [databases] (#164): each entry opens
+        // its own instance (default driver here is hako via resolve).
+        let f = write_tmp("hakobackend_db_test.toml", "[databases]\napp1 = \"x.ub\"\n");
         let mut a = args();
         a.config = Some(f.clone());
-        assert!(validate(&resolve(&a)).is_err());
+        assert!(validate(&resolve(&a)).is_ok());
         let _ = std::fs::remove_file(f);
         // Name gate + `default` reservation (any driver).
         for bad in ["[databases]\n\"a/b\" = \"x\"\n", "[databases]\n__x = \"x\"\n", "[databases]\ndefault = \"x\"\n"] {
