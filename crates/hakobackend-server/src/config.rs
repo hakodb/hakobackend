@@ -8,8 +8,7 @@
 use clap::Parser;
 use std::collections::HashMap;
 
-pub const KNOWN_DRIVERS: &[&str] = &["hako", "hakocluster", "postgres", "sqlite", "mysql",
-"rethinkdb"];
+pub const KNOWN_DRIVERS: &[&str] = &["hako", "hakocluster", "postgres", "sqlite", "mysql"];
 
 #[derive(Parser, Debug, Clone)]
 #[command(name = "universalbackend", version, about = "1 backend, multi database")]

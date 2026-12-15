@@ -67,9 +67,9 @@ Honest status (2026-12-13, #115): `hakobackend-db-hako` marks its test
 on every edit. The sqlite suite runs in-process (`:memory:`) under `cargo test`.
 The postgres/mysql suites need live servers: they are env-gated
 (`UB_PG_DSN`/`UB_MYSQL_DSN`, skip when unset) and run in `ci-quick`
-against service containers as part of the required gate (#115). The
-rethinkdb suite stays `#[ignore]`d — Tier 3 deprecated drivers are
-excluded from the live-CI precondition.
+against service containers as part of the required gate (#115).
+Removed drivers' suites go with them (the Tier 3 `rethinkdb` driver was
+removed in 0.13.0, #115; its suite was `#[ignore]`d while it lived).
 
 ## 5. Standard query semantics (single source of truth)
 
@@ -123,10 +123,12 @@ flags) and reject Tier-1-only surface explicitly (501/400), never silently.
   search is the capped exact-scan emulation (≤50k docs), `match` is the
   capped RAM-scan emulation (#120) — no ANN/graph/hybrid investment.
   postgres/mysql run their suites in `ci-quick` service containers (#115).
-- **Tier 3 — deprecated:** `rethinkdb`. No composite/unique/FTS indexes,
-  emulated non-atomic transactions, separate ReQL implementation to
-  maintain. Marked deprecated here; removal at the next breaking release
-  unless a user objects. Bug fixes of convenience only.
+- **Removed (0.13.0, #115):** `rethinkdb` (formerly Tier 3 deprecated).
+  No composite/unique/FTS indexes, emulated non-atomic transactions, and
+  a separate ReQL implementation to maintain for a shrinking user base;
+  dropped at this breaking release per the tiering decision. The crate
+  and its `unreql` dependency are gone; configs naming `rethinkdb` now
+  fail loudly at boot with the available-driver list.
 
 | Driver | Crate | Tier | Watch | Transactions |
 |---|---|---|---|---|
@@ -135,7 +137,6 @@ flags) and reject Tier-1-only surface explicitly (501/400), never silently.
 | `sqlite` | `hakobackend-db-sqlite` | 2 (via sqlx, file/`:memory:`) | polling | yes |
 | `postgres` | `hakobackend-db-postgres` | 2 (via sqlx, pool, JSONB; live-CI contingent) | polling | yes |
 | `mysql` | `hakobackend-db-mysql` | 2 (via sqlx, pool, JSON; live-CI contingent) | polling | yes |
-| `rethinkdb` | `hakobackend-db-rethinkdb` | 3 deprecated (#115) | changefeed push (dedicated session per table) | emulated (validate+apply+rollback; not atomic under concurrent conflicting writes) |
 | `mongodb` | `hakobackend-db-mongo` | 🔜 next phase (official `mongodb` crate, async) | change stream | yes |
 
 ### `hakocluster` driver notes

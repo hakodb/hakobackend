@@ -5,7 +5,7 @@
 //! - BUS (fastest): every committed gateway write emits a `Change`
 //!   (legacy `triggerLocalChange` pattern — zero DB cost, microsecond
 //!   latency). External/foreign writes are invisible here by design.
-//! - DRIVER PUSH: `Database::subscribe` feeds (hako watch, rethinkdb
+//! - DRIVER PUSH: `Database::subscribe` feeds (hako watch
 //!   changefeeds), one per collection shared by all subscribers.
 //! - POLL (slowest, always on): one `list` per collection per tick shared
 //!   by all polling subscriptions; catches external writes and heals
