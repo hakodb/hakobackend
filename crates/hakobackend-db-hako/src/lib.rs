@@ -29,11 +29,27 @@ pub struct HakoDb {
 /// deny like other internals).
 const SCHEMA_COLLECTION: &str = "__schema";
 
-/// Shadow collection holding one doc per unique value: id = `{field}\0{key}`,
-/// body = holder doc id. Checked + staged inside the same serializable tx
-/// as the main write, so concurrent duplicates cannot both commit.
+/// Shadow collection holding one doc per unique value: id =
+/// `{field}\u{1}{key}`, body = holder doc id. Checked + staged inside
+/// the same serializable tx as the main write, so concurrent duplicates
+/// cannot both commit. The separator must NOT be '\0': the engine's
+/// composite tx version keys are `collection\0doc_id` (hakodb#596), and
+/// a NUL inside the doc id made its commit-time parse misread the slot
+/// (permanent conflict on any rewrite/delete, 0.25.8). Pre-migration
+/// shadows used '\0' — see `uniq_sid_legacy` dual-read in `claim`.
 fn uniq_collection(coll: &str) -> String {
     format!("__uniq_{coll}")
+}
+
+/// Current shadow doc id (see `uniq_collection` for the separator rule).
+fn uniq_sid(field: &str, key: &str) -> String {
+    format!("{field}\u{1}{key}")
+}
+
+/// Pre-0.25.8 shadow doc id ('\0' separator), still consulted so
+/// persisted shadows from older deployments migrate in place.
+fn uniq_sid_legacy(field: &str, key: &str) -> String {
+    format!("{field}\0{key}")
 }
 
 /// Engine retention entry → wire record (issue #63).
@@ -697,16 +713,15 @@ impl Database for HakoDb {
     }
 
     async fn doc_version(&self, collection: &str, id: &str) -> Result<Option<u64>, AppError> {
-        let _ = collection;
-        // Bare-key space is shared across collections, but versions only
-        // ever increase per mutation: equality still means unchanged (a
-        // collision only causes a redundant 200, never a stale 304).
-        // Counter only — NO time fallback here: the view probe costs ~60µs
-        // (measured), more than the decode it would save. Cold-boot docs
-        // still get post-fetch ETags from get_json (time is free there,
-        // the doc is already decoded); the zero-decode pre-check activates
-        // after the first post-boot write warms the map.
-        Ok(self.inner.current_version(id))
+        // Composite (collection, id) version key (hakodb#596, PR #597,
+        // 0.25.8): the same id in another collection no longer shares a
+        // version slot. Counter only — NO time fallback here: the view
+        // probe costs ~60µs (measured), more than the decode it would
+        // save. Cold-boot docs still get post-fetch ETags from get_json
+        // (time is free there, the doc is already decoded); the
+        // zero-decode pre-check activates after the first post-boot
+        // write warms the map.
+        Ok(self.inner.current_version_in(collection, id))
     }
 
     async fn get_json(
@@ -722,7 +737,7 @@ impl Database for HakoDb {
         // ETag is identical whether it came pre- or post-fetch.
         match self.inner.get_json(collection, id) {
             Ok(Some((time, json_inner))) => {
-                let version = self.inner.current_version(id).or_else(|| Some(time as u64));
+                let version = self.inner.current_version_in(collection, id).or_else(|| Some(time as u64));
                 Ok(Some(hakobackend_core::RawDoc { version, json_inner }))
             }
             Ok(None) => Ok(None),
@@ -2226,7 +2241,7 @@ impl Database for HakoDb {
                     .map(|h| h.map(|d| HakoDb::to_doc(id.to_string(), d)))
             };
             // Unique enforcement inside the same tx: shadow `__uniq_{coll}`
-            // docs (`{field}\0{key}` → holder id) are checked + staged
+            // docs (`{field}\u{1}{key}` → holder id) are checked + staged
             // atomically with the main write, so concurrent duplicates
             // cannot both commit. Old keys are unlinked on overwrite/delete.
             let claim = |tx: &mut hakodb::engine::SerializableTransaction,
@@ -2249,23 +2264,51 @@ impl Database for HakoDb {
                 let scol = uniq_collection(collection);
                 if let Some(prev) = old {
                     for (f, k) in keys_of(prev) {
-                        let sid = format!("{f}\0{k}");
                         let keep = new.as_ref().is_some_and(|n| {
                             n.data.get(&f).and_then(uniq_key).as_deref() == Some(k.as_str())
                         });
                         if !keep {
-                            tx.delete(&scol, &sid);
-                            staged.insert((scol.clone(), sid), None);
+                            // Unlink both sid formats (legacy shadows from
+                            // pre-0.25.8 deployments included).
+                            for sid in [uniq_sid(&f, &k), uniq_sid_legacy(&f, &k)] {
+                                tx.delete(&scol, &sid);
+                                staged.insert((scol.clone(), sid), None);
+                            }
                         }
                     }
                 }
                 if let Some(next) = new {
                     for (f, k) in keys_of(next) {
-                        let sid = format!("{f}\0{k}");
+                        let sid = uniq_sid(&f, &k);
                         let holder = read(tx, db, staged, &scol, &sid)?.and_then(|d| {
                             d.data.get("holder").and_then(|v| v.as_str()).map(str::to_string)
                         });
-                        if holder.as_deref().is_some_and(|h| h != id) {
+                        // Legacy shadow migration: a pre-0.25.8 '\0'-sid
+                        // holder is consulted via a plain committed read
+                        // (a tx read would poison the read-set with a key
+                        // the engine's composite parse misreads, failing
+                        // every commit). Atomicity for migrated claims
+                        // rides on the new sid's read-set slot below.
+                        let legacy_sid = uniq_sid_legacy(&f, &k);
+                        let legacy_holder = if holder.is_none()
+                            && !staged.contains_key(&(scol.clone(), legacy_sid.clone()))
+                        {
+                            db.get(&scol, &legacy_sid)
+                                .ok()
+                                .flatten()
+                                .and_then(|d| {
+                                    HakoDb::to_doc(legacy_sid.clone(), d)
+                                        .data
+                                        .get("holder")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::to_string)
+                                })
+                        } else {
+                            None
+                        };
+                        if holder.as_deref().is_some_and(|h| h != id)
+                            || legacy_holder.as_deref().is_some_and(|h| h != id)
+                        {
                             return Err(AppError::AlreadyExists);
                         }
                         let mut sdata = std::collections::HashMap::new();
@@ -2273,6 +2316,10 @@ impl Database for HakoDb {
                         let sdoc = Doc { id: sid.clone(), data: sdata };
                         tx.put(&scol, &sid, Self::to_hako(&sdoc));
                         staged.insert((scol.clone(), sid), Some(sdoc));
+                        if legacy_holder.is_some() {
+                            tx.delete(&scol, &legacy_sid);
+                            staged.insert((scol.clone(), legacy_sid), None);
+                        }
                     }
                 }
                 Ok(())
@@ -2775,6 +2822,57 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Legacy shadow migration (0.25.8 follow-up): shadows persisted by
+    /// older deployments used a '\0' doc-id separator, which the
+    /// engine's composite tx version-key parse misreads — a tx reading
+    /// one conflicts forever. The claim path consults legacy sids via a
+    /// plain read, rejects other holders, migrates self-holds to the new
+    /// sid format, and unlinks both formats on overwrite/delete.
+    #[tokio::test]
+    async fn uniq_legacy_shadow_migration() {
+        use hakobackend_core::{IndexKind, IndexSpec};
+        let dir = std::env::temp_dir().join(format!("hakobackend_uniqleg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = HakoDb::open(dir.to_string_lossy().as_ref()).unwrap();
+        let spec = IndexSpec { name: None, fields: vec!["email".into()], unique: true, kind: IndexKind::Simple };
+        db.create_index("users", &spec).await.unwrap();
+        let d = |id: &str, email: &str| hakobackend_core::Doc {
+            id: id.into(),
+            data: [("email".to_string(), serde_json::json!(email))].into_iter().collect(),
+        };
+        // Seed pre-migration state directly in the engine: user u1 +
+        // legacy-format shadow ({field}\0{key} -> u1), bypassing the
+        // claim path the way an older binary wrote it.
+        {
+            let inner = db.inner.clone();
+            let user = d("u1", "a@x.id");
+            let legacy = hakobackend_core::Doc {
+                id: "email\0s:a@x.id".into(),
+                data: [("holder".to_string(), serde_json::json!("u1"))].into_iter().collect(),
+            };
+            tokio::task::spawn_blocking(move || {
+                inner.put("users", "u1", &HakoDb::to_hako(&user)).unwrap();
+                inner.put("__uniq_users", &legacy.id.clone(), &HakoDb::to_hako(&legacy)).unwrap();
+            })
+            .await
+            .unwrap();
+        }
+        // Other holder via legacy shadow -> AlreadyExists.
+        assert!(matches!(db.set("users", "u2", d("u2", "a@x.id"), false).await, Err(AppError::AlreadyExists)));
+        // Idempotent rewrite by the holder -> OK (migrates; previously a
+        // permanent transaction conflict on 0.25.8).
+        db.set("users", "u1", d("u1", "a@x.id"), false).await.unwrap();
+        // Still enforced after migration.
+        assert!(matches!(db.set("users", "u2", d("u2", "a@x.id"), false).await, Err(AppError::AlreadyExists)));
+        // Overwrite to a new value frees the old one.
+        db.set("users", "u1", d("u1", "b@x.id"), false).await.unwrap();
+        db.set("users", "u2", d("u2", "a@x.id"), false).await.unwrap();
+        // Delete frees the new value.
+        db.delete("users", "u1").await.unwrap();
+        db.set("users", "u3", d("u3", "b@x.id"), false).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Native min/max (#86) agree with the reduced values, and grouped
     /// aggregation serves correctly via the trait default (no engine
     /// grouped path in pinned 0.21 — native override follows #85).
@@ -2912,14 +3010,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// #136 regression (enable on hakodb 0.25.8 pin bump): serializable
+    /// #136 regression (hakodb 0.25.8 composite keys): serializable
     /// tx read-set/version slots are (collection, id)-composite in the
     /// engine (hakodb#596, PR #597). Deterministic phantom shape from
     /// the consumer report: doc exists only in coll_a; a tx that reads
     /// it absent in coll_b and puts it there must commit, not conflict.
     /// The soft-delete resurrect shape rides along.
     #[tokio::test]
-    #[ignore = "needs hakodb 0.25.8 composite tx keys (hakodb#596)"]
     async fn tx_same_id_two_collections_no_false_conflict() {
         use hakobackend_core::{Doc, TxOp, TxOpKind};
         let dir = std::env::temp_dir().join(format!("hakobackend_tx136_{}", std::process::id()));
