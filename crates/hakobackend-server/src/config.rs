@@ -206,9 +206,9 @@ pub struct UbConfig {
     pub file_mime_allow: Vec<String>,
     /// Signed-URL HMAC secret (empty = signed URLs off). Boot-time.
     pub file_sign_secret: String,
-    /// Multidatabase (issue #13): extra named databases (name -> `data`).
-    /// `data` is always `default`. Empty = single-db. Boot-time.
-    pub databases: HashMap<String, String>,
+    /// Multidatabase (issue #13/#172): extra named databases (name ->
+    /// `DbEntry`). `data` is always `default`. Empty = single-db. Boot-time.
+    pub databases: HashMap<String, DbEntry>,
     /// Realtime guards for small boxes (defaults = today's constants):
     /// per-subscription snapshot doc cap, deliveries per sub per second
     /// (overflow resyncs, never queues), shared poller interval seconds,
@@ -286,6 +286,36 @@ pub struct AliasDecl {
     pub target_query: String,
     #[serde(default)]
     pub db: Option<String>,
+}
+
+/// One `[databases]` entry (#172): a bare data string, or a table with
+/// its own `data` + optional per-db `policy_file`. The per-db file's
+/// collections are merged into the hot policy under this db's dotted
+/// namespace, with the file's `[defaults]` applying to that namespace.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum DbEntry {
+    Path(String),
+    Detailed {
+        data: String,
+        #[serde(default)]
+        policy_file: Option<String>,
+    },
+}
+
+impl DbEntry {
+    pub fn data(&self) -> &str {
+        match self {
+            DbEntry::Path(p) => p,
+            DbEntry::Detailed { data, .. } => data,
+        }
+    }
+    pub fn policy_file(&self) -> Option<&str> {
+        match self {
+            DbEntry::Path(_) => None,
+            DbEntry::Detailed { policy_file, .. } => policy_file.as_deref().filter(|s| !s.is_empty()),
+        }
+    }
 }
 
 /// Cluster N+1 sync tailer (issue hakocluster#23): one bridge for the
@@ -512,13 +542,13 @@ struct FileConfig {
     /// so inline wins). Re-read by /api/admin/reload like the main file.
     alias_file: Option<String>,
     index_file: Option<String>,
-    /// Multidatabase (issue #13): extra named databases as
-    /// name -> driver `data` (`[databases] app2 = "other.db"`).
-    /// `data` stays the `default` database (absent = single-db,
-    /// today's behavior exactly). Embedded drivers (hako/sqlite)
-    /// refuse non-empty (single namespace only).
+    /// Multidatabase (issue #13/#164/#172): extra named databases as
+    /// name -> `DbEntry` (`app2 = "other.db"` or
+    /// `app2 = { data = "...", policy_file = "..." }`). `data` stays
+    /// the `default` database (absent = single-db, today's behavior
+    /// exactly). Every driver opens each entry as its own instance.
     #[serde(default)]
-    databases: HashMap<String, String>,
+    databases: HashMap<String, DbEntry>,
     realtime_snapshot_docs: Option<u64>,
     realtime_events_per_sec: Option<u64>,
     realtime_poll_secs: Option<u64>,
@@ -969,6 +999,11 @@ pub fn validate(cfg: &UbConfig) -> Result<String, String> {
     if !cfg.databases.is_empty() && (cfg.sync_serve.is_some() || !cfg.sync_peer.is_empty()) {
         return Err("sync_serve/sync_peer are single-database only; remove [databases] or the sync flags (one instance per database for peering)".into());
     }
+    for (name, entry) in &cfg.databases {
+        if entry.data().is_empty() {
+            return Err(format!("database `{name}` has empty data path"));
+        }
+    }
     for name in cfg.databases.keys() {
         if !hakobackend_core::valid_db_name(name) {
             return Err(format!("database name `{name}` illegal (charset/len, no __ prefix)"));
@@ -1157,11 +1192,14 @@ limit_auth_burst = 5
 # merged after inline (inline wins). Re-read by /api/admin/reload.
 # alias_file = "./aliases.toml"
 # index_file = "./indexes.toml"
-# Multidatabase (issue #13/#164): extra named databases (name -> driver
-# `data`; `data` stays `default`). Absent = single-db. Every driver
-# opens each entry as its own instance (own hako dir / sqlite file /
-# DSN). sync_serve/sync_peer with extras refuse at boot (peering is a
-# single-database topology).
+# Multidatabase (issue #13/#164/#172): extra named databases (name ->
+# driver `data`; `data` stays `default`). Absent = single-db. Every
+# driver opens each entry as its own instance (own hako dir / sqlite
+# file / DSN). An entry may instead be a table with its own policy
+# file: app2 = { data = "./data/app2.ub", policy_file = "./app2.toml" }
+# (collections in that file resolve under the app2. namespace, with
+# the file's [defaults]). sync_serve/sync_peer with extras refuse at
+# boot (peering is a single-database topology).
 # [databases]
 # app2 = "./data/app2.ub"
 # Cluster knobs (#32, hakocluster driver only; absent = defaults).
@@ -2019,7 +2057,7 @@ mod tests {
         a.driver = Some("postgres".into());
         let cfg = resolve(&a);
         assert!(validate(&cfg).is_ok());
-        assert_eq!(cfg.databases.get("app1").map(|s| s.as_str()), Some("postgres://u@/a"));
+        assert_eq!(cfg.databases.get("app1").map(|e| e.data()), Some("postgres://u@/a"));
         let _ = std::fs::remove_file(f);
     }
 
@@ -2059,6 +2097,33 @@ mod tests {
         a.config = Some(write_tmp("hakobackend_empty_test.toml", ""));
         let cfg = resolve(&a);
         assert!(validate(&cfg).is_err());
+    }
+
+    #[test]
+    fn databases_table_entry_policy_file() {
+        // #172: [databases] entries accept {data, policy_file} tables;
+        // plain strings stay Path entries.
+        let f = write_tmp(
+            "hakobackend_dbtable_test.toml",
+            "[databases]\napp2 = { data = \"./app2.ub\", policy_file = \"./app2.toml\" }\napp3 = \"./app3.ub\"\n",
+        );
+        let mut a = args();
+        a.config = Some(f.clone());
+        a.driver = Some("hako".into());
+        let cfg = resolve(&a);
+        assert!(validate(&cfg).is_ok());
+        assert_eq!(cfg.databases["app2"].data(), "./app2.ub");
+        assert_eq!(cfg.databases["app2"].policy_file(), Some("./app2.toml"));
+        assert_eq!(cfg.databases["app3"].data(), "./app3.ub");
+        assert_eq!(cfg.databases["app3"].policy_file(), None);
+        // Empty data in a table entry refuses at boot.
+        let f2 = write_tmp("hakobackend_dbtable2_test.toml", "[databases]\napp2 = { data = \"\", policy_file = \"./x.toml\" }\n");
+        let mut a = args();
+        a.config = Some(f2.clone());
+        a.driver = Some("hako".into());
+        assert!(validate(&resolve(&a)).is_err());
+        let _ = std::fs::remove_file(&f);
+        let _ = std::fs::remove_file(&f2);
     }
 
     #[test]

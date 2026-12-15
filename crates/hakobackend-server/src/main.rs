@@ -534,68 +534,113 @@ struct LimitLayers {
 
 /// Self-reloading policy when the file changes (checks mtime each request — 1 stat call).
 struct PolicyHot {
-    /// File source for the per-request mtime watch. `None` after a DB
-    /// policy was adopted (`__backend/policy`): the doc owns the policy and
-    /// `/api/admin/reload` re-reads it (file edits are then ignored).
-    path: std::sync::RwLock<Option<String>>,
+    /// File specs for the per-request mtime watch: `(db prefix, path)`;
+    /// `None` prefix = the global policy file (#172: per-db files merge
+    /// into the one hot PolicyFile — collections under their dotted db
+    /// namespace, their `[defaults]` under `db_defaults`). Outer `None`
+    /// after a DB policy was adopted (`__backend/policy`): the doc owns
+    /// the policy and `/api/admin/reload` re-reads it (files ignored).
+    specs: std::sync::RwLock<Option<Vec<(Option<String>, String)>>>,
     /// True while a `__backend/policy` doc owns the policy (file watch
-    /// off). Distinguishes DB-ownership from plain dev-open (both have
-    /// `path = None`) so a section removal can hand the policy back.
+    /// off). Distinguishes DB-ownership from plain dev-open so a section
+    /// removal can hand the policy back.
     db_owned: std::sync::atomic::AtomicBool,
-    cached: tokio::sync::RwLock<(Option<SystemTime>, Arc<PolicyFile>)>,
+    cached: tokio::sync::RwLock<(Vec<(String, Option<SystemTime>)>, Arc<PolicyFile>)>,
 }
 
 impl PolicyHot {
     fn new(path: Option<String>) -> Self {
-        match path {
-            None => {
-                // ponytail: no policy file = open dev mode + loud WARN.
-                // No token = anonymous; policy rules decide (fail-closed
-                // when a policy file exists). Full SessionIssuer follows (phase C).
-                eprintln!("[ub] WARN: without policy file — all endpoints OPEN (dev mode). Set `policy_file` in hakobackend.toml for production.");
-                Self::open_dev()
+        Self::with_files(path, Vec::new())
+    }
+
+    /// Boot constructor (#172): global file + per-db files merged.
+    /// Any configured file failing to load refuses boot fail-closed
+    /// (the dev-open WARN path only applies when NO file is configured).
+    fn with_files(global: Option<String>, per_db: Vec<(String, String)>) -> Self {
+        let mut specs: Vec<(Option<String>, String)> = Vec::new();
+        if let Some(p) = global {
+            specs.push((None, p));
+        }
+        for (db, p) in per_db {
+            specs.push((Some(db), p));
+        }
+        Self::from_specs(specs)
+    }
+
+    fn from_specs(specs: Vec<(Option<String>, String)>) -> Self {
+        if specs.is_empty() {
+            // ponytail: no policy file = open dev mode + loud WARN.
+            // No token = anonymous; policy rules decide (fail-closed
+            // when a policy file exists).
+            eprintln!("[ub] WARN: without policy file — all endpoints OPEN (dev mode). Set `policy_file` in hakobackend.toml for production.");
+            return Self::open_dev();
+        }
+        let file = Self::load_merged(&specs).unwrap_or_else(|e| {
+            panic!("[ub] FATAL: policy file(s) failed to load: {e}; refusing to boot fail-open (fix the files or remove policy_file for explicit dev-open mode)")
+        });
+        let m = Self::mtimes(&specs);
+        Self {
+            specs: std::sync::RwLock::new(Some(specs)),
+            db_owned: std::sync::atomic::AtomicBool::new(false),
+            cached: tokio::sync::RwLock::new((m, Arc::new(file))),
+        }
+    }
+
+    /// Merge global + per-db files into one PolicyFile (#172): per-db
+    /// collections land under `{db}.` keys (own file wins collisions,
+    /// loudly), per-db `[defaults]` ride `db_defaults`. With per-db
+    /// files but no global file the base is deny-defaults — never the
+    /// dev-open public policy.
+    fn load_merged(specs: &[(Option<String>, String)]) -> Result<PolicyFile, String> {
+        let mut base: Option<PolicyFile> = None;
+        let mut per_db: Vec<(String, PolicyFile)> = Vec::new();
+        for (prefix, path) in specs {
+            let f = PolicyFile::load(path)?;
+            match prefix {
+                None => base = Some(f),
+                Some(db) => per_db.push((db.clone(), f)),
             }
-            Some(p) => {
-                // Fail-closed boot: a configured policy file that cannot
-                // load must never degrade to open policy. (The None arm
-                // above is the explicit dev-open mode; a configured path
-                // is an operator safety contract.)
-                let file = PolicyFile::load(&p).unwrap_or_else(|e| {
-                    panic!("[ub] FATAL: policy file {p} failed to load: {e}; refusing to boot fail-open (fix the file or remove policy_file for explicit dev-open mode)");
-                });
-                let m = mtime(&p);
-                Self {
-                    path: std::sync::RwLock::new(Some(p)),
-                    db_owned: std::sync::atomic::AtomicBool::new(false),
-                    cached: tokio::sync::RwLock::new((m, Arc::new(file))),
+        }
+        let mut base = base.unwrap_or_default();
+        for (db, f) in per_db {
+            base.db_defaults.insert(db.clone(), f.defaults.clone());
+            for (name, pol) in f.collections {
+                let key = format!("{db}.{name}");
+                if base.collections.insert(key.clone(), pol).is_some() {
+                    eprintln!("[ub] WARN: per-db policy {key} overrides the global policy file entry");
                 }
             }
         }
+        Ok(base)
+    }
+
+    fn mtimes(specs: &[(Option<String>, String)]) -> Vec<(String, Option<SystemTime>)> {
+        specs.iter().map(|(_, p)| (p.clone(), mtime(p))).collect()
     }
 
     /// Dev-open mode (no source at all).
     fn open_dev() -> Self {
         Self {
-            path: std::sync::RwLock::new(None),
+            specs: std::sync::RwLock::new(None),
             db_owned: std::sync::atomic::AtomicBool::new(false),
-            cached: tokio::sync::RwLock::new((None, Arc::new(PolicyFile::open()))),
+            cached: tokio::sync::RwLock::new((Vec::new(), Arc::new(PolicyFile::open()))),
         }
     }
 
     /// DB-sourced policy (`__backend/policy`): no file watch, reload-driven.
     fn from_policy(file: PolicyFile) -> Self {
         Self {
-            path: std::sync::RwLock::new(None),
+            specs: std::sync::RwLock::new(None),
             db_owned: std::sync::atomic::AtomicBool::new(true),
-            cached: tokio::sync::RwLock::new((None, Arc::new(file))),
+            cached: tokio::sync::RwLock::new((Vec::new(), Arc::new(file))),
         }
     }
 
     /// Adopt a DB policy at reload: disable the file watch, swap the cache.
     async fn adopt(&self, file: PolicyFile) {
-        *self.path.write().unwrap() = None;
+        *self.specs.write().unwrap() = None;
         self.db_owned.store(true, std::sync::atomic::Ordering::Relaxed);
-        *self.cached.write().await = (None, Arc::new(file));
+        *self.cached.write().await = (Vec::new(), Arc::new(file));
     }
 
     /// Currently owned by a `__backend/policy` doc?
@@ -603,50 +648,52 @@ impl PolicyHot {
         self.db_owned.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Hand the policy back to the file after the DB section was removed
-    /// (DELETE + reload). `None` = no policy file configured: dev-open mode
-    /// (loud WARN, same discipline as boot without a policy file).
-    async fn restore_file(&self, path: Option<String>) {
+    /// Hand the policy back to the files after the DB section was
+    /// removed (DELETE + reload). Empty specs = dev-open mode (loud
+    /// WARN, same discipline as boot without a policy file).
+    async fn restore_file(&self, specs: Vec<(Option<String>, String)>) {
         self.db_owned.store(false, std::sync::atomic::Ordering::Relaxed);
-        *self.path.write().unwrap() = path.clone();
-        match path {
-            Some(p) => {
-                match PolicyFile::load(&p) {
-                    Ok(file) => {
-                        *self.cached.write().await = (mtime(&p), Arc::new(file));
-                    }
-                    Err(e) => {
-                        // Keep the current (DB-owned) policy rather than
-                        // falling open while the file is broken.
-                        eprintln!("[ub] WARN: policy file {p} failed to load ({e}); keeping current policy");
-                    }
-                }
+        if specs.is_empty() {
+            *self.specs.write().unwrap() = None;
+            eprintln!("[ub] WARN: DB policy removed and no policy file configured — all endpoints OPEN (dev mode)");
+            *self.cached.write().await = (Vec::new(), Arc::new(PolicyFile::open()));
+            return;
+        }
+        *self.specs.write().unwrap() = Some(specs.clone());
+        match Self::load_merged(&specs) {
+            Ok(file) => {
+                *self.cached.write().await = (Self::mtimes(&specs), Arc::new(file));
             }
-            None => {
-                eprintln!("[ub] WARN: DB policy removed and no policy file configured — all endpoints OPEN (dev mode)");
-                *self.cached.write().await = (None, Arc::new(PolicyFile::open()));
+            Err(e) => {
+                // Keep the current (DB-owned) policy rather than
+                // falling open while the file is broken.
+                eprintln!("[ub] WARN: policy file(s) failed to load ({e}); keeping current policy");
             }
         }
     }
 
     async fn get(&self) -> Arc<PolicyFile> {
-        let Some(path) = self.path.read().unwrap().clone() else {
+        let Some(specs) = self.specs.read().unwrap().clone() else {
             return self.cached.read().await.1.clone();
         };
-        let current = mtime(&path);
-        // Reload only when mtime changes (user edits take effect immediately).
+        let current = Self::mtimes(&specs);
+        // Reload only when some file's mtime changes (edits land immediately).
         if self.cached.read().await.0 != current {
             let mut w = self.cached.write().await;
             if w.0 != current {
-                match PolicyFile::load(&path) {
+                match Self::load_merged(&specs) {
                     Ok(f) => {
-                        eprintln!("[ub] policy reload: {path}");
-                audit::policy_reload(&path, true);
+                        for (path, _) in &current {
+                            eprintln!("[ub] policy reload: {path}");
+                            audit::policy_reload(path, true);
+                        }
                         *w = (current, Arc::new(f));
                     }
                     Err(e) => {
                         eprintln!("[ub] policy reload FAILED ({e}); keeping old policy");
-                audit::policy_reload(&path, false);
+                        for (path, _) in &current {
+                            audit::policy_reload(path, false);
+                        }
                     }
                 }
             }
@@ -660,6 +707,23 @@ impl PolicyHot {
     fn identity_snapshot(&self) -> Identity {
         self.cached.try_read().map(|g| g.1.identity.clone()).unwrap_or_default()
     }
+}
+
+/// Policy file specs from resolved config (#172): global file (if any)
+/// plus one entry per `[databases]` entry carrying a `policy_file`.
+fn policy_file_specs(cfg: &crate::config::UbConfig) -> Vec<(Option<String>, String)> {
+    let mut specs: Vec<(Option<String>, String)> = Vec::new();
+    if let Some(p) = &cfg.rules {
+        specs.push((None, p.clone()));
+    }
+    let mut names: Vec<&String> = cfg.databases.keys().collect();
+    names.sort();
+    for n in names {
+        if let Some(p) = cfg.databases[n].policy_file() {
+            specs.push((Some(n.clone()), p.to_string()));
+        }
+    }
+    specs
 }
 
 fn mtime(path: &str) -> Option<SystemTime> {
@@ -786,7 +850,7 @@ async fn open_driver(
 async fn open_dbs(
     driver: &str,
     data: &str,
-    extra: &std::collections::HashMap<String, String>,
+    extra: &std::collections::HashMap<String, crate::config::DbEntry>,
     sync_serve: Option<String>,
     sync_peer: Vec<String>,
     ttl_sweep_secs: u64,
@@ -804,7 +868,7 @@ async fn open_dbs(
     for n in names {
         m.insert(
             n.clone(),
-            open_driver(driver, &extra[n], None, Vec::new(), ttl_sweep_secs, None, engine, cluster)
+            open_driver(driver, extra[n].data(), None, Vec::new(), ttl_sweep_secs, None, engine, cluster)
                 .await
                 .map_err(|e| format!("database `{n}`: {e}"))?,
         );
@@ -1078,10 +1142,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             // Fail-closed boot: malformed DB policy = fall back to the file.
             Err(e) => {
                 eprintln!("[ub] WARN: __backend/policy malformed ({e}); falling back to file policy");
-                Arc::new(PolicyHot::new(cfg.rules.clone()))
+                Arc::new(PolicyHot::from_specs(policy_file_specs(&cfg)))
             }
         },
-        None => Arc::new(PolicyHot::new(cfg.rules.clone())),
+        None => Arc::new(PolicyHot::from_specs(policy_file_specs(&cfg))),
     };
     bridge_local_env(&cfg);
     // Audit verbosity (unknown values warn + fall back to all — never
@@ -2955,7 +3019,7 @@ async fn reload(State(s): State<AppState>, Extension(auth): Extension<Option<Aut
         s.policy.adopt(f).await;
         audit::policy_reload("__backend/policy", true);
     } else if s.policy.is_db_owned() {
-        s.policy.restore_file(cfg.rules.clone()).await;
+        s.policy.restore_file(policy_file_specs(&cfg)).await;
         audit::policy_reload("file (db section removed)", true);
     }
     // Loud trace of which config sections came from the DB this round.
@@ -10335,6 +10399,32 @@ mod tests {
         assert_eq!(s, StatusCode::FORBIDDEN);
     }
 
+    /// Per-db policy files (#172): merged at load — own-file collections
+    /// land under the db's dotted namespace (own file wins collisions),
+    /// own-file defaults govern that namespace, global file governs the rest.
+    #[test]
+    fn policy_hot_merges_per_db_files() {
+        let dir = std::env::temp_dir().join(format!("hakobackend_pol172_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let global = dir.join("global.toml");
+        let app1 = dir.join("app1.toml");
+        std::fs::write(&global, "[defaults]\nread = \"deny\"\nwrite = \"deny\"\n[collections.\"app1.things\"]\nread = \"deny\"\n").unwrap();
+        std::fs::write(&app1, "[defaults]\nread = \"public\"\nwrite = \"deny\"\n[collections.things]\nread = \"public\"\n[collections.secrets]\nread = \"deny\"\n").unwrap();
+        let hot = PolicyHot::with_files(Some(global.to_string_lossy().into_owned()), vec![("app1".into(), app1.to_string_lossy().into_owned())]);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let merged = rt.block_on(hot.get());
+        // Own-file explicit deny under the dotted name.
+        assert!(!merged.allow(None, "app1.secrets", Method::Get, None));
+        // Own-file defaults: public read for unlisted app1 collections.
+        assert!(merged.allow(None, "app1.anything", Method::Get, None));
+        // Collision: own-file public wins over the global app1.things deny.
+        assert!(merged.allow(None, "app1.things", Method::Get, None));
+        // Global defaults still deny the bare namespace.
+        assert!(!merged.allow(None, "anything", Method::Get, None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Multidatabase end-to-end (issue #13): cluster-backed default +
     /// app1. Isolation both directions, dotted policy, unknown → 404,
     /// batch inside a db, bare default untouched.
@@ -10426,7 +10516,7 @@ mod tests {
         let d0 = std::env::temp_dir().join(format!("hakobackend_mdb164_{nanos}_d"));
         let d1 = std::env::temp_dir().join(format!("hakobackend_mdb164_{nanos}_a"));
         let mut extra = std::collections::HashMap::new();
-        extra.insert("app1".to_string(), d1.to_string_lossy().into_owned());
+        extra.insert("app1".to_string(), crate::config::DbEntry::Path(d1.to_string_lossy().into_owned()));
         let m = open_dbs("hako", &d0.to_string_lossy(), &extra, None, Vec::new(), 0, None, None, None)
             .await
             .expect("open two hako instances");
@@ -11751,10 +11841,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let pol = dir.join("p.toml");
         std::fs::write(&pol, "[collections.anchors]\nread = \"auth\"\n").unwrap();
-        hot.restore_file(Some(pol.to_string_lossy().into_owned())).await;
+        hot.restore_file(vec![(None, pol.to_string_lossy().into_owned())]).await;
         assert!(!hot.is_db_owned());
         assert!(hot.get().await.collections.contains_key("anchors"));
-        hot.restore_file(None).await;
+        hot.restore_file(vec![]).await;
         assert!(!hot.is_db_owned());
         let _ = std::fs::remove_dir_all(&dir);
     }
