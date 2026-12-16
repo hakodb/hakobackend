@@ -15,7 +15,8 @@ data = "./data/hako.ub"
 # Cluster knobs (#32, hakocluster driver only; absent = defaults).
 # manual durability requires manual_rotation stagger (and warns:
 # unflushed writes are invisible to replicas). The lag guard only runs
-# when refresh_health() is driven — the gateway does not tick it.
+# when refresh_health() is driven: the gateway ticks it every 30s for
+# hakocluster databases and again on every cluster health read (#37).
 # [cluster]
 # durability_mode = "interval"     # always | interval | manual | oncommit
 # group_commit_interval_ms = 5     # clamped 1..=30000
@@ -103,6 +104,12 @@ rules = "./policy.toml"
 # collection = "posts"
 # fields = ["status", "createdAt"]
 # kind = "composite"
+# [[indexes]]  # optional unique field: absent/null values never claim
+# collection = "people"
+# fields = ["nationalId"]
+# unique = true
+# sparse = true       # requires unique; creation backfills existing docs
+                      # and rejects historical duplicates loudly
 
 # In-process flood protection (no redis): req/min per IP + burst.
 # /api/health is always open (probes); /api/auth/* gets the strict layer.

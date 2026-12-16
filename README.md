@@ -11,7 +11,8 @@ Successor to the legacy backend — wire-protocol compatible so existing SDKs ke
 - HTTP translation contract: [`HTTP_CONTRACT.md`](HTTP_CONTRACT.md)
 - Standard security rules: [`SECURITY_RULES.md`](SECURITY_RULES.md) (+ `policy.standard.toml`)
 - Performance numbers + spawn topology: [`PERFORMANCE_NOTE.md`](PERFORMANCE_NOTE.md)
-- Sample config: [`config/hakobackend.example.toml`](config/hakobackend.example.toml)
+- Sample config (current schema): [`hakobackend.example.toml`](hakobackend.example.toml)
+  (the legacy phase-2 example remains at `config/hakobackend.example.toml`)
 
 ## Layout
 
@@ -90,7 +91,7 @@ Endpoints (same as the legacy backend):
   `?sign=<secs>` mints a signed URL, `?exp=&sig=` consumes it
 - `DELETE /api/files/{coll}/{id}[/{field}]` — metadata (bytes via sweeper)
 - Archive: `POST /api/relocate {src, dst, ids[]}` (moved/missing report;
-  refuses excluded sides); `POST /api/collections/{col}/load|unload`;
+  refuses excluded sides); `POST /api/collections/load|unload {collection}`;
   `GET /api/collections/unloaded` (lazy collections out of the index)
 - Field-path read: `GET /api/collections/{*path}` with dotted segments
   resolves into the doc; `?options={"fields":[...]}` projects the output
