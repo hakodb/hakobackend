@@ -228,7 +228,21 @@ never null), `like` (anchored SQL pattern), `ends-with`. Since hakodb
 0.25.7 the presence/like/ends operators are native in the engine
 (#502/#507) and the hako driver serves them on the native lane (the
 pre-0.25.7 driver-side emulation was retired in the 0.25.7 bump,
-PR #133). Reference semantics:
+PR #133). The 0.26.x element-wise ops are contract as of #179:
+`array-contains-all` (array contains every listed value; empty operand
+list never matches) and `array-all` (operand `{"op": "<element-op>",
+"value": <rhs>}` — every element satisfies the element predicate;
+non-array/empty doc arrays never match; the element op may itself be a
+wire op, recursively on hako). SQL drivers push `array-contains-all`
+down natively and support `array-all` for scalar/presence element ops
+(`== != > >= < <= in not-in between is-null is-not-null exists
+contains starts-with ends-with like`); nested array/match element ops
+reject loudly (400) on SQL drivers and run natively on hako.
+**NULL ordering (#613, adopted with 0.26.0):** ordering operators
+compare across types by type weight (`null < bool < number < string <
+array < object`), so `gt: null` matches every present non-null value,
+`gte: null` every present value, `lt: null` nothing, and `lte: null`
+present-nulls only — on every driver. Reference semantics:
 `hakobackend_core::conformance::{doc_matches, sort_and_limit, matches_cursor}` —
 native drivers translate, the rest emulate with the same helpers
 (identical results).

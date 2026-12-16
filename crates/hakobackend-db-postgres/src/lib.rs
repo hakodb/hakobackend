@@ -95,20 +95,40 @@ fn push_filter(sql: &mut String, f: &Filter, n: &mut i32, params: &mut Vec<serde
             params.push(f.value.clone());
         }
         FilterOp::Gt => {
-            sql.push_str(&format!("{col} > {}", ph()));
-            params.push(f.value.clone());
+            if f.value.is_null() {
+                // #613 type-weight rule (jsonb present-null is exact here).
+                sql.push_str(&format!("({col} IS NOT NULL AND {col} <> 'null'::jsonb)"));
+            } else {
+                sql.push_str(&format!("{col} > {}", ph()));
+                params.push(f.value.clone());
+            }
         }
         FilterOp::Gte => {
-            sql.push_str(&format!("{col} >= {}", ph()));
-            params.push(f.value.clone());
+            if f.value.is_null() {
+                // #613 type-weight rule (jsonb present-null is exact here).
+                sql.push_str(&format!("{col} IS NOT NULL"));
+            } else {
+                sql.push_str(&format!("{col} >= {}", ph()));
+                params.push(f.value.clone());
+            }
         }
         FilterOp::Lt => {
-            sql.push_str(&format!("{col} < {}", ph()));
-            params.push(f.value.clone());
+            if f.value.is_null() {
+                // #613 type-weight rule (jsonb present-null is exact here).
+                sql.push_str("FALSE");
+            } else {
+                sql.push_str(&format!("{col} < {}", ph()));
+                params.push(f.value.clone());
+            }
         }
         FilterOp::Lte => {
-            sql.push_str(&format!("{col} <= {}", ph()));
-            params.push(f.value.clone());
+            if f.value.is_null() {
+                // #613 type-weight rule (jsonb present-null is exact here).
+                sql.push_str(&format!("{col} = 'null'::jsonb"));
+            } else {
+                sql.push_str(&format!("{col} <= {}", ph()));
+                params.push(f.value.clone());
+            }
         }
         FilterOp::In => {
             let arr = f.value.as_array().ok_or_else(|| AppError::BadRequest("in needs an array".into()))?;
@@ -185,11 +205,153 @@ fn push_filter(sql: &mut String, f: &Filter, n: &mut i32, params: &mut Vec<serde
             ));
             params.push(serde_json::Value::String(esc));
         }
+        // #612 mirror of ArrayContainsAny with AND; empty list fails
+        // closed (engine rule).
+        FilterOp::ArrayContainsAll => {
+            let arr = f.value.as_array().ok_or_else(|| AppError::BadRequest("array-contains-all needs an array".into()))?;
+            if arr.is_empty() {
+                sql.push_str("FALSE");
+                return Ok(());
+            }
+            let parts: Vec<String> = arr.iter().map(|_| format!("{col} @> {}", ph())).collect();
+            sql.push_str(&format!("({})", parts.join(" AND ")));
+            params.extend(arr.iter().cloned());
+        }
+        // #612: every element satisfies the predicate over
+        // jsonb_array_elements (alias e). Scalar/presence element ops
+        // only; nested array/match predicates reject loudly.
+        FilterOp::ArrayAll => {
+            let obj = f.value.as_object().ok_or_else(|| {
+                AppError::BadRequest("array-all needs {\"op\": \"<element-op>\", \"value\": <rhs>}".into())
+            })?;
+            let elem_op_s = obj.get("op").and_then(|o| o.as_str()).ok_or_else(|| {
+                AppError::BadRequest("array-all predicate needs an \"op\" string".into())
+            })?;
+            let elem_op = hakobackend_core::FilterOp::parse(elem_op_s).ok_or_else(|| {
+                AppError::BadRequest(format!("array-all element op \"{elem_op_s}\" unknown"))
+            })?;
+            let rhs = obj.get("value").ok_or_else(|| {
+                AppError::BadRequest("array-all predicate needs a \"value\"".into())
+            })?;
+            let pred: String = match elem_op {
+                FilterOp::Eq => {
+                    let s = format!("e = {}", ph());
+                    params.push(rhs.clone());
+                    s
+                }
+                FilterOp::Ne => {
+                    let s = format!("e <> {}", ph());
+                    params.push(rhs.clone());
+                    s
+                }
+                FilterOp::Gt | FilterOp::Gte | FilterOp::Lt | FilterOp::Lte => {
+                    if rhs.is_null() {
+                        // #613 weight rules; element e is always present.
+                        match elem_op {
+                            FilterOp::Gt => "e <> 'null'::jsonb".to_string(),
+                            FilterOp::Gte => "TRUE".to_string(),
+                            FilterOp::Lt => "FALSE".to_string(),
+                            _ => "e = 'null'::jsonb".to_string(),
+                        }
+                    } else {
+                        let sym = match elem_op {
+                            FilterOp::Gt => ">",
+                            FilterOp::Gte => ">=",
+                            FilterOp::Lt => "<",
+                            _ => "<=",
+                        };
+                        let s = format!("e {sym} {}", ph());
+                        params.push(rhs.clone());
+                        s
+                    }
+                }
+                FilterOp::In => {
+                    let arr = rhs.as_array().ok_or_else(|| AppError::BadRequest("array-all element in needs an array".into()))?;
+                    if arr.is_empty() {
+                        "FALSE".to_string()
+                    } else {
+                        let list: Vec<String> = arr.iter().map(|_| ph()).collect();
+                        params.extend(arr.iter().cloned());
+                        format!("e IN ({})", list.join(","))
+                    }
+                }
+                FilterOp::NotIn => match rhs.as_array() {
+                    None => "TRUE".to_string(),
+                    Some(arr) if arr.is_empty() => "TRUE".to_string(),
+                    Some(arr) => {
+                        let mut parts = Vec::new();
+                        for v in arr {
+                            parts.push(format!("e <> {}", ph()));
+                            params.push(v.clone());
+                        }
+                        format!("({})", parts.join(" AND "))
+                    }
+                },
+                FilterOp::Between => {
+                    let bounds = rhs.as_array().filter(|b| b.len() == 2)
+                        .ok_or_else(|| AppError::BadRequest("array-all element between needs [lo, hi]".into()))?;
+                    if bounds.iter().any(|b| b.is_array() || b.is_object()) {
+                        return Err(AppError::BadRequest("array-all element between bounds need scalars".into()));
+                    }
+                    let mut parts: Vec<String> = Vec::new();
+                    if bounds[0].is_null() {
+                        parts.push("TRUE".to_string());
+                    } else {
+                        parts.push(format!("e >= {}", ph()));
+                        params.push(bounds[0].clone());
+                    }
+                    if bounds[1].is_null() {
+                        parts.push("e = 'null'::jsonb".to_string());
+                    } else {
+                        parts.push(format!("e <= {}", ph()));
+                        params.push(bounds[1].clone());
+                    }
+                    format!("({})", parts.join(" AND "))
+                }
+                FilterOp::IsNull => "e = 'null'::jsonb".to_string(),
+                FilterOp::IsNotNull => "e <> 'null'::jsonb".to_string(),
+                FilterOp::Exists => "TRUE".to_string(),
+                FilterOp::Contains | FilterOp::StartsWith | FilterOp::EndsWith => {
+                    let Some(s) = rhs.as_str() else {
+                        return Err(AppError::BadRequest("array-all element text op needs a string".into()));
+                    };
+                    let esc = s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+                    let like = match elem_op {
+                        FilterOp::Contains => format!("'%' || ({} #>> '{{}}') || '%'", ph()),
+                        FilterOp::StartsWith => format!("({} #>> '{{}}') || '%'", ph()),
+                        _ => format!("'%' || ({} #>> '{{}}')", ph()),
+                    };
+                    params.push(serde_json::Value::String(esc));
+                    format!("(jsonb_typeof(e) = 'string' AND e #>> '{{}}' LIKE {like} ESCAPE '\\')")
+                }
+                FilterOp::Like => {
+                    let Some(s) = rhs.as_str() else {
+                        return Err(AppError::BadRequest("array-all element like needs a string pattern".into()));
+                    };
+                    let p = ph();
+                    params.push(serde_json::Value::String(s.to_string()));
+                    format!("(jsonb_typeof(e) = 'string' AND e #>> '{{}}' LIKE ({p} #>> '{{}}') ESCAPE '\\')")
+                }
+                other => {
+                    return Err(AppError::BadRequest(format!(
+                        "array-all element op {} needs the hako driver (nested element predicates unsupported on postgres)",
+                        other.as_wire()
+                    )));
+                }
+            };
+            // CASE (not AND) guards jsonb_array_length: PG does not
+            // guarantee AND evaluation order, and length() on a scalar
+            // raises 22023 instead of yielding false.
+            sql.push_str(&format!(
+                "(CASE WHEN jsonb_typeof({col}) IS DISTINCT FROM 'array' THEN FALSE WHEN jsonb_array_length({col}) = 0 THEN FALSE ELSE NOT EXISTS (SELECT 1 FROM jsonb_array_elements({col}) e WHERE NOT ({pred})) END)"
+            ));
+        }
         // #84: every element equal (IS DISTINCT FROM is null-safe);
         // empty/non-array never matches.
         FilterOp::ArrayAllEq => {
+            // CASE guards jsonb_array_length (see ArrayAll above).
             sql.push_str(&format!(
-                "(jsonb_typeof({col}) = 'array' AND jsonb_array_length({col}) > 0 AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements({col}) e WHERE e IS DISTINCT FROM {}))",
+                "(CASE WHEN jsonb_typeof({col}) IS DISTINCT FROM 'array' THEN FALSE WHEN jsonb_array_length({col}) = 0 THEN FALSE ELSE NOT EXISTS (SELECT 1 FROM jsonb_array_elements({col}) e WHERE e IS DISTINCT FROM {}) END)",
                 ph()
             ));
             params.push(f.value.clone());
@@ -202,8 +364,21 @@ fn push_filter(sql: &mut String, f: &Filter, n: &mut i32, params: &mut Vec<serde
             if bounds.iter().any(|b| b.is_array() || b.is_object()) {
                 return Err(AppError::BadRequest("between bounds need scalars".into()));
             }
-            sql.push_str(&format!("({col} >= {} AND {col} <= {})", ph(), ph()));
-            params.extend(bounds.iter().cloned());
+            // #613: null bounds compare by type weight.
+            let mut parts: Vec<String> = Vec::new();
+            if bounds[0].is_null() {
+                parts.push(format!("{col} IS NOT NULL"));
+            } else {
+                parts.push(format!("{col} >= {}", ph()));
+                params.push(bounds[0].clone());
+            }
+            if bounds[1].is_null() {
+                parts.push(format!("{col} = 'null'::jsonb"));
+            } else {
+                parts.push(format!("{col} <= {}", ph()));
+                params.push(bounds[1].clone());
+            }
+            sql.push_str(&format!("({})", parts.join(" AND ")));
         }
         FilterOp::IsNull => sql.push_str(&format!("{col} = 'null'::jsonb")),
         FilterOp::IsNotNull => sql.push_str(&format!("({col} IS NOT NULL AND {col} <> 'null'::jsonb)")),

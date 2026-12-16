@@ -39,8 +39,9 @@ const SCHEMA_COLLECTION: &str = "__schema";
 /// cannot both commit. The separator must NOT be '\0': the engine's
 /// composite tx version keys are `collection\0doc_id` (hakodb#596), and
 /// a NUL inside the doc id made its commit-time parse misread the slot
-/// (permanent conflict on any rewrite/delete, 0.25.8). Pre-migration
-/// shadows used '\0' — see `uniq_sid_legacy` dual-read in `claim`.
+/// (permanent conflict on any rewrite/delete, 0.25.8; engine fixed in
+/// 0.26.0 #618). Pre-0.25.8 shadows used '\0' and are migrated at open
+/// (#181) — see `load_unique_registry`.
 fn uniq_collection(coll: &str) -> String {
     format!("__uniq_{coll}")
 }
@@ -50,8 +51,10 @@ fn uniq_sid(field: &str, key: &str) -> String {
     format!("{field}\u{1}{key}")
 }
 
-/// Pre-0.25.8 shadow doc id ('\0' separator), still consulted so
-/// persisted shadows from older deployments migrate in place.
+/// Pre-0.25.8 shadow doc id ('\0' separator). No longer consulted by
+/// the claim path (#181): migrated to the current format at open;
+/// retained only so overwrite/delete unlink stragglers an older binary
+/// may have written into a shared database during a rolling upgrade.
 fn uniq_sid_legacy(field: &str, key: &str) -> String {
     format!("{field}\0{key}")
 }
@@ -379,6 +382,34 @@ impl HakoDb {
                             sparse_map.insert(suffix.to_string(), slist);
                         }
                     }
+                }
+            }
+        }
+        let colls: Vec<String> = map.keys().cloned().collect();
+        drop(map);
+        drop(sparse_map);
+        // #181: migrate pre-0.25.8 legacy shadow sids ('\0' separator)
+        // to the current '\u{1}' form at open, before any write is
+        // served. The engine parses composite tx keys on the first NUL
+        // since 0.26.0 (#618), so legacy sids are safe to touch here —
+        // and after this migration the claim path no longer consults
+        // the legacy format at all (dual-read retired).
+        for coll in colls {
+            let scol = uniq_collection(&coll);
+            let Ok(rows) = self.inner.query(hakodb::query::query::Query::new(&scol)) else {
+                continue;
+            };
+            for (sid, doc) in rows {
+                if !sid.contains('\0') {
+                    continue;
+                }
+                let new_sid = sid.replacen('\0', "\u{1}", 1);
+                let migrated = self.inner.get(&scol, &new_sid).ok().flatten().is_some()
+                    || self.inner.put(&scol, &new_sid, &doc).is_ok();
+                if migrated {
+                    let _ = self.inner.delete_force(&scol, &sid);
+                } else {
+                    eprintln!("[ub] legacy unique shadow migration failed for {scol}/{sid:?} (keeping legacy doc)");
                 }
             }
         }
@@ -731,7 +762,64 @@ fn map_filter(f: &hakobackend_core::Filter) -> Result<hakodb::query::filter::Fil
         hakobackend_core::FilterOp::Exists => HO::Exists,
         hakobackend_core::FilterOp::Like => HO::Like,
         hakobackend_core::FilterOp::EndsWith => HO::EndsWith,
+        hakobackend_core::FilterOp::ArrayContainsAll => HO::ArrayContainsAll,
+        hakobackend_core::FilterOp::ArrayAll => HO::ArrayAll,
     };
+    if f.op == hakobackend_core::FilterOp::ArrayAll {
+        // Operand rides as {"op": "<wire op>", "value": rhs}; the engine
+        // reads {"op": "<canonical op name>", "value": rhs} (#612).
+        // Convert recursively so nested array-all predicates translate.
+        fn conv(v: &serde_json::Value) -> Result<hakodb::document::value::Value, AppError> {
+            let obj = v.as_object().ok_or_else(|| {
+                AppError::BadRequest("array-all needs {\"op\": \"<element-op>\", \"value\": <rhs>}".into())
+            })?;
+            let op_s = obj.get("op").and_then(|o| o.as_str()).ok_or_else(|| {
+                AppError::BadRequest("array-all predicate needs an \"op\" string".into())
+            })?;
+            let elem = hakobackend_core::FilterOp::parse(op_s).ok_or_else(|| {
+                AppError::BadRequest(format!("array-all element op \"{op_s}\" unknown"))
+            })?;
+            let rhs = obj.get("value").ok_or_else(|| {
+                AppError::BadRequest("array-all predicate needs a \"value\"".into())
+            })?;
+            let engine_op = match elem {
+                hakobackend_core::FilterOp::Eq => HO::Eq,
+                hakobackend_core::FilterOp::Ne => HO::Ne,
+                hakobackend_core::FilterOp::Gt => HO::Gt,
+                hakobackend_core::FilterOp::Lt => HO::Lt,
+                hakobackend_core::FilterOp::Gte => HO::Gte,
+                hakobackend_core::FilterOp::Lte => HO::Lte,
+                hakobackend_core::FilterOp::ArrayContains => HO::ArrayContains,
+                hakobackend_core::FilterOp::ArrayContainsAny => HO::ArrayContainsAny,
+                hakobackend_core::FilterOp::In => HO::In,
+                hakobackend_core::FilterOp::Match => HO::Match,
+                hakobackend_core::FilterOp::MatchPrefix => HO::MatchPrefix,
+                hakobackend_core::FilterOp::Contains => HO::Contains,
+                hakobackend_core::FilterOp::StartsWith => HO::StartsWith,
+                hakobackend_core::FilterOp::NotIn => HO::NotIn,
+                hakobackend_core::FilterOp::ArrayAllEq => HO::ArrayAllEq,
+                hakobackend_core::FilterOp::Between => HO::Between,
+                hakobackend_core::FilterOp::IsNull => HO::IsNull,
+                hakobackend_core::FilterOp::IsNotNull => HO::IsNotNull,
+                hakobackend_core::FilterOp::Exists => HO::Exists,
+                hakobackend_core::FilterOp::Like => HO::Like,
+                hakobackend_core::FilterOp::EndsWith => HO::EndsWith,
+                hakobackend_core::FilterOp::ArrayContainsAll => HO::ArrayContainsAll,
+                hakobackend_core::FilterOp::ArrayAll => HO::ArrayAll,
+            };
+            let rhs_v = if elem == hakobackend_core::FilterOp::ArrayAll {
+                conv(rhs)?
+            } else {
+                json_to_value(rhs)
+            };
+            Ok(hakodb::query::filter::array_all_predicate(engine_op, rhs_v))
+        }
+        return Ok(hakodb::query::filter::Filter {
+            field: f.field.clone(),
+            op,
+            value: conv(&f.value)?,
+        });
+    }
     Ok(hakodb::query::filter::Filter {
         field: f.field.clone(),
         op,
@@ -2668,32 +2756,10 @@ impl Database for HakoDb {
                         let holder = read(tx, db, staged, &scol, &sid)?.and_then(|d| {
                             d.data.get("holder").and_then(|v| v.as_str()).map(str::to_string)
                         });
-                        // Legacy shadow migration: a pre-0.25.8 '\0'-sid
-                        // holder is consulted via a plain committed read
-                        // (a tx read would poison the read-set with a key
-                        // the engine's composite parse misreads, failing
-                        // every commit). Atomicity for migrated claims
-                        // rides on the new sid's read-set slot below.
-                        let legacy_sid = uniq_sid_legacy(&f, &k);
-                        let legacy_holder = if holder.is_none()
-                            && !staged.contains_key(&(scol.clone(), legacy_sid.clone()))
-                        {
-                            db.get(&scol, &legacy_sid)
-                                .ok()
-                                .flatten()
-                                .and_then(|d| {
-                                    HakoDb::to_doc(legacy_sid.clone(), d)
-                                        .data
-                                        .get("holder")
-                                        .and_then(|v| v.as_str())
-                                        .map(str::to_string)
-                                })
-                        } else {
-                            None
-                        };
-                        if holder.as_deref().is_some_and(|h| h != id)
-                            || legacy_holder.as_deref().is_some_and(|h| h != id)
-                        {
+                        // #181: legacy '\0' sids were migrated to the
+                        // current format at open (load_unique_registry);
+                        // the claim path consults the current sid only.
+                        if holder.as_deref().is_some_and(|h| h != id) {
                             return Err(AppError::AlreadyExists);
                         }
                         let mut sdata = std::collections::HashMap::new();
@@ -2701,10 +2767,6 @@ impl Database for HakoDb {
                         let sdoc = Doc { id: sid.clone(), data: sdata };
                         tx.put(&scol, &sid, Self::to_hako(&sdoc));
                         staged.insert((scol.clone(), sid), Some(sdoc));
-                        if legacy_holder.is_some() {
-                            tx.delete(&scol, &legacy_sid);
-                            staged.insert((scol.clone(), legacy_sid), None);
-                        }
                     }
                 }
                 Ok(())
@@ -2930,13 +2992,15 @@ mod tests {
         assert_eq!(db.sum("t", "n", &qf).await.unwrap(), 50.0);
         assert_eq!(db.avg("t", "n", &qf).await.unwrap(), 25.0);
         // Filtered (non-eq sweep) + cursor fallback agree. Cursor on the
-        // numeric field matches 10/20/30 ("xx" is incomparable → excluded).
+        // numeric field matches 10/20/30 AND "xx": cross-type ordering
+        // decides by type weight (String > Number, hakodb#613), so "xx"
+        // sorts after the bound and counts — sum/avg still skip it.
         let mut qc = QueryOptions::default();
         qc.order_by.push(hakobackend_core::OrderBy { field: "n".into(), direction: hakobackend_core::Direction::Asc });
         qc.start_after = Some(serde_json::json!(5));
         assert_eq!(db.sum("t", "n", &qc).await.unwrap(), 60.0);
         assert_eq!(db.avg("t", "n", &qc).await.unwrap(), 20.0);
-        assert_eq!(db.count("t", &qc).await.unwrap(), 3);
+        assert_eq!(db.count("t", &qc).await.unwrap(), 4);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3244,28 +3308,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Legacy shadow migration (0.25.8 follow-up): shadows persisted by
-    /// older deployments used a '\0' doc-id separator, which the
-    /// engine's composite tx version-key parse misreads — a tx reading
-    /// one conflicts forever. The claim path consults legacy sids via a
-    /// plain read, rejects other holders, migrates self-holds to the new
-    /// sid format, and unlinks both formats on overwrite/delete.
+    /// Legacy shadow migration (#181): shadows persisted by
+    /// pre-0.25.8 deployments used a '\0' doc-id separator. On open
+    /// (engine 0.26.0 parses composite tx keys on the first NUL, #618)
+    /// the adapter rewrites them to the current '\u{1}' sid format
+    /// before serving writes; the claim path then consults the current
+    /// format only (dual-read retired).
     #[tokio::test]
     async fn uniq_legacy_shadow_migration() {
         use hakobackend_core::{IndexKind, IndexSpec};
         let dir = std::env::temp_dir().join(format!("hakobackend_uniqleg_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let db = HakoDb::open(dir.to_string_lossy().as_ref()).unwrap();
-        let spec = IndexSpec { name: None, fields: vec!["email".into()], unique: true, sparse: false, kind: IndexKind::Simple };
-        db.create_index("users", &spec).await.unwrap();
         let d = |id: &str, email: &str| hakobackend_core::Doc {
             id: id.into(),
             data: [("email".to_string(), serde_json::json!(email))].into_iter().collect(),
         };
-        // Seed pre-migration state directly in the engine: user u1 +
-        // legacy-format shadow ({field}\0{key} -> u1), bypassing the
-        // claim path the way an older binary wrote it.
+        // Seed pre-migration state directly in the engine: unique spec +
+        // user u1 + legacy-format shadow ({field}\0{key} -> u1), the way
+        // an older binary wrote it.
         {
+            let db = HakoDb::open(dir.to_string_lossy().as_ref()).unwrap();
+            let spec = IndexSpec { name: None, fields: vec!["email".into()], unique: true, sparse: false, kind: IndexKind::Simple };
+            db.create_index("users", &spec).await.unwrap();
             let inner = db.inner.clone();
             let user = d("u1", "a@x.id");
             let legacy = hakobackend_core::Doc {
@@ -3279,10 +3343,22 @@ mod tests {
             .await
             .unwrap();
         }
-        // Other holder via legacy shadow -> AlreadyExists.
+        // Reopen: boot migration rewrites the legacy sid.
+        let db = HakoDb::open(dir.to_string_lossy().as_ref()).unwrap();
+        {
+            let inner = db.inner.clone();
+            let rows = tokio::task::spawn_blocking(move || {
+                inner.query(hakodb::query::query::Query::new("__uniq_users"))
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(rows.iter().all(|(sid, _)| !sid.contains('\0')), "no legacy sids remain: {rows:?}");
+            assert!(rows.iter().any(|(sid, _)| sid.contains("\u{1}")), "current-format sid present: {rows:?}");
+        }
+        // Other holder -> AlreadyExists (migrated shadow enforced).
         assert!(matches!(db.set("users", "u2", d("u2", "a@x.id"), false).await, Err(AppError::AlreadyExists)));
-        // Idempotent rewrite by the holder -> OK (migrates; previously a
-        // permanent transaction conflict on 0.25.8).
+        // Idempotent rewrite by the holder -> OK.
         db.set("users", "u1", d("u1", "a@x.id"), false).await.unwrap();
         // Still enforced after migration.
         assert!(matches!(db.set("users", "u2", d("u2", "a@x.id"), false).await, Err(AppError::AlreadyExists)));
