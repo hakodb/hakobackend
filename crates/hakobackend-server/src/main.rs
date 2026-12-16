@@ -955,6 +955,7 @@ fn build_router(state: AppState, allowed_hosts: Vec<String>, compress_cfg: bool)
         .route("/api/admin/cluster/info", get(admin_cluster_info))
         .route("/api/admin/cluster/health", get(admin_cluster_health))
         .route("/api/admin/cluster/promote", post(admin_cluster_promote))
+        .route("/api/admin/audit", get(admin_audit_read))
         .route("/api/admin/engine/effective-config", get(admin_effective_config))
         .route("/api/admin/engine/indexes-ready", get(admin_indexes_ready))
         .route("/api/admin/collection-stats", get(admin_collection_stats))
@@ -2537,6 +2538,33 @@ async fn admin_cluster_promote(
         Ok(epoch) => Json(serde_json::json!({ "epoch": epoch })).into_response(),
         Err(e) => driver_err(e),
     }
+}
+
+/// Audit read surface (#159): newest-first window over the in-memory
+/// ring (same admission as the journal stream). Admin-gated.
+/// Filters: `ev` (exact event string), `actor` (login/uid/admin field
+/// value), `limit` (default 100, max 1000; invalid = 400).
+async fn admin_audit_read(
+    State(s): State<AppState>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    if !is_admin(auth.as_ref(), &s.admin_uids) {
+        return forbidden();
+    }
+    let limit = match q.get("limit") {
+        None => 100,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(n) => n.clamp(1, 1000),
+            Err(_) => return err(StatusCode::BAD_REQUEST, "limit must be a number"),
+        },
+    };
+    let rows = audit::snapshot(
+        q.get("ev").map(|s| s.as_str()),
+        q.get("actor").map(|s| s.as_str()),
+        limit,
+    );
+    Json(rows.iter().map(|e| e.to_json()).collect::<Vec<_>>()).into_response()
 }
 
 async fn admin_effective_config(
@@ -12098,6 +12126,54 @@ mod tests {
         assert_eq!(admin_cluster_info(State(st.clone()), Extension(admin()), Query(q.clone())).await.into_response().status(), StatusCode::NOT_IMPLEMENTED);
         assert_eq!(admin_cluster_health(State(st.clone()), Extension(admin()), Query(q.clone())).await.into_response().status(), StatusCode::NOT_IMPLEMENTED);
         assert_eq!(admin_cluster_promote(State(st.clone()), Extension(admin()), Query(q.clone()), Json(ClusterPromoteBody { index: 1 })).await.into_response().status(), StatusCode::NOT_IMPLEMENTED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Audit read surface (#159): admin gate, ring window newest-first,
+    /// actor filter, limit validation.
+    #[tokio::test]
+    async fn audit_read_endpoint_gate_and_filters() {
+        use axum::body::to_bytes;
+        use axum::response::IntoResponse as _;
+        let dir = std::env::temp_dir().join(format!("hakobackend_audit159_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pol = dir.join("policy.toml");
+        std::fs::write(&pol, "[defaults]\nread = \"public\"\nwrite = \"public\"\n").unwrap();
+        let raw: Arc<dyn Database> =
+            Arc::new(HakoDb::open(dir.join("h.ub").to_string_lossy().as_ref()).unwrap());
+        let policy_hot = Arc::new(PolicyHot::new(Some(pol.to_string_lossy().into_owned())));
+        let chain_root: Arc<AuthChain> =
+            Arc::new(open_chain(&AuthSpec::Off, None, None).expect("off chain builds"));
+        let dbs: HashMap<String, Arc<dyn Database>> =
+            HashMap::from([("default".to_string(), raw.clone())]);
+        let mut st = finish_state(raw.clone(), dbs, policy_hot, chain_root, dir.clone()).await;
+        st.admin_uids = Arc::new(vec!["local:root".into()]);
+        let admin = || Some(AuthContext { uid: "local:root".into(), extra: Default::default() });
+        let peer = || Some(AuthContext { uid: "local:peer".into(), extra: Default::default() });
+        audit::set_enabled(true);
+        audit::set_level(2);
+        audit::login_ok("audit159probe", "127.0.0.1");
+        let res = admin_audit_read(State(st.clone()), Extension(peer()), Query(HashMap::new())).await;
+        assert_eq!(res.into_response().status(), StatusCode::FORBIDDEN);
+        let mut q: HashMap<String, String> = HashMap::new();
+        q.insert("actor".into(), "audit159probe".into());
+        let res = admin_audit_read(State(st.clone()), Extension(admin()), Query(q)).await.into_response();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let arr = v.as_array().expect("bare array");
+        assert!(arr.iter().any(|e| e["login"] == "audit159probe" && e["ev"] == "auth.login.ok"), "seeded entry listed: {v}");
+        let mut q: HashMap<String, String> = HashMap::new();
+        q.insert("ev".into(), "no.such.event".into());
+        let res = admin_audit_read(State(st.clone()), Extension(admin()), Query(q)).await.into_response();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap().as_array().unwrap().len(), 0);
+        let mut q: HashMap<String, String> = HashMap::new();
+        q.insert("limit".into(), "abc".into());
+        let res = admin_audit_read(State(st.clone()), Extension(admin()), Query(q)).await;
+        assert_eq!(res.into_response().status(), StatusCode::BAD_REQUEST);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

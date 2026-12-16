@@ -19,14 +19,85 @@
 //! Fields: `ts` (rfc3339 utc), `ev`, plus event-specific keys. Never
 //! passwords/tokens/hashes (login names are operationally necessary and
 //! already enumerable via register — see anti-enumeration note in login).
+//!
+//! Read surface (#159): every admitted event is also kept in a bounded
+//! in-memory ring (10k entries), served admin-gated at
+//! `GET /api/admin/audit` — the HTTP window over the same stream the
+//! journal carries. The ring respects ENABLED/LEVEL exactly like the
+//! stderr line: filtered-out events are neither printed nor stored.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::Mutex;
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
 /// Verbosity (config `audit_level`, issue #4): 0 = off (nothing),
 /// 1 = auth (auth.* only: login/register/logout/refresh/lockout),
 /// 2 = all (default = today: everything incl. reloads).
 static LEVEL: AtomicU8 = AtomicU8::new(2);
+
+/// One admitted audit event, structured (the ring-buffer form of the
+/// emitted JSON line).
+#[derive(Debug, Clone)]
+pub struct AuditEntry {
+    pub ts: String,
+    pub ev: String,
+    pub fields: Vec<(String, String)>,
+}
+
+impl AuditEntry {
+    /// Wire shape: `{"ts": ..., "ev": ..., ...fields}` in emit order.
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut o = serde_json::Map::new();
+        o.insert("ts".into(), serde_json::Value::String(self.ts.clone()));
+        o.insert("ev".into(), serde_json::Value::String(self.ev.clone()));
+        for (k, v) in &self.fields {
+            o.insert(k.clone(), serde_json::Value::String(v.clone()));
+        }
+        serde_json::Value::Object(o)
+    }
+
+    fn actor(&self) -> Option<&str> {
+        self.fields
+            .iter()
+            .find(|(k, _)| k == "login" || k == "uid" || k == "admin")
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// Bounded in-memory window over the audit stream (#159).
+const RING_CAP: usize = 10_000;
+static RING: Mutex<VecDeque<AuditEntry>> = Mutex::new(VecDeque::new());
+
+fn push_bounded(q: &mut VecDeque<AuditEntry>, e: AuditEntry, cap: usize) {
+    q.push_back(e);
+    while q.len() > cap {
+        q.pop_front();
+    }
+}
+
+/// Newest-first filtered snapshot: exact `ev` match and/or actor
+/// (login/uid/admin field) match when filters are present.
+fn query_entries(
+    q: &VecDeque<AuditEntry>,
+    ev: Option<&str>,
+    actor: Option<&str>,
+    limit: usize,
+) -> Vec<AuditEntry> {
+    q.iter()
+        .rev()
+        .filter(|e| ev.is_none_or(|want| e.ev == want))
+        .filter(|e| actor.is_none_or(|want| e.actor() == Some(want)))
+        .take(limit)
+        .cloned()
+        .collect()
+}
+
+/// Snapshot the ring (newest first). `limit` is clamped by the caller.
+pub fn snapshot(ev: Option<&str>, actor: Option<&str>, limit: usize) -> Vec<AuditEntry> {
+    let q = RING.lock().unwrap();
+    query_entries(&q, ev, actor, limit)
+}
 
 /// Kill the stream (tests capture it via `capture()` instead).
 pub fn set_enabled(on: bool) {
@@ -108,7 +179,8 @@ fn emit(ev: &str, fields: &[(&str, String)]) {
         return;
     }
     let mut o = String::from("{\"ts\":\"");
-    o.push_str(&ts_now());
+    let ts = ts_now();
+    o.push_str(&ts);
     o.push_str("\",\"ev\":\"");
     o.push_str(ev);
     o.push('"');
@@ -121,6 +193,18 @@ fn emit(ev: &str, fields: &[(&str, String)]) {
     }
     o.push('}');
     eprintln!("audit {o}");
+    // #159 ring: same admission decision, bounded (drop oldest).
+    if let Ok(mut q) = RING.lock() {
+        push_bounded(
+            &mut q,
+            AuditEntry {
+                ts,
+                ev: ev.to_string(),
+                fields: fields.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
+            },
+            RING_CAP,
+        );
+    }
 }
 
 /// Success / failure helpers (thin so call-sites stay one-liners).
@@ -225,6 +309,29 @@ mod tests {
             assert!(!level_allows(1, ev));
             assert!(level_allows(2, ev));
         }
+    }
+
+    #[test]
+    fn ring_bounded_and_query() {
+        let mk = |ev: &str, login: &str| AuditEntry {
+            ts: "2026-01-01T00:00:00Z".into(),
+            ev: ev.into(),
+            fields: vec![("login".into(), login.into())],
+        };
+        let mut q: VecDeque<AuditEntry> = VecDeque::new();
+        push_bounded(&mut q, mk("auth.login.ok", "ada"), 2);
+        push_bounded(&mut q, mk("auth.login.fail", "bo"), 2);
+        push_bounded(&mut q, mk("auth.login.ok", "ada"), 2);
+        assert_eq!(q.len(), 2, "oldest dropped at cap");
+        assert_eq!(q.front().unwrap().fields[0].1, "bo");
+        // newest first + filters
+        let out = query_entries(&q, Some("auth.login.ok"), Some("ada"), 10);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].to_json()["ev"], "auth.login.ok");
+        let out = query_entries(&q, None, None, 1);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].ev, "auth.login.ok", "newest first");
+        assert!(query_entries(&q, Some("nope"), None, 10).is_empty());
     }
 
     #[test]

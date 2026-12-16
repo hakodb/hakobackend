@@ -260,6 +260,12 @@ Engine admin (#100, same gate, `?db=` supported): `GET /api/admin/engine/stats`,
 backup copies the whole root tree), `POST /api/admin/compact {collection?}`,
 `POST /api/admin/vacuum {collection}`, `POST /api/admin/flush`.
 Drivers without engine-admin support answer 501 on every one.
+Audit read (#159, same gate): `GET /api/admin/audit?ev=&actor=&limit=` —
+newest-first window (max 1000, default 100) over the bounded in-memory
+ring (10k entries) that mirrors the journald audit stream: entries
+admitted by `audit_level` (off|auth|all) are stored exactly as emitted,
+`[{ts, ev, ...fields}]`. Filters: `ev` exact event string, `actor`
+matches the entry's login/uid/admin field. Non-numeric `limit` = 400.
 Cluster admin (#37, same gate, `?db=` supported; hakocluster driver only,
 others 501): `GET /api/admin/cluster/info` →
 `{members, writer_index, epoch, read_counts[], peer_count}` (`peer_count` =
