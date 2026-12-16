@@ -97,7 +97,7 @@ fn push_filter(sql: &mut String, f: &Filter, n: &mut i32, params: &mut Vec<serde
         FilterOp::Gt => {
             if f.value.is_null() {
                 // #613 type-weight rule (jsonb present-null is exact here).
-                sql.push_str("({col} IS NOT NULL AND {col} <> 'null'::jsonb)");
+                sql.push_str(&format!("({col} IS NOT NULL AND {col} <> 'null'::jsonb)"));
             } else {
                 sql.push_str(&format!("{col} > {}", ph()));
                 params.push(f.value.clone());
@@ -106,7 +106,7 @@ fn push_filter(sql: &mut String, f: &Filter, n: &mut i32, params: &mut Vec<serde
         FilterOp::Gte => {
             if f.value.is_null() {
                 // #613 type-weight rule (jsonb present-null is exact here).
-                sql.push_str("{col} IS NOT NULL");
+                sql.push_str(&format!("{col} IS NOT NULL"));
             } else {
                 sql.push_str(&format!("{col} >= {}", ph()));
                 params.push(f.value.clone());
@@ -124,7 +124,7 @@ fn push_filter(sql: &mut String, f: &Filter, n: &mut i32, params: &mut Vec<serde
         FilterOp::Lte => {
             if f.value.is_null() {
                 // #613 type-weight rule (jsonb present-null is exact here).
-                sql.push_str("{col} = 'null'::jsonb");
+                sql.push_str(&format!("{col} = 'null'::jsonb"));
             } else {
                 sql.push_str(&format!("{col} <= {}", ph()));
                 params.push(f.value.clone());
