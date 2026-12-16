@@ -401,6 +401,9 @@ JSON API is the only interface; policy is managed via file +
   SQL drivers enforce natively (constraint → `already-exists`); hako
   enforces via shadow `__uniq_{coll}` docs inside the same serializable
   tx (concurrent duplicates cannot both commit). Missing values exempt.
+  Creation backfills (#192): documents predating the index are claimed
+  at creation time, and historical duplicates reject creation loudly
+  (400) on every driver instead of leaving enforcement blind.
 - **Coalescing** (opt-in `--coalesce-writes`): eligible PATCH bodies
   (plain top-level keys, no `__type__` sentinels) merge per doc over a
   100 ms window; one stored write per window, GETs overlay pending

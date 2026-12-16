@@ -3605,6 +3605,46 @@ pub mod conformance {
             let listed = db.list_indexes(&scoll).await.unwrap();
             assert!(listed.iter().any(|i| i.sparse && i.unique && i.fields == vec!["opt".to_string()]));
         }
+        // Backfill (#192): docs that predate the index get claimed at
+        // creation (dup insert afterwards rejected); historical
+        // duplicates reject the creation itself on every driver.
+        if caps.supports_unique {
+            let bcoll = format!("idx_backfill_{}_{}", std::process::id(), nanos());
+            let bdoc = |id: &str, v: serde_json::Value| Doc {
+                id: id.to_string(),
+                data: v.as_object().map(|o| o.iter().map(|(k, val)| (k.clone(), val.clone())).collect()).unwrap_or_default(),
+            };
+            db.set(&bcoll, "b1", bdoc("b1", serde_json::json!({"code": "x"})), false).await.unwrap();
+            db.set(&bcoll, "b2", bdoc("b2", serde_json::json!({"code": "y"})), false).await.unwrap();
+            db.create_index(&bcoll, &IndexSpec {
+                name: None,
+                fields: vec!["code".into()],
+                unique: true,
+                sparse: false,
+                kind: IndexKind::Simple,
+            })
+            .await
+            .unwrap();
+            assert!(
+                db.set(&bcoll, "b3", bdoc("b3", serde_json::json!({"code": "x"})), false).await.is_err(),
+                "pre-existing value claimed by backfill"
+            );
+            let dcoll = format!("idx_histdup_{}_{}", std::process::id(), nanos());
+            db.set(&dcoll, "d1", bdoc("d1", serde_json::json!({"code": "x"})), false).await.unwrap();
+            db.set(&dcoll, "d2", bdoc("d2", serde_json::json!({"code": "x"})), false).await.unwrap();
+            assert!(
+                db.create_index(&dcoll, &IndexSpec {
+                    name: None,
+                    fields: vec!["code".into()],
+                    unique: true,
+                    sparse: false,
+                    kind: IndexKind::Simple,
+                })
+                .await
+                .is_err(),
+                "historical duplicates reject unique creation"
+            );
+        }
 
         if caps.supports_drop_index {
             db.drop_index(&coll, want_simple).await.unwrap();
@@ -3722,6 +3762,28 @@ pub mod conformance {
         }
         async fn create_index(&self, collection: &str, spec: &IndexSpec) -> Result<IndexInfo, AppError> {
             validate_spec(self.capabilities(), spec)?;
+            // Historical duplicates reject unique creation (#192
+            // backfill parity with the hako/SQL drivers).
+            if spec.unique {
+                let store = self.store.lock().unwrap();
+                if let Some(table) = store.get(collection) {
+                    for f in &spec.fields {
+                        let mut seen: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+                        for (id, d) in table.iter() {
+                            if let Some(v) = d.data.get(f).filter(|v| !v.is_null()) {
+                                let key = v.to_string();
+                                if let Some(other) = seen.insert(key, id.clone()) {
+                                    if other != *id {
+                                        return Err(AppError::BadRequest(format!(
+                                            "unique index creation failed: duplicate value for field `{f}` (held by {other} and {id})"
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let info = IndexInfo {
                 name: spec.name.clone().unwrap_or_else(|| auto_index_name(spec)),
                 fields: spec.fields.clone(),
