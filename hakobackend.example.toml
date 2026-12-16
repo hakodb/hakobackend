@@ -16,7 +16,7 @@ data = "./data/hako.ub"
 # manual durability requires manual_rotation stagger (and warns:
 # unflushed writes are invisible to replicas). The lag guard only runs
 # when refresh_health() is driven: the gateway ticks it every 30s for
-# hakocluster databases and again on every cluster health read (#37).
+# hakocluster databases and again on every cluster health read.
 # [cluster]
 # durability_mode = "interval"     # always | interval | manual | oncommit
 # group_commit_interval_ms = 5     # clamped 1..=30000
