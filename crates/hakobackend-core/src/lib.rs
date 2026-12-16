@@ -858,6 +858,35 @@ pub trait Database: Send + Sync {
     async fn engine_stats(&self) -> Result<serde_json::Value, AppError> {
         Err(AppError::Unsupported("engine stats".into()))
     }
+    // --- Cluster admin surface (#37): defaults reject clearly (501);
+    // only the hakocluster driver overrides. Admin-gated at HTTP. ---
+    /// Cluster topology + accounting snapshot. `epoch` orders
+    /// promotions in-process only — it is NOT a fencing token (never
+    /// persisted or transmitted across members).
+    async fn cluster_info(&self) -> Result<ClusterInfo, AppError> {
+        Err(AppError::Unsupported("cluster admin".into()))
+    }
+    /// Current promotion epoch (see `cluster_info` caveat).
+    async fn cluster_epoch(&self) -> Result<u64, AppError> {
+        Err(AppError::Unsupported("cluster admin".into()))
+    }
+    /// Promote member `index` to writer; returns the new epoch.
+    /// Serialised by the overriding driver (the crate's promote is
+    /// unguarded against concurrent calls).
+    async fn cluster_promote(&self, index: usize) -> Result<u64, AppError> {
+        let _ = index;
+        Err(AppError::Unsupported("cluster admin".into()))
+    }
+    /// Drive one health recomputation (lag + eject/re-admit guard).
+    /// Explicit-call-only in hakocluster: the server ticks this for
+    /// hakocluster databases (#37) and the health route drives it too.
+    async fn cluster_refresh_health(&self) -> Result<(), AppError> {
+        Err(AppError::Unsupported("cluster admin".into()))
+    }
+    /// Refresh, then snapshot per-replica health.
+    async fn cluster_health(&self) -> Result<Vec<ReplicaHealthInfo>, AppError> {
+        Err(AppError::Unsupported("cluster admin".into()))
+    }
     /// Per-collection size/accounting snapshot (hako `collection_stats`).
     async fn collection_stats(&self, collection: &str) -> Result<serde_json::Value, AppError> {
         let _ = collection;
@@ -1356,6 +1385,21 @@ impl<D: Database + Send + Sync> Database for Arc<D> {
     async fn engine_stats(&self) -> Result<serde_json::Value, AppError> {
         self.as_ref().engine_stats().await
     }
+    async fn cluster_info(&self) -> Result<ClusterInfo, AppError> {
+        self.as_ref().cluster_info().await
+    }
+    async fn cluster_epoch(&self) -> Result<u64, AppError> {
+        self.as_ref().cluster_epoch().await
+    }
+    async fn cluster_promote(&self, index: usize) -> Result<u64, AppError> {
+        self.as_ref().cluster_promote(index).await
+    }
+    async fn cluster_refresh_health(&self) -> Result<(), AppError> {
+        self.as_ref().cluster_refresh_health().await
+    }
+    async fn cluster_health(&self) -> Result<Vec<ReplicaHealthInfo>, AppError> {
+        self.as_ref().cluster_health().await
+    }
     async fn collection_stats(&self, collection: &str) -> Result<serde_json::Value, AppError> {
         self.as_ref().collection_stats(collection).await
     }
@@ -1625,6 +1669,28 @@ pub enum TxOpKind {
 pub struct TxOut {
     pub doc: Option<Doc>,
     pub existed: bool,
+}
+
+/// Cluster topology snapshot (#37 admin surface).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterInfo {
+    pub members: usize,
+    pub writer_index: usize,
+    /// Promotion counter: in-process ordering for humans, NOT a
+    /// fencing token (never persisted/transmitted across members).
+    pub epoch: u64,
+    /// Reads served per member (fan-out accounting).
+    pub read_counts: Vec<u64>,
+    /// Live socket peerings (0 = not meshed).
+    pub peer_count: usize,
+}
+
+/// One replica's health row (#37): lag in write-micros vs the writer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplicaHealthInfo {
+    pub index: usize,
+    pub lag_versions: u64,
+    pub healthy: bool,
 }
 
 /// Capabilities declared by each addon driver.

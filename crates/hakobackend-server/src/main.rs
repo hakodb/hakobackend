@@ -952,6 +952,9 @@ fn build_router(state: AppState, allowed_hosts: Vec<String>, compress_cfg: bool)
         .route("/api/admin/delete-queue", get(delete_queue_list))
         .route("/api/admin/sweep", post(sweep_now_run))
         .route("/api/admin/engine/stats", get(admin_engine_stats))
+        .route("/api/admin/cluster/info", get(admin_cluster_info))
+        .route("/api/admin/cluster/health", get(admin_cluster_health))
+        .route("/api/admin/cluster/promote", post(admin_cluster_promote))
         .route("/api/admin/engine/effective-config", get(admin_effective_config))
         .route("/api/admin/engine/indexes-ready", get(admin_indexes_ready))
         .route("/api/admin/collection-stats", get(admin_collection_stats))
@@ -1259,6 +1262,25 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     };
     if cfg.coalesce_writes {
         state.coalescer.spawn_flusher(state.dbs.clone());
+    }
+    // Cluster health tick (#37): hakocluster's refresh_health is
+    // explicit-call-only — without a driver the lag guard never ejects.
+    // Tick every 30s over the hot snapshot (reload-safe), cluster
+    // drivers only; the health route also drives it on demand.
+    {
+        let tick_state = state.clone();
+        tokio::spawn(async move {
+            let mut iv = tokio::time::interval(std::time::Duration::from_secs(30));
+            loop {
+                iv.tick().await;
+                let hot = tick_state.hot().await;
+                for db in hot.dbs.values() {
+                    if db.capabilities().driver == "hakocluster" {
+                        let _ = db.cluster_refresh_health().await;
+                    }
+                }
+            }
+        });
     }
     // Managed files (issue #11): dir must exist before serving; the
     // sweeper follows reloads via the hot snapshot (no respawn needed).
@@ -2449,6 +2471,70 @@ async fn admin_engine_stats(
     };
     match dbh.engine_stats().await {
         Ok(v) => Json(serde_json::json!({ "stats": v })).into_response(),
+        Err(e) => driver_err(e),
+    }
+}
+
+/// Cluster admin (#37): topology/accounting, driven health, promote.
+/// Admin-gated (`admin_uids`), `?db=` selects the database. Non-cluster
+/// drivers answer 501 via the trait default. `epoch` is in-process
+/// ordering only — not a fencing token (see core ClusterInfo).
+async fn admin_cluster_info(
+    State(s): State<AppState>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    if !is_admin(auth.as_ref(), &s.admin_uids) {
+        return forbidden();
+    }
+    let dbh = match admin_engine_db(&s, &q).await {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    match dbh.cluster_info().await {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => driver_err(e),
+    }
+}
+
+async fn admin_cluster_health(
+    State(s): State<AppState>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    if !is_admin(auth.as_ref(), &s.admin_uids) {
+        return forbidden();
+    }
+    let dbh = match admin_engine_db(&s, &q).await {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    match dbh.cluster_health().await {
+        Ok(rows) => Json(rows).into_response(),
+        Err(e) => driver_err(e),
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ClusterPromoteBody {
+    index: usize,
+}
+
+async fn admin_cluster_promote(
+    State(s): State<AppState>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Query(q): Query<HashMap<String, String>>,
+    Json(body): Json<ClusterPromoteBody>,
+) -> impl IntoResponse {
+    if !is_admin(auth.as_ref(), &s.admin_uids) {
+        return forbidden();
+    }
+    let dbh = match admin_engine_db(&s, &q).await {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    match dbh.cluster_promote(body.index).await {
+        Ok(epoch) => Json(serde_json::json!({ "epoch": epoch })).into_response(),
         Err(e) => driver_err(e),
     }
 }
@@ -11975,6 +12061,43 @@ mod tests {
         // Missing collection param = 400 even for admin.
         let res = admin_collection_stats(State(st.clone()), Extension(admin()), Query(q.clone())).await;
         assert_eq!(res.into_response().status(), StatusCode::BAD_REQUEST);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Cluster admin endpoints (#37): admin-gated; on a non-cluster
+    /// driver the trait default answers 501 (never a silent no-op).
+    #[tokio::test]
+    async fn cluster_admin_endpoints_gate() {
+        use axum::response::IntoResponse as _;
+        let dir = std::env::temp_dir().join(format!("hakobackend_cladm_http_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pol = dir.join("policy.toml");
+        std::fs::write(&pol, "[defaults]\nread = \"public\"\nwrite = \"public\"\n").unwrap();
+        let raw: Arc<dyn Database> =
+            Arc::new(HakoDb::open(dir.join("h.ub").to_string_lossy().as_ref()).unwrap());
+        let policy_hot = Arc::new(PolicyHot::new(Some(pol.to_string_lossy().into_owned())));
+        let chain_root: Arc<AuthChain> =
+            Arc::new(open_chain(&AuthSpec::Off, None, None).expect("off chain builds"));
+        let dbs: HashMap<String, Arc<dyn Database>> =
+            HashMap::from([("default".to_string(), raw.clone())]);
+        let mut st = finish_state(raw.clone(), dbs, policy_hot, chain_root, dir.clone()).await;
+        st.admin_uids = Arc::new(vec!["local:root".into()]);
+        let admin = || Some(AuthContext { uid: "local:root".into(), extra: Default::default() });
+        let peer = || Some(AuthContext { uid: "local:peer".into(), extra: Default::default() });
+        let q: HashMap<String, String> = HashMap::new();
+        // Non-admin rejected everywhere.
+        for res in [
+            admin_cluster_info(State(st.clone()), Extension(peer()), Query(q.clone())).await.into_response().status(),
+            admin_cluster_health(State(st.clone()), Extension(peer()), Query(q.clone())).await.into_response().status(),
+            admin_cluster_promote(State(st.clone()), Extension(peer()), Query(q.clone()), Json(ClusterPromoteBody { index: 1 })).await.into_response().status(),
+        ] {
+            assert_eq!(res, StatusCode::FORBIDDEN);
+        }
+        // Admin on a non-cluster driver: loud 501, not a silent no-op.
+        assert_eq!(admin_cluster_info(State(st.clone()), Extension(admin()), Query(q.clone())).await.into_response().status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(admin_cluster_health(State(st.clone()), Extension(admin()), Query(q.clone())).await.into_response().status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(admin_cluster_promote(State(st.clone()), Extension(admin()), Query(q.clone()), Json(ClusterPromoteBody { index: 1 })).await.into_response().status(), StatusCode::NOT_IMPLEMENTED);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
