@@ -1795,6 +1795,67 @@ impl Database for HakoDb {
                 return Err(AppError::BadRequest("hako unique needs exactly one simple field".into()));
             }
             let field = spec.fields[0].clone();
+            // Backfill (#192): documents that predate the index have no
+            // shadow claims, so enforcement was blind to their values
+            // (create path accepted duplicates of pre-existing values).
+            // Scan once: historical duplicates reject creation loudly
+            // (engine unique-backfill parity); clean values get their
+            // shadows written before enforcement registers.
+            {
+                let db = self.inner.clone();
+                let c = collection.to_string();
+                let f = field.clone();
+                let scol = uniq_collection(collection);
+                tokio::task::spawn_blocking(move || -> Result<(), AppError> {
+                    let rows = db
+                        .query(hakodb::query::query::Query::new(&c))
+                        .map_err(|e| AppError::Internal(e.to_string()))?;
+                    let mut seen: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+                    for (id, doc) in rows {
+                        let doc = HakoDb::to_doc(id.clone(), doc);
+                        let Some(key) = doc.data.get(&f).and_then(uniq_key) else {
+                            continue;
+                        };
+                        let sid = uniq_sid(&f, &key);
+                        if let Some(other) = seen.get(&sid) {
+                            if *other != id {
+                                return Err(AppError::BadRequest(format!(
+                                    "unique index creation failed: duplicate value for field `{f}` (held by {other} and {id}); resolve historical duplicates first"
+                                )));
+                            }
+                            continue;
+                        }
+                        seen.insert(sid.clone(), id.clone());
+                        match db.get(&scol, &sid) {
+                            Ok(Some(existing)) => {
+                                let holder = existing
+                                    .get("holder")
+                                    .and_then(|v| match v {
+                                        hakodb::document::value::Value::String(s) => Some(s.to_string()),
+                                        _ => None,
+                                    });
+                                if holder.as_deref().is_some_and(|h| h != id.as_str()) {
+                                    return Err(AppError::BadRequest(format!(
+                                        "unique index creation failed: duplicate value for field `{f}` (held by {} and {id}); resolve historical duplicates first",
+                                        holder.unwrap_or_default()
+                                    )));
+                                }
+                            }
+                            _ => {
+                                let mut sdoc = hakodb::document::hako_doc::HakoDoc::default();
+                                sdoc.insert(
+                                    "holder",
+                                    hakodb::document::value::Value::String(id.clone().into()),
+                                );
+                                db.put(&scol, &sid, &sdoc).map_err(|e| AppError::Internal(e.to_string()))?;
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|e| AppError::Internal(e.to_string()))??;
+            }
             let db = self.inner.clone();
             let c = collection.to_string();
             let f2 = field.clone();
@@ -2756,10 +2817,22 @@ impl Database for HakoDb {
                         let holder = read(tx, db, staged, &scol, &sid)?.and_then(|d| {
                             d.data.get("holder").and_then(|v| v.as_str()).map(str::to_string)
                         });
-                        // #181: legacy '\0' sids were migrated to the
-                        // current format at open (load_unique_registry);
-                        // the claim path consults the current sid only.
-                        if holder.as_deref().is_some_and(|h| h != id) {
+                        // #181/#192: legacy '\0' sids are migrated at
+                        // open; consult one here via tx read (safe since
+                        // engine #618 first-NUL parse) so any straggler a
+                        // rolling-upgrade peer wrote still enforces, and
+                        // migrate-on-touch deletes it below.
+                        let legacy_sid = uniq_sid_legacy(&f, &k);
+                        let legacy_holder = if holder.is_none() {
+                            read(tx, db, staged, &scol, &legacy_sid)?.and_then(|d| {
+                                d.data.get("holder").and_then(|v| v.as_str()).map(str::to_string)
+                            })
+                        } else {
+                            None
+                        };
+                        if holder.as_deref().is_some_and(|h| h != id)
+                            || legacy_holder.as_deref().is_some_and(|h| h != id)
+                        {
                             return Err(AppError::AlreadyExists);
                         }
                         let mut sdata = std::collections::HashMap::new();
@@ -2767,6 +2840,10 @@ impl Database for HakoDb {
                         let sdoc = Doc { id: sid.clone(), data: sdata };
                         tx.put(&scol, &sid, Self::to_hako(&sdoc));
                         staged.insert((scol.clone(), sid), Some(sdoc));
+                        if legacy_holder.is_some() {
+                            tx.delete(&scol, &legacy_sid);
+                            staged.insert((scol.clone(), legacy_sid), None);
+                        }
                     }
                 }
                 Ok(())
@@ -3305,6 +3382,65 @@ mod tests {
         let db = HakoDb::open(dir.to_string_lossy().as_ref()).unwrap();
         let listed = db.list_indexes("items").await.unwrap();
         assert!(listed.iter().any(|i| i.sparse && i.fields == vec!["opt".to_string()]), "sparse flag survives reopen: {listed:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Backfill (#192): documents that predate the index are claimed at
+    /// creation (dup insert afterwards rejected); historical duplicates
+    /// reject the creation itself.
+    #[tokio::test]
+    async fn unique_backfill_claims_predating_docs() {
+        use hakobackend_core::{IndexKind, IndexSpec};
+        let dir = std::env::temp_dir().join(format!("hakobackend_backfill_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = HakoDb::open(dir.to_string_lossy().as_ref()).unwrap();
+        let d = |id: &str, v: &str| hakobackend_core::Doc {
+            id: id.into(),
+            data: [("code".to_string(), serde_json::json!(v))].into_iter().collect(),
+        };
+        db.set("items", "b1", d("b1", "x"), false).await.unwrap();
+        db.set("items", "b2", d("b2", "y"), false).await.unwrap();
+        let spec = IndexSpec { name: None, fields: vec!["code".into()], unique: true, sparse: true, kind: IndexKind::Simple };
+        db.create_index("items", &spec).await.unwrap();
+        // Pre-existing value claimed by backfill.
+        assert!(matches!(db.set("items", "b3", d("b3", "x"), false).await, Err(AppError::AlreadyExists)));
+        // Historical duplicates reject creation.
+        db.set("dup", "d1", d("d1", "x"), false).await.unwrap();
+        db.set("dup", "d2", d("d2", "x"), false).await.unwrap();
+        assert!(db.create_index("dup", &spec).await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Legacy consult without reopen (#192 belt): a legacy-format shadow
+    /// written after open (rolling-upgrade peer) still enforces via the
+    /// tx-read consult and migrates on touch.
+    #[tokio::test]
+    async fn legacy_shadow_consult_without_reopen() {
+        use hakobackend_core::{IndexKind, IndexSpec};
+        let dir = std::env::temp_dir().join(format!("hakobackend_legconsult_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = HakoDb::open(dir.to_string_lossy().as_ref()).unwrap();
+        let spec = IndexSpec { name: None, fields: vec!["email".into()], unique: true, sparse: false, kind: IndexKind::Simple };
+        db.create_index("users", &spec).await.unwrap();
+        let d = |id: &str, email: &str| hakobackend_core::Doc {
+            id: id.into(),
+            data: [("email".to_string(), serde_json::json!(email))].into_iter().collect(),
+        };
+        // Seed ONLY a legacy-format shadow (no reopen, no migration).
+        {
+            let inner = db.inner.clone();
+            let legacy = hakobackend_core::Doc {
+                id: "email\0s:a@x.id".into(),
+                data: [("holder".to_string(), serde_json::json!("u1"))].into_iter().collect(),
+            };
+            tokio::task::spawn_blocking(move || {
+                inner.put("users", "u1", &HakoDb::to_hako(&d("u1", "a@x.id"))).unwrap();
+                inner.put("__uniq_users", &legacy.id.clone(), &HakoDb::to_hako(&legacy)).unwrap();
+            })
+            .await
+            .unwrap();
+        }
+        assert!(matches!(db.set("users", "u2", d("u2", "a@x.id"), false).await, Err(AppError::AlreadyExists)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
