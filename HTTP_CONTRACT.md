@@ -260,6 +260,16 @@ Engine admin (#100, same gate, `?db=` supported): `GET /api/admin/engine/stats`,
 backup copies the whole root tree), `POST /api/admin/compact {collection?}`,
 `POST /api/admin/vacuum {collection}`, `POST /api/admin/flush`.
 Drivers without engine-admin support answer 501 on every one.
+Cluster admin (#37, same gate, `?db=` supported; hakocluster driver only,
+others 501): `GET /api/admin/cluster/info` →
+`{members, writer_index, epoch, read_counts[], peer_count}` (`peer_count` =
+live socket peerings — 0 means the mesh is not actually connected;
+`epoch` is an in-process promotion counter for humans, **not** a fencing
+token), `GET /api/admin/cluster/health` → `[{index, lag_versions, healthy}]`
+(drives the lag-guard recomputation before answering; the server also
+ticks it every 30s for hakocluster databases so ejection works unattended),
+`POST /api/admin/cluster/promote {index}` → `{epoch}` (serialised in the
+driver; out-of-range/tailer index = 400).
 `POST /api/admin/policy/eval` (#35, same gate) is a pure, read-only policy
 diagnostic — no driver access: body `{collection, method, uid?, claims?, doc?, data?}`
 (`doc` = `{"id": ..., ...fields}`, `data` = new-data payload for the fields gate)

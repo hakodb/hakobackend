@@ -40,7 +40,8 @@ pub struct ClusterKnobs {
     pub per_instance_intervals: Option<Vec<u64>>,
     /// Lag guard threshold in versions; `0` disables the guard.
     /// NOTE: the guard only runs when something drives
-    /// `refresh_health()` — the gateway does not tick it (#37).
+    /// `refresh_health()` — the gateway ticks it every 30s for
+    /// hakocluster databases and on every health read (#37).
     pub max_replica_lag_versions: Option<u64>,
     /// Socket dir override (default: `<first-dir>.sync` sibling).
     pub sock_dir: Option<String>,
@@ -128,6 +129,9 @@ impl ClusterKnobs {
 pub struct ClusterDb {
     cluster: hakocluster::Cluster,
     members: Vec<hakobackend_db_hako::HakoDb>,
+    /// Serialises promote (#37): the crate's promote flips writer +
+    /// epoch atomics with no lock, so racing promotes could interleave.
+    promote_lock: tokio::sync::Mutex<()>,
 }
 
 impl ClusterDb {
@@ -193,7 +197,7 @@ impl ClusterDb {
             .into_iter()
             .map(hakobackend_db_hako::HakoDb::from_db)
             .collect();
-        Ok(Self { cluster, members })
+        Ok(Self { cluster, members, promote_lock: tokio::sync::Mutex::new(()) })
     }
 
     /// Designated writer (all mutations + exact reads route here).
@@ -530,6 +534,40 @@ impl hakobackend_core::Database for ClusterDb {
     async fn engine_stats(&self) -> Result<serde_json::Value, AppError> {
         self.writer().engine_stats().await
     }
+    async fn cluster_info(&self) -> Result<hakobackend_core::ClusterInfo, AppError> {
+        Ok(hakobackend_core::ClusterInfo {
+            members: self.cluster.instance_count(),
+            writer_index: self.cluster.writer_index(),
+            epoch: self.cluster.epoch(),
+            read_counts: self.cluster.read_counts(),
+            peer_count: self.cluster.peer_count(),
+        })
+    }
+    async fn cluster_epoch(&self) -> Result<u64, AppError> {
+        Ok(self.cluster.epoch())
+    }
+    async fn cluster_promote(&self, index: usize) -> Result<u64, AppError> {
+        let _guard = self.promote_lock.lock().await;
+        self.cluster
+            .promote(index)
+            .map_err(AppError::BadRequest)
+    }
+    async fn cluster_refresh_health(&self) -> Result<(), AppError> {
+        self.cluster.refresh_health();
+        Ok(())
+    }
+    async fn cluster_health(&self) -> Result<Vec<hakobackend_core::ReplicaHealthInfo>, AppError> {
+        Ok(self
+            .cluster
+            .refresh_health()
+            .into_iter()
+            .map(|h| hakobackend_core::ReplicaHealthInfo {
+                index: h.index,
+                lag_versions: h.lag_versions,
+                healthy: h.healthy,
+            })
+            .collect())
+    }
     async fn collection_stats(&self, collection: &str) -> Result<serde_json::Value, AppError> {
         self.writer().collection_stats(collection).await
     }
@@ -781,6 +819,35 @@ mod tests {
             Err(e) => assert!(e.to_string().contains("exclusive"), "unexpected: {e}"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Cluster admin surface (#37): info snapshot, serialised promote
+    /// (epoch bumps, writer flips, out-of-range is a loud 400), driven
+    /// health rows.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cluster_admin_info_promote_health() {
+        use hakobackend_core::Database as _;
+        let a = tmp("adm-a");
+        let b = tmp("adm-b");
+        let db = ClusterDb::open(&format!("{a},{b}")).unwrap();
+        let info = db.cluster_info().await.unwrap();
+        assert_eq!(info.members, 2);
+        assert_eq!(info.writer_index, 0);
+        let e0 = info.epoch;
+        assert_eq!(info.read_counts.len(), 2);
+        let e1 = db.cluster_promote(1).await.unwrap();
+        assert_eq!(e1, e0 + 1);
+        assert_eq!(db.cluster_epoch().await.unwrap(), e1);
+        assert_eq!(db.cluster_info().await.unwrap().writer_index, 1);
+        assert!(matches!(db.cluster_promote(9).await, Err(AppError::BadRequest(_))));
+        let health = db.cluster_health().await.unwrap();
+        assert_eq!(health.len(), 2);
+        assert!(health.iter().any(|h| h.index == 1 && h.healthy));
+        db.cluster_refresh_health().await.unwrap();
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
+        let _ = std::fs::remove_dir_all(format!("{a}.sync"));
     }
 
     /// Relocate delegates to the writer (#38); lazy load/unload stay refused.
