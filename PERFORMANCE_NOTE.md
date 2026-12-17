@@ -1,5 +1,9 @@
 # Performance note (release, Linux localhost, keep-alive clients)
 
+> Historical measurements retained for methodology and comparison. The driver
+> set shown here (including rethinkdb) is not the current support matrix;
+> consult `DRIVER_CONTRACT.md` for supported drivers and capabilities.
+
 Method: release binary on AlmaLinux 8, python http.client threads,
 `--limit-*` raised (limiters proven separately), median of runs.
 Debug/Windows numbers are NOT representative — see §5.

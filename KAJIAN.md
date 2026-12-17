@@ -1,5 +1,9 @@
 # Design Notes: Universal Backend (Rust + Axum) — successor to the legacy backend
 
+> Historical design notes retained for rationale and migration history. For
+> current behavior, use `HTTP_CONTRACT.md`, `AUTH_CONTRACT.md`, and
+> `DRIVER_CONTRACT.md`; this document is not a versioned support matrix.
+
 > Legacy backend status: ~90% mature, in production at `https://api.example.com/api`.
 > Problem: rigid security (`userrules.ts` + mandatory Firebase Auth) → hard for general developers to reuse.
 > This project's position: `hakodb` org candidate (`hakobackend`) — HakoDB as the default driver,
@@ -29,7 +33,7 @@
 4. **Bearer-only, `cors({origin:'*'})`, no refresh rotation, no HttpOnly cookies,
    no CSRF.** Fixed below.
 
-## 3. HakoDB (`../hakodb` v0.8.23) — the natural default driver
+## 3. HakoDB (`../hakodb`, embedded engine) — the natural default driver
 
 - **One language, one process:** `crate-type = [cdylib, rlib]` → usable directly
   as a Rust dependency (`Hako::open`, no FFI). No database server to operate.
