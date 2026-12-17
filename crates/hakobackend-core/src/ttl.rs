@@ -477,7 +477,20 @@ impl<D: Database + Send + Sync> Database for TtlDb<D> {
         self.inner.hql_classify(script).await
     }
     async fn hql_execute(&self, script: &str, params: serde_json::Value) -> Result<Vec<serde_json::Value>, AppError> {
-        self.inner.hql_execute(script, params).await
+        // Same expiry convention as list/get: a positive-int `__ttl_at`
+        // in the past hides the row; malformed stamps stay immortal.
+        let now = now_micros();
+        Ok(self
+            .inner
+            .hql_execute(script, params)
+            .await?
+            .into_iter()
+            .filter(|row| {
+                row.get(crate::ttl::TTL_FIELD)
+                    .and_then(|v| v.as_i64())
+                    .is_none_or(|ts| ts <= 0 || ts > now)
+            })
+            .collect())
     }
     async fn collection_stats(&self, collection: &str) -> Result<serde_json::Value, AppError> {
         self.inner.collection_stats(collection).await

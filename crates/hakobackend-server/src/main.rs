@@ -6509,10 +6509,13 @@ struct HqlBody {
 async fn hql_handler(
     State(s): State<AppState>,
     Extension(auth): Extension<Option<AuthContext>>,
+    headers: axum::http::HeaderMap,
     Query(q): Query<HashMap<String, String>>,
     Json(body): Json<HqlBody>,
 ) -> impl IntoResponse {
     use hakobackend_core::HqlStmtKind;
+    let audit_uid = auth.as_ref().map(|a| a.uid.clone()).unwrap_or_else(|| "anon".to_string());
+    let caller_ip = audit_ip(&headers, s.limits.trust_proxy);
     if body.script.chars().count() > 65_536 {
         return err(StatusCode::BAD_REQUEST, "hql script too large");
     }
@@ -6555,6 +6558,7 @@ async fn hql_handler(
                     if !hot.policy.allow(auth.as_ref(), &pol, Method::List, None)
                         || hot.policy.rule_is_fields(&pol, Method::List)
                     {
+                        audit::hql_exec(&audit_uid, &caller_ip, stmts.len(), 0, false);
                         return forbidden();
                     }
                     if !read_colls.contains(&info.collection) {
@@ -6571,6 +6575,7 @@ async fn hql_handler(
                 if !hot.policy.allow(auth.as_ref(), &pol, Method::Create, None)
                     || hot.policy.rule_is_fields(&pol, Method::Create)
                 {
+                    audit::hql_exec(&audit_uid, &caller_ip, stmts.len(), 0, false);
                     return forbidden();
                 }
             }
@@ -6578,6 +6583,7 @@ async fn hql_handler(
                 if !hot.policy.allow(auth.as_ref(), &pol, Method::Update, None)
                     || hot.policy.rule_is_fields(&pol, Method::Update)
                 {
+                    audit::hql_exec(&audit_uid, &caller_ip, stmts.len(), 0, false);
                     return forbidden();
                 }
             }
@@ -6585,6 +6591,7 @@ async fn hql_handler(
                 if !hot.policy.allow(auth.as_ref(), &pol, Method::Delete, None)
                     || hot.policy.rule_is_fields(&pol, Method::Delete)
                 {
+                    audit::hql_exec(&audit_uid, &caller_ip, stmts.len(), 0, false);
                     return forbidden();
                 }
             }
@@ -6611,8 +6618,15 @@ async fn hql_handler(
     };
     let rows = match dbh.hql_execute(&body.script, body.params.unwrap_or(serde_json::Value::Null)).await {
         Ok(r) => r,
-        Err(e) => return driver_err(e),
+        Err(e) => {
+            audit::hql_exec(&audit_uid, &caller_ip, stmts.len(), 0, false);
+            return driver_err(e);
+        }
     };
+    if rows.len() > 10_000 {
+        audit::hql_exec(&audit_uid, &caller_ip, stmts.len(), rows.len(), false);
+        return err(StatusCode::BAD_REQUEST, "hql result too large; narrow the query");
+    }
     let visible: Vec<serde_json::Value> = match &filter_coll {
         None => rows,
         Some(coll) => {
@@ -6635,6 +6649,7 @@ async fn hql_handler(
                 .collect()
         }
     };
+    audit::hql_exec(&audit_uid, &caller_ip, stmts.len(), visible.len(), true);
     Json(visible).into_response()
 }
 
@@ -12354,6 +12369,7 @@ mod tests {
                 hql_handler(
                     State(st2),
                     Extension(anon()),
+                    axum::http::HeaderMap::new(),
                     Query(q2),
                     Json(HqlBody { script: script.to_string(), params: None }),
                 )
