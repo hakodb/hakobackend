@@ -17,8 +17,8 @@
 //! interval (documented lag SLA, same as the cluster).
 
 use hakobackend_core::{
-    AppError, Capabilities, Change, Doc, HybridDoc, IndexInfo, IndexSpec, QueryOptions, TxOp, TxOut,
-    VectorIndexSpec, VectorMetric, ScoredDoc,
+    AppError, Capabilities, Change, Doc, HqlStmtInfo, HybridDoc, IndexInfo, IndexSpec, QueryOptions,
+    TxOp, TxOut, VectorIndexSpec, VectorMetric, ScoredDoc,
 };
 
 /// Cluster-level knobs (#32): the `[cluster]` config table scalars,
@@ -533,6 +533,12 @@ impl hakobackend_core::Database for ClusterDb {
     }
     async fn engine_stats(&self) -> Result<serde_json::Value, AppError> {
         self.writer().engine_stats().await
+    }
+    async fn hql_classify(&self, script: &str) -> Result<Vec<HqlStmtInfo>, AppError> {
+        self.writer().hql_classify(script).await
+    }
+    async fn hql_execute(&self, script: &str, params: serde_json::Value) -> Result<Vec<serde_json::Value>, AppError> {
+        self.writer().hql_execute(script, params).await
     }
     async fn cluster_info(&self) -> Result<hakobackend_core::ClusterInfo, AppError> {
         Ok(hakobackend_core::ClusterInfo {

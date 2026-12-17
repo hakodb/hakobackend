@@ -423,29 +423,6 @@ impl HakoDb {
         self.unique_sparse.lock().unwrap().get(collection).cloned().unwrap_or_default()
     }
 
-    /// Engine 0.25.6 quirk (filed upstream): `matching_ids_from_index`
-    /// answers Eq/In shapes from secondary-index postings only — with no
-    /// index on the field the union is empty and `patch_where`/
-    /// `delete_where` silently affect 0 docs instead of scan-falling-back.
-    /// True only when every Eq/In filter field has a secondary index
-    /// (or there are none), i.e. when the native lane is safe to take.
-    fn eq_in_fields_indexed(&self, collection: &str, filters: &[hakobackend_core::Filter]) -> bool {
-        use hakobackend_core::FilterOp::{Eq, In};
-        if !filters.iter().any(|f| matches!(f.op, Eq | In)) {
-            return true;
-        }
-        let list = self.inner.list_indexes(Some(collection));
-        let indexed: std::collections::HashSet<&str> = list
-            .simple
-            .values()
-            .chain(list.secondary.values())
-            .flat_map(|v| v.iter().map(|s| s.as_str()))
-            .collect();
-        filters
-            .iter()
-            .filter(|f| matches!(f.op, Eq | In))
-            .all(|f| indexed.contains(f.field.as_str()))
-    }
 
     /// TraverseSpec for the graph-analytics endpoints: hops capped by
     /// `max_depth` at the engine, no predicates/projections (same level
@@ -1716,9 +1693,6 @@ impl Database for HakoDb {
         filters: &[hakobackend_core::Filter],
         patch: &serde_json::Value,
     ) -> Result<u64, AppError> {
-        if !self.eq_in_fields_indexed(collection, filters) {
-            return hakobackend_core::conformance::patch_where_reduce(self, collection, filters, patch).await;
-        }
         let obj = patch
             .as_object()
             .ok_or_else(|| AppError::BadRequest("patch must be a JSON object".into()))?;
@@ -1744,9 +1718,6 @@ impl Database for HakoDb {
         collection: &str,
         filters: &[hakobackend_core::Filter],
     ) -> Result<u64, AppError> {
-        if !self.eq_in_fields_indexed(collection, filters) {
-            return hakobackend_core::conformance::delete_where_reduce(self, collection, filters).await;
-        }
         let mut query = hakodb::query::query::Query::new(collection);
         for f in filters {
             let hf = map_filter(f)?;
@@ -1783,6 +1754,109 @@ impl Database for HakoDb {
                 Ok(rx)
             }
         }
+    }
+
+    async fn hql_classify(&self, script: &str) -> Result<Vec<hakobackend_core::HqlStmtInfo>, AppError> {
+        use hakobackend_core::{HqlStmtInfo, HqlStmtKind};
+        use hakodb::hql::Stmt;
+        let stmts = hakodb::hql::parse(script).map_err(|e| match e {
+            hakodb::hql::HqlError::Runtime { message, .. } => {
+                eprintln!("[ub] hql classify runtime error: {message}");
+                AppError::Internal("hql runtime error".into())
+            }
+            other => AppError::BadRequest(other.to_string()),
+        })?;
+        fn joined(p: &hakodb::hql::CollectionPath) -> String {
+            p.segments.join("/")
+        }
+        fn anchor_coll(p: &hakodb::hql::CollectionPath) -> String {
+            if !p.quoted && p.segments.len() >= 2 {
+                p.segments[..p.segments.len() - 1].join("/")
+            } else {
+                joined(p)
+            }
+        }
+        let mut out: Vec<HqlStmtInfo> = Vec::new();
+        let mut push = |kind: HqlStmtKind, collection: String, out: &mut Vec<HqlStmtInfo>| {
+            out.push(HqlStmtInfo { kind, collection });
+        };
+        for s in &stmts {
+            match s {
+                Stmt::Select(sel) => {
+                    let point = !sel.collection.quoted && sel.collection.segments.len() == 2;
+                    push(
+                        if point { HqlStmtKind::PointRead } else { HqlStmtKind::Select },
+                        if point { sel.collection.segments[0].clone() } else { joined(&sel.collection) },
+                        &mut out,
+                    );
+                }
+                Stmt::Insert(ins) => push(HqlStmtKind::Insert, joined(&ins.collection), &mut out),
+                Stmt::Update(u) => push(HqlStmtKind::Update, joined(&u.collection), &mut out),
+                Stmt::Delete(d) => push(HqlStmtKind::Delete, joined(&d.collection), &mut out),
+                Stmt::Traverse(tr) => {
+                    push(HqlStmtKind::Traverse, anchor_coll(&tr.anchor), &mut out);
+                    if let Some(via) = &tr.via {
+                        push(HqlStmtKind::Traverse, via.clone(), &mut out);
+                    }
+                }
+                Stmt::Match(m) => {
+                    push(HqlStmtKind::Match, anchor_coll(&m.anchor), &mut out);
+                    if let Some(via) = &m.via {
+                        push(HqlStmtKind::Match, via.clone(), &mut out);
+                    }
+                }
+                Stmt::Near(n) => push(HqlStmtKind::Near, n.collection.clone(), &mut out),
+                Stmt::Hybrid(h) => push(HqlStmtKind::Hybrid, h.collection.clone(), &mut out),
+                Stmt::Begin => push(HqlStmtKind::Begin, String::new(), &mut out),
+                Stmt::Commit => push(HqlStmtKind::Commit, String::new(), &mut out),
+                Stmt::Rollback => push(HqlStmtKind::Rollback, String::new(), &mut out),
+            }
+        }
+        Ok(out)
+    }
+
+    async fn hql_execute(&self, script: &str, params: serde_json::Value) -> Result<Vec<serde_json::Value>, AppError> {
+        let mut p = hakodb::hql::HqlParams::new();
+        match &params {
+            serde_json::Value::Null => {}
+            serde_json::Value::Object(map) => {
+                for (k, v) in map {
+                    p = p.with(k, json_to_value(v));
+                }
+            }
+            serde_json::Value::Array(items) => {
+                p = hakodb::hql::HqlParams::positional(items.iter().map(json_to_value).collect());
+            }
+            _ => return Err(AppError::BadRequest("hql params must be an object or array".into())),
+        }
+        let script = script.to_string();
+        let db = self.inner.clone();
+        tokio::task::spawn_blocking(move || {
+            db.hql(&script, &p)
+                .map(|rows| {
+                    rows.iter()
+                        .map(|r| {
+                            let mut o = serde_json::Map::new();
+                            if !r.id.is_empty() {
+                                o.insert("id".to_string(), serde_json::json!(r.id));
+                            }
+                            for (k, v) in &r.fields {
+                                o.insert(k.clone(), v.to_json());
+                            }
+                            serde_json::Value::Object(o)
+                        })
+                        .collect()
+                })
+                .map_err(|e| match e {
+                    hakodb::hql::HqlError::Runtime { message, .. } => {
+                        eprintln!("[ub] hql runtime error: {message}");
+                        AppError::Internal("hql runtime error".into())
+                    }
+                    other => AppError::BadRequest(other.to_string()),
+                })
+        })
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?
     }
 
     async fn create_index(&self, collection: &str, spec: &hakobackend_core::IndexSpec) -> Result<hakobackend_core::IndexInfo, AppError> {
@@ -3382,6 +3456,50 @@ mod tests {
         let db = HakoDb::open(dir.to_string_lossy().as_ref()).unwrap();
         let listed = db.list_indexes("items").await.unwrap();
         assert!(listed.iter().any(|i| i.sparse && i.fields == vec!["opt".to_string()]), "sparse flag survives reopen: {listed:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// HQL classify + execute (#203): AST kinds/collections, point read,
+    /// mutations, and a BEGIN..ROLLBACK session that must not commit.
+    #[tokio::test]
+    async fn hql_classify_and_execute() {
+        use hakobackend_core::{Database as _, HqlStmtKind};
+        let dir = std::env::temp_dir().join(format!("hakobackend_hql_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = HakoDb::open(dir.to_string_lossy().as_ref()).unwrap();
+        let infos = db
+            .hql_classify("SELECT name FROM users; INSERT INTO users ID 'u2' VALUES {name: 'Bob'}; BEGIN; DELETE FROM users WHERE name = 'Bob'; ROLLBACK;")
+            .await
+            .unwrap();
+        let kinds: Vec<(HqlStmtKind, &str)> = infos.iter().map(|i| (i.kind, i.collection.as_str())).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (HqlStmtKind::Select, "users"),
+                (HqlStmtKind::Insert, "users"),
+                (HqlStmtKind::Begin, ""),
+                (HqlStmtKind::Delete, "users"),
+                (HqlStmtKind::Rollback, ""),
+            ]
+        );
+        let pt = db.hql_classify("SELECT name FROM users/u1").await.unwrap();
+        assert_eq!(pt[0].kind, HqlStmtKind::PointRead);
+        assert_eq!(pt[0].collection, "users");
+        let rows = db
+            .hql_execute("INSERT INTO users ID 'u1' VALUES {name: 'Alice', age: 30}", serde_json::Value::Null)
+            .await
+            .unwrap();
+        assert_eq!(rows[0]["name"], "Alice");
+        let rows = db
+            .hql_execute("SELECT name FROM users WHERE age >= $min", serde_json::json!({"min": 18}))
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        // Transaction rollback discards the buffered insert.
+        db.hql_execute("BEGIN; INSERT INTO users ID 'u9' VALUES {name: 'Ghost'}; ROLLBACK;", serde_json::Value::Null)
+            .await
+            .unwrap();
+        assert!(db.get("users", "u9").await.unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

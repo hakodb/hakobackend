@@ -929,6 +929,7 @@ fn build_router(state: AppState, allowed_hosts: Vec<String>, compress_cfg: bool)
         .route("/api/vector-search/{*path}", post(vector_search))
         .route("/api/vector-search-batch/{*path}", post(vector_search_batch))
         .route("/api/explain/{*path}", post(explain_handler))
+        .route("/api/hql", post(hql_handler))
         // Hybrid retrieval (#193): FTS + KNN fused with RRF; native-only.
         .route("/api/hybrid-search/{*path}", post(hybrid_search))
         // Server-side text embedding (#130): embed-srv-backed variants.
@@ -6490,6 +6491,151 @@ async fn vector_search_batch(
 struct ExplainBody {
     #[serde(default)]
     options: QueryOptions,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct HqlBody {
+    script: String,
+    #[serde(default)]
+    params: Option<serde_json::Value>,
+}
+
+/// HQL execution (#203): classify every statement with the engine parser,
+/// policy-gate reads/mutations by slot, then execute as one engine call.
+/// Read rows are post-filtered by the Get slot exactly like list reads.
+/// Field-scoped mutation rules are refused (403) — field stripping is a
+/// REST-handler concern, so use REST for field-controlled writes.
+/// `?db=` selects the database like every other route.
+async fn hql_handler(
+    State(s): State<AppState>,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Query(q): Query<HashMap<String, String>>,
+    Json(body): Json<HqlBody>,
+) -> impl IntoResponse {
+    use hakobackend_core::HqlStmtKind;
+    if body.script.chars().count() > 65_536 {
+        return err(StatusCode::BAD_REQUEST, "hql script too large");
+    }
+    let dbname = match resolve_db_name(&q) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let hot = s.hot().await;
+    let dbh = match hot.db_for(&dbname) {
+        Ok(h) => h,
+        Err(r) => return r,
+    };
+    let stmts = match dbh.hql_classify(&body.script).await {
+        Ok(v) => v,
+        Err(e) => return driver_err(e),
+    };
+    if stmts.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "empty hql script");
+    }
+    if stmts.len() > 100 {
+        return err(StatusCode::BAD_REQUEST, "hql script has too many statements");
+    }
+    let mut read_colls: Vec<String> = Vec::new();
+    let mut distinct: Vec<String> = Vec::new();
+    for info in &stmts {
+        if !info.collection.is_empty() {
+            if let Some(r) = denied_internal(&info.collection) {
+                return r;
+            }
+            if !distinct.contains(&info.collection) {
+                distinct.push(info.collection.clone());
+            }
+        }
+        let pol = dotted(&dbname, &info.collection);
+        match info.kind {
+            HqlStmtKind::Select | HqlStmtKind::Traverse | HqlStmtKind::Match | HqlStmtKind::Near | HqlStmtKind::Hybrid => {
+                if !info.collection.is_empty() {
+                    // Traverse/Match also touch their `via` edge collection
+                    // (classified as a second read info for the same kind).
+                    if !hot.policy.allow(auth.as_ref(), &pol, Method::List, None)
+                        || hot.policy.rule_is_fields(&pol, Method::List)
+                    {
+                        return forbidden();
+                    }
+                    if !read_colls.contains(&info.collection) {
+                        read_colls.push(info.collection.clone());
+                    }
+                }
+            }
+            HqlStmtKind::PointRead => {
+                if !read_colls.contains(&info.collection) {
+                    read_colls.push(info.collection.clone());
+                }
+            }
+            HqlStmtKind::Insert => {
+                if !hot.policy.allow(auth.as_ref(), &pol, Method::Create, None)
+                    || hot.policy.rule_is_fields(&pol, Method::Create)
+                {
+                    return forbidden();
+                }
+            }
+            HqlStmtKind::Update => {
+                if !hot.policy.allow(auth.as_ref(), &pol, Method::Update, None)
+                    || hot.policy.rule_is_fields(&pol, Method::Update)
+                {
+                    return forbidden();
+                }
+            }
+            HqlStmtKind::Delete => {
+                if !hot.policy.allow(auth.as_ref(), &pol, Method::Delete, None)
+                    || hot.policy.rule_is_fields(&pol, Method::Delete)
+                {
+                    return forbidden();
+                }
+            }
+            HqlStmtKind::Begin | HqlStmtKind::Commit | HqlStmtKind::Rollback => {}
+        }
+    }
+    // Per-row Get filtering needs one read collection to filter against.
+    // Multi-collection read scripts require unrestricted Get on every read
+    // collection; otherwise refuse before anything executes.
+    let filter_coll: Option<String> = if read_colls.is_empty() {
+        None
+    } else if distinct.len() == 1 {
+        Some(read_colls[0].clone())
+    } else {
+        for c in &read_colls {
+            if !get_allows_all(&hot.policy, &auth, &dotted(&dbname, c)) {
+                return err(
+                    StatusCode::FORBIDDEN,
+                    "multi-collection HQL scripts require unrestricted Get rules on read collections",
+                );
+            }
+        }
+        None
+    };
+    let rows = match dbh.hql_execute(&body.script, body.params.unwrap_or(serde_json::Value::Null)).await {
+        Ok(r) => r,
+        Err(e) => return driver_err(e),
+    };
+    let visible: Vec<serde_json::Value> = match &filter_coll {
+        None => rows,
+        Some(coll) => {
+            let pol = dotted(&dbname, coll);
+            rows.into_iter()
+                .filter(|row| {
+                    let id = row.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let data: std::collections::HashMap<String, serde_json::Value> = row
+                        .as_object()
+                        .map(|o| {
+                            o.iter()
+                                .filter(|(k, _)| k.as_str() != "id")
+                                .map(|(k, v)| (k.clone(), v.clone()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let doc = Doc { id, data };
+                    hot.policy.allow(auth.as_ref(), &pol, Method::Get, Some(&doc))
+                })
+                .collect()
+        }
+    };
+    Json(visible).into_response()
 }
 
 /// Query plan introspection (#106): driver explain report as JSON.
@@ -12174,6 +12320,59 @@ mod tests {
         q.insert("limit".into(), "abc".into());
         let res = admin_audit_read(State(st.clone()), Extension(admin()), Query(q)).await;
         assert_eq!(res.into_response().status(), StatusCode::BAD_REQUEST);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// HQL endpoint (#203): classify-gated execution on the hako driver.
+    #[tokio::test]
+    async fn hql_handler_gates_and_executes() {
+        use axum::body::to_bytes;
+        use axum::response::IntoResponse as _;
+        let dir = std::env::temp_dir().join(format!("hakobackend_hqlgw_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pol = dir.join("policy.toml");
+        std::fs::write(
+            &pol,
+            "[defaults]\nread = \"public\"\nwrite = \"public\"\n\n[collections.secret]\nread = \"deny\"\nwrite = \"deny\"\n",
+        )
+        .unwrap();
+        let raw: Arc<dyn Database> =
+            Arc::new(HakoDb::open(dir.join("h.ub").to_string_lossy().as_ref()).unwrap());
+        let policy_hot = Arc::new(PolicyHot::new(Some(pol.to_string_lossy().into_owned())));
+        let chain_root: Arc<AuthChain> =
+            Arc::new(open_chain(&AuthSpec::Off, None, None).expect("off chain builds"));
+        let dbs: HashMap<String, Arc<dyn Database>> =
+            HashMap::from([("default".to_string(), raw.clone())]);
+        let st = finish_state(raw.clone(), dbs, policy_hot, chain_root, dir.clone()).await;
+        let anon = || None;
+        let q: HashMap<String, String> = HashMap::new();
+        let call = |script: &'static str| {
+            let st2 = st.clone();
+            let q2 = q.clone();
+            async move {
+                hql_handler(
+                    State(st2),
+                    Extension(anon()),
+                    Query(q2),
+                    Json(HqlBody { script: script.to_string(), params: None }),
+                )
+                .await
+                .into_response()
+            }
+        };
+        // INSERT + SELECT on a public collection work anonymously.
+        let res = call("INSERT INTO users ID 'u1' VALUES {name: 'Alice', age: 30}").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let res = call("SELECT name FROM users WHERE age >= 18").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("Alice"));
+        // Denied collection: read and write both 403 before execution.
+        assert_eq!(call("SELECT * FROM secret").await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(call("INSERT INTO secret ID 's1' VALUES {v: 1}").await.status(), StatusCode::FORBIDDEN);
+        // Parse errors are 400.
+        assert_eq!(call("SELECT FROM WHERE").await.status(), StatusCode::BAD_REQUEST);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

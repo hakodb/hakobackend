@@ -46,6 +46,7 @@ path = "postgres://user:pass@host/db"
 | `subscribe` | return a receiver; where the engine has no push, return an empty channel and set `watch=false` so core polls |
 | `run_transaction` | **atomic**: all ops apply or none do; reads inside observe the batch's own writes; `Put.must_exist` on a missing doc aborts with `NotFound` |
 | unique index creation | Existing documents are backfilled before enforcement starts; historical duplicates reject creation loudly instead of leaving their values unclaimed |
+| `hql_classify` / `hql_execute` | Optional HQL surface: classify every statement first so HTTP can policy-gate reads and mutations before execution. Default is a clear unsupported response (501 at HTTP); hako/cluster drivers override natively. Parse/plan failures map to 400; runtime failures must not leak engine internals |
 | `cluster_info` / `cluster_epoch` / `cluster_promote` / `cluster_refresh_health` / `cluster_health` | Optional cluster-admin surface. The trait default is a clear unsupported response (501 at HTTP); cluster drivers override it. Promote is serialized by the driver, and `epoch` is in-process ordering only, never a fencing token |
 
 ## 4. Mandatory conformance
