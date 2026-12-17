@@ -85,6 +85,7 @@ Schema semantics (#156, hako/cluster only): declarations constrain only named to
 | `POST /api/vector-search-text/{collection} {field, text, k?, metric?, filters?, max_distance?}` | List | embed + `vector_search[_filtered]` (#130) | 200 `[{id, score, doc}]` / 400 (not configured) / 502 (embed service) |
 | `POST /api/hybrid-search-text/{collection} {text_field, text, vec_field, k?, rrf_k?, filters?}` | List | embed + `hybrid_search[_filtered]` (#130) | 200 `[{id, score, doc}]` / 400 (not configured) / 502 (embed service) |
 | `POST /api/explain/{collection} {options}` | List | `engine_explain` (driver plan report JSON) | 200 / 400 / 501 (no native explain) |
+| `POST /api/hql {script, params?}` | per-statement (see §5 HQL) | `hql_classify` + `hql_execute` (hako/cluster native; others 501) | 200 `[rows]` / 400 (parse/plan/caps) / 403 (gate) / 501 |
 | `POST /api/traverse-index {collection}` | Update | `create_traverse_index` | 200 `{success, index}` / 400 |
 | `POST /api/traverse-search/{collection} {start_id, direction?, edge?, max_depth?, k?, via?, weight?}` | List | `traverse_search` | 200 `[{collection, id, depth, cost, doc}]` / 400 |
 | `POST /api/edge-index {collection}` | Update | `create_edge_index` | 200 `{success, index}` / 400 |
@@ -246,6 +247,26 @@ present-nulls only — on every driver. Reference semantics:
 `hakobackend_core::conformance::{doc_matches, sort_and_limit, matches_cursor}` —
 native drivers translate, the rest emulate with the same helpers
 (identical results).
+
+**HQL (`POST /api/hql {script, params?}`):** the engine command language
+(SELECT with point reads, expressions, TRAVERSE/MATCH/NEAR/HYBRID,
+INSERT/UPDATE/DELETE, BEGIN/COMMIT/ROLLBACK) executed in-process by the
+hako/cluster drivers; other drivers answer 501. `params` is a JSON object
+for named `$name` bindings or an array for positional `$1, $2, ...`. The
+script is classified with the engine parser before anything runs: read
+commands take the List gate (point reads are Get-filtered per row like list
+reads), INSERT/UPDATE/DELETE take their write gates, and field-scoped write
+rules are refused (use REST for field-controlled writes). Multi-collection
+read scripts require unrestricted Get rules on every read collection.
+Scripts are capped (64 KiB, 100 statements; loud 400 past either). Rows are
+`[{id, ...fields}]`; absent projected fields are omitted, never null-filled.
+Parse/plan failures are 400; runtime failures are scrubbed 500s. A
+transaction (`BEGIN` ... `COMMIT`/`ROLLBACK`) runs as one session inside the
+single request — there is no cross-request HQL session on HTTP.
+
+**Collection listing** reports leaf collection names: a nested collection
+appears by its full path (e.g. `posts/<id>/revisions`), and a collection
+whose documents are still pending in memory is listed too.
 
 ## 6. Auth & admin
 

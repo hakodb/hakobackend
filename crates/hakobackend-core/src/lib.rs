@@ -887,6 +887,20 @@ pub trait Database: Send + Sync {
     async fn cluster_health(&self) -> Result<Vec<ReplicaHealthInfo>, AppError> {
         Err(AppError::Unsupported("cluster admin".into()))
     }
+    // --- HQL surface (#203): classify-then-execute so the HTTP layer can
+    // policy-gate every statement before anything runs. Defaults reject
+    // clearly (501); the hako driver overrides natively. ---
+    async fn hql_classify(&self, script: &str) -> Result<Vec<HqlStmtInfo>, AppError> {
+        let _ = script;
+        Err(AppError::Unsupported("hql".into()))
+    }
+    /// Execute a (possibly multi-statement) HQL script. `params` is a JSON
+    /// object (named `$name`) or array (positional `$1`, `$2`, ...).
+    /// Rows are `{id, ...fields}` objects.
+    async fn hql_execute(&self, script: &str, params: serde_json::Value) -> Result<Vec<serde_json::Value>, AppError> {
+        let _ = (script, params);
+        Err(AppError::Unsupported("hql".into()))
+    }
     /// Per-collection size/accounting snapshot (hako `collection_stats`).
     async fn collection_stats(&self, collection: &str) -> Result<serde_json::Value, AppError> {
         let _ = collection;
@@ -1400,6 +1414,12 @@ impl<D: Database + Send + Sync> Database for Arc<D> {
     async fn cluster_health(&self) -> Result<Vec<ReplicaHealthInfo>, AppError> {
         self.as_ref().cluster_health().await
     }
+    async fn hql_classify(&self, script: &str) -> Result<Vec<HqlStmtInfo>, AppError> {
+        self.as_ref().hql_classify(script).await
+    }
+    async fn hql_execute(&self, script: &str, params: serde_json::Value) -> Result<Vec<serde_json::Value>, AppError> {
+        self.as_ref().hql_execute(script, params).await
+    }
     async fn collection_stats(&self, collection: &str) -> Result<serde_json::Value, AppError> {
         self.as_ref().collection_stats(collection).await
     }
@@ -1683,6 +1703,33 @@ pub struct ClusterInfo {
     pub read_counts: Vec<u64>,
     /// Live socket peerings (0 = not meshed).
     pub peer_count: usize,
+}
+
+/// Statement classification for the HQL gateway (#203): the kind of one
+/// parsed HQL statement plus the (logical) collection it targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HqlStmtKind {
+    Select,
+    /// `FROM collection/id` — a single-document read.
+    PointRead,
+    Insert,
+    Update,
+    Delete,
+    Traverse,
+    Match,
+    Near,
+    Hybrid,
+    Begin,
+    Commit,
+    Rollback,
+}
+
+#[derive(Debug, Clone)]
+pub struct HqlStmtInfo {
+    pub kind: HqlStmtKind,
+    /// Logical collection name (joined path segments; empty for
+    /// transaction markers).
+    pub collection: String,
 }
 
 /// One replica's health row (#37): lag in write-micros vs the writer.
