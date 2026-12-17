@@ -579,8 +579,12 @@ today's behavior exactly.
   `app2 = { data = "...", policy_file = "./app2.toml" }` — that file's
   collections resolve under the `app2.` namespace (own file wins
   collisions with global dotted sections, loudly logged) and its
-  `[defaults]` govern that namespace; identity/performance settings
-  stay global-file-only. That file may also carry the HQL execute
+  `[defaults]` govern that namespace. A per-db file carries **only**
+  `[collections.*]`, `[defaults]` and `[hql]`; the global-only sections
+  (`[identity]`, `[performance]`, `[db_defaults]`, `[db_hql]`) are
+  **refused loudly** there (#219) instead of being dropped in silence —
+  an empty section counts too (presence, not value). That file may also
+  carry the HQL execute
   permission for its own database (`[hql] execute = ...`, #220); the
   global file's `[hql]` stays the floor for every database, and the
   global file may declare per-db rules as `[db_hql."app2"]` — two

@@ -535,6 +535,12 @@ struct LimitLayers {
     trust_proxy: bool,
 }
 
+/// Sections that only the **global** policy file may declare (#219).
+/// A per-db file carries `[collections.*]`, `[defaults]` and — since
+/// #220 — `[hql]`; anything else belongs to the global file and is
+/// refused loudly there instead of being dropped in silence.
+const GLOBAL_ONLY_SECTIONS: &[&str] = &["identity", "performance", "db_defaults", "db_hql"];
+
 /// Self-reloading policy when the file changes (checks mtime each request — 1 stat call).
 struct PolicyHot {
     /// File specs for the per-request mtime watch: `(db prefix, path)`;
@@ -594,14 +600,28 @@ impl PolicyHot {
     /// loudly), per-db `[defaults]` ride `db_defaults`. With per-db
     /// files but no global file the base is deny-defaults — never the
     /// dev-open public policy.
+    ///
+    /// A per-db file may carry only the per-db sections (`[collections.*]`,
+    /// `[defaults]`, `[hql]` — #220). A global-only section in a per-db
+    /// file refuses the load loudly (#219): dropping it in silence would
+    /// lose the operator's intent (and, for a permission, fail open).
     fn load_merged(specs: &[(Option<String>, String)]) -> Result<PolicyFile, String> {
         let mut base: Option<PolicyFile> = None;
         let mut per_db: Vec<(String, PolicyFile)> = Vec::new();
         for (prefix, path) in specs {
-            let f = PolicyFile::load(path)?;
             match prefix {
-                None => base = Some(f),
-                Some(db) => per_db.push((db.clone(), f)),
+                None => base = Some(PolicyFile::load(path)?),
+                Some(db) => {
+                    let (f, sections) = PolicyFile::load_with_sections(path)?;
+                    for s in GLOBAL_ONLY_SECTIONS {
+                        if sections.iter().any(|x| x == s) {
+                            return Err(format!(
+                                "policy file {path}: [{s}] is global-only — move it to the global policy file (per-db files carry [collections.*], [defaults] and [hql] only)"
+                            ));
+                        }
+                    }
+                    per_db.push((db.clone(), f));
+                }
             }
         }
         let mut base = base.unwrap_or_default();
@@ -11129,6 +11149,70 @@ mod tests {
         st.hql_enabled.store(false, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(call(Some("app1")).await.status(), StatusCode::NOT_FOUND);
         assert_eq!(call(None).await.status(), StatusCode::NOT_FOUND);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A per-db policy file may carry only the per-db sections (#219):
+    /// a global-only section is refused loudly at load instead of being
+    /// dropped in silence (which, for a permission, fails open).
+    #[test]
+    fn policy_hot_refuses_global_only_sections_in_per_db_files() {
+        let dir = std::env::temp_dir().join(format!("hakobackend_pol219_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let global = dir.join("global.toml");
+        std::fs::write(
+            &global,
+            "[defaults]\nread = \"public\"\nwrite = \"public\"\n\n[identity]\nusers_collection = \"users\"\n\n[performance]\nskip_read_before_write = true\n\n[db_hql.\"app2\"]\nexecute = \"deny\"\n",
+        )
+        .unwrap();
+        // The global file may carry every global-only section.
+        let specs = vec![(None, global.to_string_lossy().into_owned())];
+        assert!(
+            PolicyHot::load_merged(&specs).is_ok(),
+            "the global file may carry global-only sections"
+        );
+        for (section, body) in [
+            ("identity", "[identity]\nusers_collection = \"app1_users\"\n"),
+            ("performance", "[performance]\nskip_read_before_write = true\n"),
+            ("db_defaults", "[db_defaults.app2]\nread = \"public\"\nwrite = \"public\"\n"),
+            ("db_hql", "[db_hql.\"app2\"]\nexecute = \"deny\"\n"),
+        ] {
+            let per_db = dir.join(format!("perdb-{section}.toml"));
+            std::fs::write(&per_db, body).unwrap();
+            let specs = vec![
+                (None, global.to_string_lossy().into_owned()),
+                (Some("app1".to_string()), per_db.to_string_lossy().into_owned()),
+            ];
+            let err = PolicyHot::load_merged(&specs).unwrap_err();
+            assert!(
+                err.contains(&format!("[{section}]")) && err.contains("global-only"),
+                "{section} must refuse loudly: {err}"
+            );
+        }
+        // Presence, not value: an empty section is still misplaced.
+        let per_db = dir.join("empty.toml");
+        std::fs::write(&per_db, "[identity]\n").unwrap();
+        let specs = vec![
+            (None, global.to_string_lossy().into_owned()),
+            (Some("app1".to_string()), per_db.to_string_lossy().into_owned()),
+        ];
+        assert!(
+            PolicyHot::load_merged(&specs).is_err(),
+            "an empty global-only section must refuse too"
+        );
+        // The per-db sections themselves still load.
+        let per_db = dir.join("ok.toml");
+        std::fs::write(
+            &per_db,
+            "[defaults]\nread = \"public\"\nwrite = \"public\"\n\n[hql]\nexecute = \"deny\"\n\n[collections.things]\nread = \"public\"\n",
+        )
+        .unwrap();
+        let specs = vec![
+            (None, global.to_string_lossy().into_owned()),
+            (Some("app1".to_string()), per_db.to_string_lossy().into_owned()),
+        ];
+        assert!(PolicyHot::load_merged(&specs).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
