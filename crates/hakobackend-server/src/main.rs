@@ -12369,6 +12369,7 @@ mod tests {
                 hql_handler(
                     State(st2),
                     Extension(anon()),
+                    axum::http::HeaderMap::new(),
                     Query(q2),
                     Json(HqlBody { script: script.to_string(), params: None }),
                 )
