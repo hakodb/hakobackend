@@ -100,8 +100,8 @@ Endpoints (same as the legacy backend):
 ## Build notes
 
 `hakobackend-db-hako` pulls in all of HakoDB plus its C dependencies (`zstd-sys`, `aws-lc-sys`);
-the first `cargo check/build` is slow — that is normal, not an error. Current focus is development;
-full builds come later.
+the first `cargo check/build` is slow — that is normal, not an error. Release
+binaries are built by the release workflow; source builds are also supported.
 
 ## Plug-and-play databases & flexible endpoints
 
