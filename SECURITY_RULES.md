@@ -151,6 +151,14 @@ JSON body cap); there is no panel or service identity for scripts.
   sources for one db refuse to load (loud collision — never a silent
   override), and a named db without its own rule inherits the global one
   (no silent lockout of a new database).
+- **No silent section drops (#219).** A per-db policy file may carry only
+  `[collections.*]`, `[defaults]` and `[hql]`. A global-only section
+  (`[identity]`, `[performance]`, `[db_defaults]`, `[db_hql]`) in a
+  per-db file **refuses the load loudly** — by presence, so an empty
+  section counts too. Boot refuses fail-closed; a hot reload keeps the
+  current policy. A section that is accepted and then ignored would lose
+  the operator's intent without a trace (and, for a permission, fail
+  open).
 - **Classify before execute.** The whole script is parsed up front and
   every statement is gated by slot — List for reads (point reads
   Get-filtered per row afterwards), Create/Update/Delete for mutations —

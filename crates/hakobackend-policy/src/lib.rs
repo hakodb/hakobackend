@@ -381,6 +381,30 @@ impl PolicyFile {
         Self::load_str(&raw).map_err(|e| format!("parse {path}: {e}"))
     }
 
+    /// Load a policy file and report the top-level sections it declares.
+    ///
+    /// The section list is by **presence, not value**: an empty
+    /// `[identity]` table is still a declared section (a misplaced
+    /// section must be refused even when it changes nothing). The
+    /// deserialized `PolicyFile` cannot tell an absent section from an
+    /// empty one (every field has a default), so the presence list is
+    /// read from the TOML value itself.
+    pub fn load_with_sections(path: &str) -> Result<(Self, Vec<String>), String> {
+        let raw = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
+        let sections = Self::present_sections(&raw).map_err(|e| format!("parse {path}: {e}"))?;
+        let pf = Self::load_str(&raw).map_err(|e| format!("parse {path}: {e}"))?;
+        Ok((pf, sections))
+    }
+
+    /// Top-level section names a policy document declares (presence,
+    /// not value).
+    pub fn present_sections(raw: &str) -> Result<Vec<String>, String> {
+        let v: toml::Value = toml::from_str(raw).map_err(|e| e.to_string())?;
+        Ok(v.as_table()
+            .map(|t| t.keys().cloned().collect())
+            .unwrap_or_default())
+    }
+
     /// Parse from a string (tenant policies stored in the DB, not files).
     pub fn load_str(raw: &str) -> Result<Self, String> {
         let pf: PolicyFile = toml::from_str(raw).map_err(|e| e.to_string())?;
@@ -1003,6 +1027,25 @@ mod tests {
             let toml = format!("[hql]\nexecute = \"{good}\"\n");
             assert!(PolicyFile::load_str(&toml).is_ok(), "{good} must load");
         }
+    }
+
+    /// Section presence, not value (#219): an empty table is still a
+    /// declared section — a misplaced one must be refused even when it
+    /// changes nothing.
+    #[test]
+    fn present_sections_lists_declared_sections() {
+        let secs = PolicyFile::present_sections(
+            "[identity]\n[performance]\nskip_read_before_write = false\n[collections.p]\nread = \"public\"\n",
+        )
+        .unwrap();
+        assert!(secs.iter().any(|s| s == "identity"));
+        assert!(secs.iter().any(|s| s == "performance"));
+        assert!(secs.iter().any(|s| s == "collections"));
+        assert!(!secs.iter().any(|s| s == "hql"));
+        let only = PolicyFile::present_sections("[defaults]\nread = \"public\"\n").unwrap();
+        assert!(only.iter().all(|s| s == "defaults"));
+        assert!(PolicyFile::present_sections("").unwrap().is_empty());
+        assert!(PolicyFile::present_sections("[broken").is_err());
     }
 
     /// Per-db execute rules obey the same caller-only restriction (#220):
