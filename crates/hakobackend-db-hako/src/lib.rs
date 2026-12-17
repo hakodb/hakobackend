@@ -1777,8 +1777,8 @@ impl Database for HakoDb {
             }
         }
         let mut out: Vec<HqlStmtInfo> = Vec::new();
-        let mut push = |kind: HqlStmtKind, collection: String, out: &mut Vec<HqlStmtInfo>| {
-            out.push(HqlStmtInfo { kind, collection });
+        let mut push = |kind: HqlStmtKind, collection: String, doc_id: Option<String>, out: &mut Vec<HqlStmtInfo>| {
+            out.push(HqlStmtInfo { kind, collection, doc_id });
         };
         for s in &stmts {
             match s {
@@ -1787,29 +1787,38 @@ impl Database for HakoDb {
                     push(
                         if point { HqlStmtKind::PointRead } else { HqlStmtKind::Select },
                         if point { sel.collection.segments[0].clone() } else { joined(&sel.collection) },
+                        if point { Some(sel.collection.segments[1].clone()) } else { None },
                         &mut out,
                     );
                 }
-                Stmt::Insert(ins) => push(HqlStmtKind::Insert, joined(&ins.collection), &mut out),
-                Stmt::Update(u) => push(HqlStmtKind::Update, joined(&u.collection), &mut out),
-                Stmt::Delete(d) => push(HqlStmtKind::Delete, joined(&d.collection), &mut out),
+                Stmt::Insert(ins) => {
+                    let literal_id = match &ins.doc_id {
+                        hakodb::hql::Expr::Literal(hakodb::document::value::Value::String(text)) => {
+                            Some(text.clone())
+                        }
+                        _ => None,
+                    };
+                    push(HqlStmtKind::Insert, joined(&ins.collection), literal_id, &mut out);
+                }
+                Stmt::Update(u) => push(HqlStmtKind::Update, joined(&u.collection), None, &mut out),
+                Stmt::Delete(d) => push(HqlStmtKind::Delete, joined(&d.collection), None, &mut out),
                 Stmt::Traverse(tr) => {
-                    push(HqlStmtKind::Traverse, anchor_coll(&tr.anchor), &mut out);
+                    push(HqlStmtKind::Traverse, anchor_coll(&tr.anchor), None, &mut out);
                     if let Some(via) = &tr.via {
-                        push(HqlStmtKind::Traverse, via.clone(), &mut out);
+                        push(HqlStmtKind::Traverse, via.clone(), None, &mut out);
                     }
                 }
                 Stmt::Match(m) => {
-                    push(HqlStmtKind::Match, anchor_coll(&m.anchor), &mut out);
+                    push(HqlStmtKind::Match, anchor_coll(&m.anchor), None, &mut out);
                     if let Some(via) = &m.via {
-                        push(HqlStmtKind::Match, via.clone(), &mut out);
+                        push(HqlStmtKind::Match, via.clone(), None, &mut out);
                     }
                 }
-                Stmt::Near(n) => push(HqlStmtKind::Near, n.collection.clone(), &mut out),
-                Stmt::Hybrid(h) => push(HqlStmtKind::Hybrid, h.collection.clone(), &mut out),
-                Stmt::Begin => push(HqlStmtKind::Begin, String::new(), &mut out),
-                Stmt::Commit => push(HqlStmtKind::Commit, String::new(), &mut out),
-                Stmt::Rollback => push(HqlStmtKind::Rollback, String::new(), &mut out),
+                Stmt::Near(n) => push(HqlStmtKind::Near, n.collection.clone(), None, &mut out),
+                Stmt::Hybrid(h) => push(HqlStmtKind::Hybrid, h.collection.clone(), None, &mut out),
+                Stmt::Begin => push(HqlStmtKind::Begin, String::new(), None, &mut out),
+                Stmt::Commit => push(HqlStmtKind::Commit, String::new(), None, &mut out),
+                Stmt::Rollback => push(HqlStmtKind::Rollback, String::new(), None, &mut out),
             }
         }
         Ok(out)
@@ -1841,6 +1850,37 @@ impl Database for HakoDb {
                     return Err(AppError::BadRequest(format!(
                         "hql mutations bypass unique enforcement on `{coll}`; use REST writes"
                     )));
+                }
+                // Doc-id charset (#208): REST valid_names rejects ids with
+                // '/' or control chars; engine INSERT accepts any string
+                // (empty = engine-generated, REST create parity). Literal
+                // ids were already gated at classify; resolve param-bound
+                // ids here against the JSON params (unbound/non-string
+                // params fall through to the engine's own errors).
+                if let Stmt::Insert(ins) = s {
+                    use hakodb::document::value::Value as HV;
+                    let resolved = match &ins.doc_id {
+                        hakodb::hql::Expr::Literal(HV::String(text)) => Some(text.clone()),
+                        hakodb::hql::Expr::Param(name) => match &params {
+                            serde_json::Value::Object(map) => {
+                                map.get(name).and_then(|v| v.as_str()).map(str::to_string)
+                            }
+                            serde_json::Value::Array(items) => name
+                                .parse::<usize>()
+                                .ok()
+                                .and_then(|n| n.checked_sub(1))
+                                .and_then(|idx| items.get(idx))
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(id) = resolved {
+                        if !id.is_empty() && !hakobackend_core::valid_doc_id(&id) {
+                            return Err(AppError::BadRequest("invalid document id".into()));
+                        }
+                    }
                 }
             }
         }
@@ -3517,6 +3557,15 @@ mod tests {
         let pt = db.hql_classify("SELECT name FROM users/u1").await.unwrap();
         assert_eq!(pt[0].kind, HqlStmtKind::PointRead);
         assert_eq!(pt[0].collection, "users");
+        // Literal ids ride along for the gateway name gate (#208);
+        // param-bound ids resolve at execution instead.
+        assert_eq!(pt[0].doc_id.as_deref(), Some("u1"));
+        assert_eq!(infos[1].doc_id.as_deref(), Some("u2"));
+        let prm = db
+            .hql_classify("INSERT INTO users ID $id VALUES {name: 'Bob'}")
+            .await
+            .unwrap();
+        assert_eq!(prm[0].doc_id, None);
         let rows = db
             .hql_execute("INSERT INTO users ID 'u1' VALUES {name: 'Alice', age: 30}", serde_json::Value::Null)
             .await
@@ -3546,6 +3595,21 @@ mod tests {
             .hql_execute("INSERT INTO people ID 'p1' VALUES {nationalId: '123'}", serde_json::Value::Null)
             .await
             .is_err());
+        // Doc-id charset (#208): REST-forbidden ids (slash) reject for
+        // literal and param-bound INSERT ids alike; nothing is written.
+        assert!(db
+            .hql_execute("INSERT INTO users ID 'a/b' VALUES {v: 1}", serde_json::Value::Null)
+            .await
+            .is_err());
+        assert!(db
+            .hql_execute("INSERT INTO users ID $id VALUES {v: 1}", serde_json::json!({"id": "a/b"}))
+            .await
+            .is_err());
+        assert!(db
+            .hql_execute("INSERT INTO users ID $1 VALUES {v: 1}", serde_json::json!(["a/b"]))
+            .await
+            .is_err());
+        assert!(db.get("users", "a/b").await.unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

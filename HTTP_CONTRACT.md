@@ -85,7 +85,7 @@ Schema semantics (#156, hako/cluster only): declarations constrain only named to
 | `POST /api/vector-search-text/{collection} {field, text, k?, metric?, filters?, max_distance?}` | List | embed + `vector_search[_filtered]` (#130) | 200 `[{id, score, doc}]` / 400 (not configured) / 502 (embed service) |
 | `POST /api/hybrid-search-text/{collection} {text_field, text, vec_field, k?, rrf_k?, filters?}` | List | embed + `hybrid_search[_filtered]` (#130) | 200 `[{id, score, doc}]` / 400 (not configured) / 502 (embed service) |
 | `POST /api/explain/{collection} {options}` | List | `engine_explain` (driver plan report JSON) | 200 / 400 / 501 (no native explain) |
-| `POST /api/hql {script, params?}` | per-statement (see §5 HQL) | `hql_classify` + `hql_execute` (hako/cluster native; others 501) | 200 `[rows]` / 400 (parse/plan/caps) / 403 (gate) / 501 |
+| `POST /api/hql {script, params?}` | per-statement (see §5 HQL) | `hql_classify` + `hql_execute` (hako/cluster native; others 501) | 200 `[rows]` / 400 (parse/plan/caps/names) / 403 (gate) / 501 / 503 (read-only mutations) |
 | `POST /api/traverse-index {collection}` | Update | `create_traverse_index` | 200 `{success, index}` / 400 |
 | `POST /api/traverse-search/{collection} {start_id, direction?, edge?, max_depth?, k?, via?, weight?}` | List | `traverse_search` | 200 `[{collection, id, depth, cost, doc}]` / 400 |
 | `POST /api/edge-index {collection}` | Update | `create_edge_index` | 200 `{success, index}` / 400 |
@@ -256,7 +256,13 @@ for named `$name` bindings or an array for positional `$1, $2, ...`. The
 script is classified with the engine parser before anything runs: read
 commands take the List gate (point reads are Get-filtered per row like list
 reads), INSERT/UPDATE/DELETE take their write gates, and field-scoped write
-rules are refused (use REST for field-controlled writes). Multi-collection
+rules are refused (use REST for field-controlled writes) — as are
+strip-guarded write slots (`claim:... !field`: REST silently drops the
+stripped fields from writes, engine-level writes cannot be stripped here).
+Mutation scripts answer 503 in read-only mode, like every REST write.
+Every statement's collection name and literal document id pass the same
+name-charset validation as REST routes (400); parameter-bound INSERT ids
+are validated when bound. Multi-collection
 read scripts require unrestricted Get rules on every read collection.
 Scripts are capped (64 KiB, 100 statements, 10k result rows; loud 400 past
 any cap). Mutations against collections with a unique index are refused
@@ -269,6 +275,25 @@ outcome — never parameter values. Rows are
 Parse/plan failures are 400; runtime failures are scrubbed 500s. A
 transaction (`BEGIN` ... `COMMIT`/`ROLLBACK`) runs as one session inside the
 single request — there is no cross-request HQL session on HTTP.
+Parameters bind as typed values at evaluation — they are never spliced
+into the script text — and can only occupy value positions (never
+collection or field names), so a bound value cannot change what a
+statement targets; classification and execution parse the same text with
+the same parser, and every statement is gated before anything runs.
+Post-filtering never changes the engine plan: the engine filters, orders
+and limits as written (indexes and `LIMIT` push down), and the gateway
+re-checks each returned row against Get in memory — per-row rule
+evaluation over returned rows, no extra reads — skipped entirely (rows
+pass through uncopied) when Get admits every document for the caller.
+The check sees the projected row; every current rule kind decides on the
+caller and the document id only, so projection cannot change the outcome
+(expressions still evaluate inside the engine over full documents —
+timing/error side channels of evaluation-before-filtering remain, see
+SECURITY_RULES). HQL writes run at the engine layer: they keep engine
+schema enforcement but skip REST-handler concerns (gateway stamps,
+atomics sentinels, field strips, coalescing, TTL stamping) — use REST
+when those matter. Without an explicit `BEGIN`, a multi-statement script
+is not atomic across statements.
 
 **Collection listing** reports leaf collection names: a nested collection
 appears by its full path (e.g. `posts/<id>/revisions`), and a collection

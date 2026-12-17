@@ -6503,8 +6503,11 @@ struct HqlBody {
 /// HQL execution (#203): classify every statement with the engine parser,
 /// policy-gate reads/mutations by slot, then execute as one engine call.
 /// Read rows are post-filtered by the Get slot exactly like list reads.
-/// Field-scoped mutation rules are refused (403) — field stripping is a
-/// REST-handler concern, so use REST for field-controlled writes.
+/// Field-scoped and strip-guarded mutation rules are refused (403) —
+/// field conditions/stripping are REST-handler concerns, so use REST for
+/// field-controlled writes. Mutation scripts 503 under `read_only`
+/// (#208, REST parity), and every statement's collection/id names pass
+/// the same `valid_names` charset gate as REST routes.
 /// `?db=` selects the database like every other route.
 async fn hql_handler(
     State(s): State<AppState>,
@@ -6538,11 +6541,33 @@ async fn hql_handler(
     if stmts.len() > 100 {
         return err(StatusCode::BAD_REQUEST, "hql script has too many statements");
     }
+    // Read-only maintenance mode (#208): REST write handlers 503 before
+    // any policy work; a mutation-bearing script does the same here.
+    // Reads (and BEGIN/COMMIT markers alone) still execute.
+    let has_mutation = stmts.iter().any(|i| {
+        matches!(
+            i.kind,
+            HqlStmtKind::Insert | HqlStmtKind::Update | HqlStmtKind::Delete
+        )
+    });
+    if has_mutation {
+        if let Some(r) = deny_if_read_only(&s) {
+            audit::hql_exec(&audit_uid, &caller_ip, stmts.len(), 0, false);
+            return r;
+        }
+    }
     let mut read_colls: Vec<String> = Vec::new();
     let mut distinct: Vec<String> = Vec::new();
     for info in &stmts {
         if !info.collection.is_empty() {
             if let Some(r) = denied_internal(&info.collection) {
+                return r;
+            }
+            // Name charset gate (#208): identical to REST routes, so
+            // quoted HQL identifiers cannot reach REST-forbidden names
+            // (dotted names would also resolve policy in the wrong
+            // namespace). Literal point-read/INSERT ids ride along.
+            if let Some(r) = valid_names(&info.collection, info.doc_id.as_deref()) {
                 return r;
             }
             if !distinct.contains(&info.collection) {
@@ -6571,9 +6596,16 @@ async fn hql_handler(
                     read_colls.push(info.collection.clone());
                 }
             }
+            // Mutation gates (#208): slot allow on auth context alone
+            // (REST parity for public/auth/claim rules; UidSelf needs the
+            // doc id and fails closed with no resource). Fields-ruled
+            // slots refuse (per-field conditions need final write data)
+            // and strip-guarded slots refuse (REST drops !fields from
+            // the write; engine writes cannot be stripped here).
             HqlStmtKind::Insert => {
                 if !hot.policy.allow(auth.as_ref(), &pol, Method::Create, None)
                     || hot.policy.rule_is_fields(&pol, Method::Create)
+                    || !hot.policy.strip_fields(&pol, Method::Create).is_empty()
                 {
                     audit::hql_exec(&audit_uid, &caller_ip, stmts.len(), 0, false);
                     return forbidden();
@@ -6582,6 +6614,7 @@ async fn hql_handler(
             HqlStmtKind::Update => {
                 if !hot.policy.allow(auth.as_ref(), &pol, Method::Update, None)
                     || hot.policy.rule_is_fields(&pol, Method::Update)
+                    || !hot.policy.strip_fields(&pol, Method::Update).is_empty()
                 {
                     audit::hql_exec(&audit_uid, &caller_ip, stmts.len(), 0, false);
                     return forbidden();
@@ -6590,6 +6623,7 @@ async fn hql_handler(
             HqlStmtKind::Delete => {
                 if !hot.policy.allow(auth.as_ref(), &pol, Method::Delete, None)
                     || hot.policy.rule_is_fields(&pol, Method::Delete)
+                    || !hot.policy.strip_fields(&pol, Method::Delete).is_empty()
                 {
                     audit::hql_exec(&audit_uid, &caller_ip, stmts.len(), 0, false);
                     return forbidden();
@@ -6631,22 +6665,30 @@ async fn hql_handler(
         None => rows,
         Some(coll) => {
             let pol = dotted(&dbname, coll);
-            rows.into_iter()
-                .filter(|row| {
-                    let id = row.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let data: std::collections::HashMap<String, serde_json::Value> = row
-                        .as_object()
-                        .map(|o| {
-                            o.iter()
-                                .filter(|(k, _)| k.as_str() != "id")
-                                .map(|(k, v)| (k.clone(), v.clone()))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let doc = Doc { id, data };
-                    hot.policy.allow(auth.as_ref(), &pol, Method::Get, Some(&doc))
-                })
-                .collect()
+            // Fast path (#208): when Get admits every doc for this caller
+            // (public/auth/claim), skip the per-row Doc clone — same
+            // shortcut the join/explain handlers take. Doc-dependent
+            // rules (UidSelf/Fields) keep the per-row filter.
+            if get_allows_all(&hot.policy, &auth, &pol) {
+                rows
+            } else {
+                rows.into_iter()
+                    .filter(|row| {
+                        let id = row.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let data: std::collections::HashMap<String, serde_json::Value> = row
+                            .as_object()
+                            .map(|o| {
+                                o.iter()
+                                    .filter(|(k, _)| k.as_str() != "id")
+                                    .map(|(k, v)| (k.clone(), v.clone()))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let doc = Doc { id, data };
+                        hot.policy.allow(auth.as_ref(), &pol, Method::Get, Some(&doc))
+                    })
+                    .collect()
+            }
         }
     };
     audit::hql_exec(&audit_uid, &caller_ip, stmts.len(), visible.len(), true);
@@ -12389,6 +12431,96 @@ mod tests {
         assert_eq!(call("INSERT INTO secret ID 's1' VALUES {v: 1}").await.status(), StatusCode::FORBIDDEN);
         // Parse errors are 400.
         assert_eq!(call("SELECT FROM WHERE").await.status(), StatusCode::BAD_REQUEST);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// HQL parity gates (#208): read-only 503s mutations (reads pass),
+    /// REST name charset applies to collections and ids, claim-strip
+    /// slots refuse HQL writes (REST owns stripped writes).
+    #[tokio::test]
+    async fn hql_handler_parity_gates() {
+        use axum::body::to_bytes;
+        use axum::response::IntoResponse as _;
+        let dir = std::env::temp_dir().join(format!("hakobackend_hqlpar_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pol = dir.join("policy.toml");
+        std::fs::write(
+            &pol,
+            "[defaults]\nread = \"public\"\nwrite = \"public\"\n\n[collections.profiles]\ncreate = \"claim:role=editor !role\"\n",
+        )
+        .unwrap();
+        let raw: Arc<dyn Database> =
+            Arc::new(HakoDb::open(dir.join("h.ub").to_string_lossy().as_ref()).unwrap());
+        let policy_hot = Arc::new(PolicyHot::new(Some(pol.to_string_lossy().into_owned())));
+        let chain_root: Arc<AuthChain> =
+            Arc::new(open_chain(&AuthSpec::Off, None, None).expect("off chain builds"));
+        let dbs: HashMap<String, Arc<dyn Database>> =
+            HashMap::from([("default".to_string(), raw.clone())]);
+        let st = finish_state(raw.clone(), dbs, policy_hot, chain_root, dir.clone()).await;
+        let editor = || {
+            Some(AuthContext {
+                uid: "local:ed".into(),
+                extra: [("role".to_string(), serde_json::json!("editor"))]
+                    .into_iter()
+                    .collect(),
+            })
+        };
+        let call = |auth: Option<AuthContext>, script: &'static str, params: Option<serde_json::Value>| {
+            let st2 = st.clone();
+            async move {
+                hql_handler(
+                    State(st2),
+                    Extension(auth),
+                    axum::http::HeaderMap::new(),
+                    Query(std::collections::HashMap::<String, String>::new()),
+                    Json(HqlBody { script: script.to_string(), params }),
+                )
+                .await
+                .into_response()
+            }
+        };
+        // Control: plain public insert works.
+        assert_eq!(
+            call(None, "INSERT INTO users ID 'u1' VALUES {name: 'Alice'}", None).await.status(),
+            StatusCode::OK
+        );
+        // Read-only mode: mutations 503 (REST parity), reads still pass.
+        st.read_only.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            call(None, "INSERT INTO users ID 'u2' VALUES {name: 'Bob'}", None).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            call(None, "UPDATE users SET name = 'Bob'", None).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(call(None, "SELECT * FROM users", None).await.status(), StatusCode::OK);
+        st.read_only.store(false, std::sync::atomic::Ordering::Relaxed);
+        // Name charset: quoted dotted collection and slash ids are 400.
+        assert_eq!(
+            call(None, "INSERT INTO \"a.b\" ID 'd1' VALUES {v: 1}", None).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(None, "INSERT INTO users ID $id VALUES {v: 1}", Some(serde_json::json!({"id": "a/b"}))).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        // Claim-strip slot: even a matching editor is refused (REST
+        // strips `role`; HQL cannot), and nothing is written.
+        assert_eq!(
+            call(editor(), "INSERT INTO profiles ID 'p1' VALUES {role: 'superuser'}", None).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        let res = call(None, "SELECT * FROM profiles", None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        assert!(!String::from_utf8_lossy(&body).contains("superuser"));
+        // The refusal is slot-scoped: the same caller writes elsewhere.
+        assert_eq!(
+            call(editor(), "INSERT INTO users ID 'e1' VALUES {name: 'Ed'}", None).await.status(),
+            StatusCode::OK
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
