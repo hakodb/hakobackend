@@ -621,6 +621,19 @@ impl PolicyHot {
                     ));
                 }
             }
+            // Per-db HQL permission (#220): the db's own file may carry
+            // `[hql] execute = ...`; the global `[hql]` stays the floor
+            // for every db. One slot per db: the global file's
+            // `[db_hql."<db>"]` plus the per-db file's `[hql]` is a
+            // collision and refuses to load (loudly, never a silent
+            // override).
+            if let Some(h) = &f.hql {
+                if base.db_hql.insert(db.clone(), h.clone()).is_some() {
+                    return Err(format!(
+                        "policy collision: [hql] for `{db}` defined in both the global ([db_hql.\"{db}\"]) and the per-db ({db}) policy files"
+                    ));
+                }
+            }
         }
         Ok(base)
     }
@@ -6568,7 +6581,7 @@ async fn hql_handler(
     // Policy execute gate (#211): per-caller permission to run scripts at
     // all, before classify (no parse oracle for denied callers). The
     // per-statement slot gates below still apply afterwards.
-    if !hot.policy.allow_hql(auth.as_ref()) {
+    if !hot.policy.allow_hql(auth.as_ref(), &dbname) {
         audit::hql_exec(&audit_uid, &caller_ip, 0, 0, false);
         return forbidden();
     }
@@ -10979,6 +10992,143 @@ mod tests {
             (Some("app1".to_string()), app1.to_string_lossy().into_owned()),
         ];
         assert!(PolicyHot::load_merged(&specs).is_err(), "collection collision must refuse");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Per-db HQL permission (#220): the db's own file may carry
+    /// `[hql] execute = ...`; the global `[hql]` stays the floor for
+    /// every db, and two sources for one db collide loudly.
+    #[test]
+    fn policy_hot_merges_per_db_hql_rules() {
+        let dir = std::env::temp_dir().join(format!("hakobackend_pol220_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let global = dir.join("global.toml");
+        let app1 = dir.join("app1.toml");
+        std::fs::write(&global, "[defaults]\nread = \"public\"\nwrite = \"public\"\n").unwrap();
+        std::fs::write(
+            &app1,
+            "[defaults]\nread = \"public\"\nwrite = \"public\"\n\n[hql]\nexecute = \"deny\"\n",
+        )
+        .unwrap();
+        let hot = PolicyHot::with_files(
+            Some(global.to_string_lossy().into_owned()),
+            vec![("app1".into(), app1.to_string_lossy().into_owned())],
+        );
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let merged = rt.block_on(hot.get());
+        // The per-db rule closes HQL for that database only.
+        assert!(!merged.allow_hql(None, "app1"));
+        assert!(merged.allow_hql(None, "default"));
+        assert!(merged.allow_hql(None, "app2"));
+        // Two sources for one db = collision (never a silent override).
+        let global2 = dir.join("global2.toml");
+        std::fs::write(&global2, "[db_hql.\"app1\"]\nexecute = \"deny\"\n").unwrap();
+        let specs = vec![
+            (None, global2.to_string_lossy().into_owned()),
+            (Some("app1".to_string()), app1.to_string_lossy().into_owned()),
+        ];
+        let err = PolicyHot::load_merged(&specs).unwrap_err();
+        assert!(err.contains("collision"), "must refuse loudly: {err}");
+        // The global file's own per-db slot works without a per-db file.
+        let specs = vec![(None, global2.to_string_lossy().into_owned())];
+        let merged = PolicyHot::load_merged(&specs).unwrap();
+        assert!(!merged.allow_hql(None, "app1"));
+        assert!(merged.allow_hql(None, "default"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Per-db HQL rules hot-reload with their own file (#220): editing
+    /// the per-db file swaps that db's rule; a broken file keeps the
+    /// previous policy (fail-closed, never a silent widening).
+    #[tokio::test]
+    async fn policy_hot_reloads_per_db_hql_rule() {
+        let dir = std::env::temp_dir().join(format!("hakobackend_pol220hot_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let global = dir.join("global.toml");
+        let app1 = dir.join("app1.toml");
+        std::fs::write(&global, "[defaults]\nread = \"public\"\nwrite = \"public\"\n").unwrap();
+        std::fs::write(
+            &app1,
+            "[defaults]\nread = \"public\"\nwrite = \"public\"\n\n[hql]\nexecute = \"deny\"\n",
+        )
+        .unwrap();
+        let hot = PolicyHot::with_files(
+            Some(global.to_string_lossy().into_owned()),
+            vec![("app1".into(), app1.to_string_lossy().into_owned())],
+        );
+        assert!(!hot.get().await.allow_hql(None, "app1"));
+        // Drop the per-db rule -> HQL open again, other dbs untouched.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        std::fs::write(&app1, "[defaults]\nread = \"public\"\nwrite = \"public\"\n").unwrap();
+        let merged = hot.get().await;
+        assert!(merged.allow_hql(None, "app1"));
+        assert!(merged.allow_hql(None, "default"));
+        // A broken per-db file keeps the last good policy.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        std::fs::write(&app1, "[hql]\nexecute = \"claim:uid=self\"\n").unwrap();
+        assert!(hot.get().await.allow_hql(None, "app1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// HQL execute gate is per-db (#220): the per-db file closes HQL for
+    /// its own database only; the operator kill-switch still wins (404).
+    #[tokio::test]
+    async fn hql_handler_per_db_permission() {
+        use axum::response::IntoResponse as _;
+        let dir = std::env::temp_dir().join(format!("hakobackend_hqlperdb_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let global = dir.join("global.toml");
+        let app1 = dir.join("app1.toml");
+        std::fs::write(&global, "[defaults]\nread = \"public\"\nwrite = \"public\"\n").unwrap();
+        std::fs::write(
+            &app1,
+            "[defaults]\nread = \"public\"\nwrite = \"public\"\n\n[hql]\nexecute = \"deny\"\n",
+        )
+        .unwrap();
+        let default_db: Arc<dyn Database> =
+            Arc::new(HakoDb::open(dir.join("d.ub").to_string_lossy().as_ref()).unwrap());
+        let app1_db: Arc<dyn Database> =
+            Arc::new(HakoDb::open(dir.join("a.ub").to_string_lossy().as_ref()).unwrap());
+        let policy_hot = Arc::new(PolicyHot::with_files(
+            Some(global.to_string_lossy().into_owned()),
+            vec![("app1".into(), app1.to_string_lossy().into_owned())],
+        ));
+        let chain_root: Arc<AuthChain> =
+            Arc::new(open_chain(&AuthSpec::Off, None, None).expect("off chain builds"));
+        let dbs: HashMap<String, Arc<dyn Database>> = HashMap::from([
+            ("default".to_string(), default_db.clone()),
+            ("app1".to_string(), app1_db.clone()),
+        ]);
+        let st = finish_state(default_db.clone(), dbs, policy_hot, chain_root, dir.clone()).await;
+        let call = |db: Option<&'static str>| {
+            let st2 = st.clone();
+            async move {
+                let mut q = std::collections::HashMap::<String, String>::new();
+                if let Some(d) = db {
+                    q.insert("db".into(), d.into());
+                }
+                hql_handler(
+                    State(st2),
+                    Extension(None),
+                    axum::http::HeaderMap::new(),
+                    Query(q),
+                    Json(HqlBody { script: "SELECT * FROM users".to_string(), params: None }),
+                )
+                .await
+                .into_response()
+            }
+        };
+        // Per-db deny: only app1 is closed, the default db still runs.
+        assert_eq!(call(Some("app1")).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(call(Some("default")).await.status(), StatusCode::OK);
+        assert_eq!(call(None).await.status(), StatusCode::OK);
+        // The operator kill-switch still wins over a per-db rule (404).
+        st.hql_enabled.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(call(Some("app1")).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(call(None).await.status(), StatusCode::NOT_FOUND);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

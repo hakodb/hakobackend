@@ -256,9 +256,18 @@ for named `$name` bindings or an array for positional `$1, $2, ...`.
 **Two-layer close (#211):** server config `hql_enabled = false` (or
 `--no-hql`; default true) answers **404** for every caller regardless of
 policy — reloadable via `/api/admin/reload`, indistinguishable from an
-unmounted route. The policy `[hql] execute` rule (global file only, like
-identity/performance; absent = allow) gates callers before classify
-(403): only caller-only rules (`public|auth|deny|claim:<field>=<values>`
+unmounted route. The policy `[hql] execute` rule gates callers before
+classify (403). The global rule is the **floor for every database**; a
+per-database rule may only **tighten** it (#220): the effective permission
+is global **AND** per-db, so a per-db rule never widens the global one and
+two `claim:` rules on different fields must **both** hold. Absent global
+rule = allow (back-compat) and a named db without its own rule inherits the
+global one. The per-db rule lives in that database's own policy file
+(`[databases].app1 = { data = ..., policy_file = "app1-policy.toml" }` with
+`[hql] execute = ...` inside it) or in the global file as
+`[db_hql."app1"]`; two sources for the same db refuse to load (loud
+collision — never a silent override). Only caller-only rules
+(`public|auth|deny|claim:<field>=<values>`
 without strips) load — doc-bound kinds (`fields:`, `claim:uid=self`)
 and strip tails reject loud at load. Scope-bounded service keys never
 execute HQL (their scopes bind them to REST collection slots); unscoped
@@ -571,8 +580,13 @@ today's behavior exactly.
   collections resolve under the `app2.` namespace (own file wins
   collisions with global dotted sections, loudly logged) and its
   `[defaults]` govern that namespace; identity/performance settings
-  stay global-file-only. All files hot-reload together; a configured
-  file that fails to load refuses boot (fail-closed), and with per-db
+  stay global-file-only. That file may also carry the HQL execute
+  permission for its own database (`[hql] execute = ...`, #220); the
+  global file's `[hql]` stays the floor for every database, and the
+  global file may declare per-db rules as `[db_hql."app2"]` — two
+  sources for one db refuse to load (loud collision). All files
+  hot-reload together; a configured file that fails to load refuses boot
+  (fail-closed), and with per-db
   files but no global file the default namespace is deny-default,
   never dev-open.
 - `db` and `?options=` are siblings (envelope stays query-shaping

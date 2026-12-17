@@ -21,8 +21,21 @@ users_collection = "users"
 # per-collection gates. Absent = allow. Caller-only rules only:
 # public|auth|deny|claim:<field>=<values> (no fields:/uid=self/!strip).
 # Server config hql_enabled=false closes the endpoint entirely (404).
+#
+# This [hql] rule is the GLOBAL FLOOR: it applies to every database and a
+# per-database rule can only tighten it (effective = global AND per-db,
+# #220). A named database without its own rule inherits this one.
 # [hql]
 # execute = "claim:role=superadmin"
+
+# Per-database HQL permission (#220) — same rule kinds as [hql], one
+# slot per database. Use this when the deployment has no per-db policy
+# file; otherwise put the rule in that database's own policy file
+# ([databases].app1 = { data = ..., policy_file = "app1-policy.toml" }
+# with [hql] execute = ... inside it). Declaring both for the same db
+# refuses to load (loud collision — never a silent override).
+# [db_hql."app1"]
+# execute = "deny"
 
 [defaults]
 read = "public"
