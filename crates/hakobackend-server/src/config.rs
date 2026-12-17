@@ -444,6 +444,37 @@ pub fn parse_svc_scope(s: &str) -> bool {
     }
 }
 
+/// The database a service-key scope names, if any (#222).
+///
+/// A scope names a **policy namespace**: a bare scope (`users:read`)
+/// reaches the default database, a dotted scope (`app1.users:read`) the
+/// named one. Dots are illegal inside a collection segment, so the
+/// split is unambiguous — the first dot separates the database from the
+/// collection.
+pub fn scope_db(scope: &str) -> Option<&str> {
+    let (coll, _) = scope.split_once(':')?;
+    let (db, _) = coll.split_once('.')?;
+    if db.is_empty() { None } else { Some(db) }
+}
+
+/// Scopes naming a database that is not configured (#222): such a scope
+/// can never match — it is dead config, not a working scope. The boot
+/// log says so by name, instead of letting the scope fail silently on
+/// the first request.
+pub fn scopes_with_unknown_db<'a>(
+    scopes: &'a [String],
+    dbs: &std::collections::HashSet<String>,
+) -> Vec<&'a str> {
+    scopes
+        .iter()
+        .filter(|s| match scope_db(s) {
+            Some(db) => !dbs.contains(db),
+            None => false,
+        })
+        .map(|s| s.as_str())
+        .collect()
+}
+
 /// One `[[indexes]]` declaration: `collection` + `fields[]` (+options).
 /// `kind`: simple (default) | composite | fts.
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -751,6 +782,13 @@ pub fn resolve(args: &Args) -> UbConfig {
         file.indexes.extend(load_index_fragment(&p));
     }
 
+    // Configured database names (#222): a service-key scope names a
+    // policy namespace, so a dotted scope (`app1.users:read`) points at
+    // one of them. Captured before `file.databases` moves into the
+    // resolved config.
+    let configured_dbs: std::collections::HashSet<String> =
+        file.databases.keys().cloned().collect();
+
     if file.server.listen.is_some()
         || file.database.driver.is_some()
         || file.policy_file.is_some()
@@ -961,6 +999,18 @@ pub fn resolve(args: &Args) -> UbConfig {
                 if !parse_svc_scope(s) {
                     panic!("[ub] [service] allow slot `{s}` malformed (want `collection:read|write`)");
                 }
+            }
+            // A scope naming a database that is not configured can never
+            // match (#222): say so loudly at boot instead of letting it
+            // fail silently on the first request. A warning, not a boot
+            // refusal — the scope grants nothing today (fail-closed), so
+            // refusing to boot over a stale scope would break
+            // deployments for no security gain.
+            for s in scopes_with_unknown_db(&file.service.allow, &configured_dbs) {
+                let db = scope_db(s).unwrap_or("");
+                eprintln!(
+                    "[ub] WARNING: [service] scope `{s}` names the database `{db}`, which is not configured — the scope can never match (a bare scope like `users:read` reaches the default database)"
+                );
             }
             file.service.allow
         },
@@ -1866,6 +1916,30 @@ mod tests {
         a.config = Some(f.clone());
         let _ = resolve(&a);
         let _ = std::fs::remove_file(f);
+    }
+
+    #[test]
+    fn svc_scope_database_vocabulary() {
+        // A scope names a policy namespace: bare = the default database,
+        // dotted = that named database (#222).
+        assert_eq!(scope_db("users:read"), None);
+        assert_eq!(scope_db("users:write"), None);
+        assert_eq!(scope_db("app1.users:read"), Some("app1"));
+        assert_eq!(scope_db("app1.posts/p1:read"), Some("app1"));
+        assert_eq!(scope_db(".users:read"), None);
+        // A scope naming an unconfigured database can never match.
+        let scopes = vec![
+            "users:read".to_string(),
+            "app1.users:read".to_string(),
+            "app2.posts:write".to_string(),
+        ];
+        let dbs = ["app1".to_string()].into_iter().collect();
+        assert_eq!(
+            scopes_with_unknown_db(&scopes, &dbs),
+            vec!["app2.posts:write"]
+        );
+        let dbs = ["app1".to_string(), "app2".to_string()].into_iter().collect();
+        assert!(scopes_with_unknown_db(&scopes, &dbs).is_empty());
     }
 
     #[test]
