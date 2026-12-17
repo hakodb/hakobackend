@@ -282,11 +282,25 @@ impl CollectionPolicy {
     }
 }
 
+/// HQL gateway permission (#211): who may execute `POST /api/hql`
+/// scripts at all, evaluated per caller before classify. Absent section
+/// = allow (back-compat); the per-statement collection slot gates still
+/// apply afterwards. Only caller-only rules make sense here
+/// (public|auth|deny|claim:<field>=<values> without strips) — doc-bound
+/// kinds (fields:, claim:uid=self) are rejected loud at load.
+#[derive(Debug, Clone, Deserialize)]
+pub struct HqlSection {
+    pub execute: Rule,
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct PolicyFile {
     /// User-owned identity config (user collection, role/owner fields).
     #[serde(default)]
     pub identity: Identity,
+    /// HQL execute permission (global file only, like identity/performance).
+    #[serde(default)]
+    pub hql: Option<HqlSection>,
     #[serde(default)]
     pub defaults: Defaults,
     #[serde(default)]
@@ -300,6 +314,17 @@ pub struct PolicyFile {
     /// Performance switches (all default off). See [`Performance`].
     #[serde(default)]
     pub performance: Performance,
+}
+
+/// True for a scope-bounded loopback service key (server-minted `svc:` uid
+/// carrying a non-empty `svc:scope` array). Scopes are a BOUND (#139 M2):
+/// such keys never fall through to ordinary rules.
+fn is_scoped_svc(a: &AuthContext) -> bool {
+    a.uid.starts_with(hakobackend_core::SVC_UID_PREFIX)
+        && a.extra
+            .get(hakobackend_core::SVC_SCOPE)
+            .and_then(|v| v.as_array())
+            .is_some_and(|scopes| !scopes.is_empty())
 }
 
 /// Loopback service-key scope hit: `extra["svc:scope"]` holds config-copied
@@ -329,6 +354,7 @@ impl PolicyFile {
     pub fn open() -> Self {
         Self {
             identity: Identity::default(),
+            hql: None,
             defaults: Defaults {
                 read: Rule::Public,
                 write: Rule::Public,
@@ -346,7 +372,23 @@ impl PolicyFile {
 
     /// Parse from a string (tenant policies stored in the DB, not files).
     pub fn load_str(raw: &str) -> Result<Self, String> {
-        toml::from_str(raw).map_err(|e| e.to_string())
+        let pf: PolicyFile = toml::from_str(raw).map_err(|e| e.to_string())?;
+        // [hql] kind restriction (#211): the execute rule decides on the
+        // caller alone — doc-bound kinds would silently mis-decide
+        // (fields: defers to true, uid=self needs a doc id, strips have
+        // no write data to drop). Reject loud like removed rules.
+        if let Some(h) = &pf.hql {
+            match &h.execute {
+                Rule::Public | Rule::Auth | Rule::Deny => {}
+                Rule::Claim { strip, .. } if strip.is_empty() => {}
+                other => {
+                    return Err(format!(
+                        "invalid [hql] execute rule {other:?}: only public|auth|deny|claim:<field>=<values> without !strip"
+                    ))
+                }
+            }
+        }
+        Ok(pf)
     }
 
     /// Collection resolution: exact (`posts/abc/revisions`) → wildcard
@@ -410,24 +452,41 @@ impl PolicyFile {
         // explicit allow, policy file untouched. No match = fall through
         // to the normal rules (deny/deny stays denying).
         if let Some(a) = auth {
-            if a.uid.starts_with(hakobackend_core::SVC_UID_PREFIX) {
-                let scoped = a
-                    .extra
-                    .get(hakobackend_core::SVC_SCOPE)
-                    .and_then(|v| v.as_array())
-                    .is_some_and(|scopes| !scopes.is_empty());
-                if scoped {
-                    // Scope-bounded key: scopes are a BOUND, not just a
-                    // grant — no fallthrough to ordinary auth rules (#139 M2).
-                    return svc_scope_hit(&a.extra, collection, method);
-                }
-                // Unscoped key: governed by ordinary rules (legacy).
+            if is_scoped_svc(a) {
+                // Scope-bounded key: scopes are a BOUND, not just a
+                // grant — no fallthrough to ordinary auth rules (#139 M2).
+                return svc_scope_hit(&a.extra, collection, method);
             }
+            // Unscoped key: governed by ordinary rules (legacy).
         }
         let empty = CollectionPolicy::default();
         let policy = self.find(collection).unwrap_or(&empty);
         let rule = policy.slot(method, self.defaults_for(collection));
         eval(rule, auth, resource)
+    }
+
+    /// HQL execute permission (#211): may this caller run scripts at all?
+    /// Evaluated before classify; the per-statement slot gates still apply
+    /// afterwards. Absent `[hql]` section = allow (back-compat). Scoped
+    /// service keys never execute HQL (their scopes bound them to REST
+    /// collection slots — no hql scope exists); unscoped keys fall through
+    /// to the rule like ordinary authenticated callers. Doc-bound rule
+    /// kinds are load-rejected; the match arms below are defense in depth
+    /// for directly constructed policies.
+    pub fn allow_hql(&self, auth: Option<&AuthContext>) -> bool {
+        if let Some(a) = auth {
+            if is_scoped_svc(a) {
+                return false;
+            }
+        }
+        match &self.hql {
+            None => true,
+            Some(h) => match &h.execute {
+                Rule::Fields { .. } | Rule::UidSelf { .. } => false,
+                Rule::Claim { strip, .. } if !strip.is_empty() => false,
+                rule => eval(rule, auth, None),
+            },
+        }
     }
 
     /// Fields stripped from writes governed by claim rules (anti-escalation
@@ -805,6 +864,54 @@ mod tests {
         // strip list rides the rule.
         assert_eq!(p.strip_fields("profiles", Method::Update), vec!["role"]);
         assert!(p.strip_fields("profiles", Method::Get).is_empty());
+    }
+
+    /// [hql] execute gate (#211): caller-only rules decide execution
+    /// permission; absent section allows (back-compat).
+    #[test]
+    fn hql_execute_rule_gates_callers() {
+        let absent = policy("[defaults]\nread = \"deny\"\n");
+        assert!(absent.allow_hql(None));
+        assert!(absent.allow_hql(Some(&auth("local:a"))));
+        let deny = policy("[hql]\nexecute = \"deny\"\n");
+        assert!(!deny.allow_hql(None));
+        assert!(!deny.allow_hql(Some(&auth("local:a"))));
+        let authonly = policy("[hql]\nexecute = \"auth\"\n");
+        assert!(!authonly.allow_hql(None));
+        assert!(authonly.allow_hql(Some(&auth("local:a"))));
+        let claim = policy("[hql]\nexecute = \"claim:role=editor\"\n");
+        let mut ed = auth("local:ed");
+        ed.extra.insert("role".into(), json!("editor"));
+        assert!(claim.allow_hql(Some(&ed)));
+        let mut viewer = auth("local:vw");
+        viewer.extra.insert("role".into(), json!("viewer"));
+        assert!(!claim.allow_hql(Some(&viewer)));
+        assert!(!claim.allow_hql(None));
+        // Scoped service keys never execute HQL (bound to REST collection
+        // slots, #139 M2) — even under a permissive auth rule. Unscoped
+        // keys fall through like ordinary authenticated callers.
+        let mut scoped = auth("svc:key1");
+        scoped
+            .extra
+            .insert(hakobackend_core::SVC_SCOPE.into(), json!(["posts:read"]));
+        assert!(!authonly.allow_hql(Some(&scoped)));
+        let unscoped = auth("svc:key1");
+        assert!(authonly.allow_hql(Some(&unscoped)));
+    }
+
+    /// Doc-bound execute rules are load-rejected loud (#211): fields:
+    /// would defer to allow, uid=self would silently deny everyone,
+    /// strips have no write data to drop here.
+    #[test]
+    fn hql_execute_rule_rejects_doc_bound_kinds_at_load() {
+        for bad in ["fields:x=1", "claim:uid=self", "claim:role=editor !role"] {
+            let toml = format!("[hql]\nexecute = \"{bad}\"\n");
+            assert!(PolicyFile::load_str(&toml).is_err(), "{bad} must reject");
+        }
+        for good in ["public", "auth", "deny", "claim:role=editor"] {
+            let toml = format!("[hql]\nexecute = \"{good}\"\n");
+            assert!(PolicyFile::load_str(&toml).is_ok(), "{good} must load");
+        }
     }
 
     #[test]

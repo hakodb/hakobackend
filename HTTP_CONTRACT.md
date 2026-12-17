@@ -252,7 +252,17 @@ native drivers translate, the rest emulate with the same helpers
 (SELECT with point reads, expressions, TRAVERSE/MATCH/NEAR/HYBRID,
 INSERT/UPDATE/DELETE, BEGIN/COMMIT/ROLLBACK) executed in-process by the
 hako/cluster drivers; other drivers answer 501. `params` is a JSON object
-for named `$name` bindings or an array for positional `$1, $2, ...`. The
+for named `$name` bindings or an array for positional `$1, $2, ...`.
+**Two-layer close (#211):** server config `hql_enabled = false` (or
+`--no-hql`; default true) answers **404** for every caller regardless of
+policy — reloadable via `/api/admin/reload`, indistinguishable from an
+unmounted route. The policy `[hql] execute` rule (global file only, like
+identity/performance; absent = allow) gates callers before classify
+(403): only caller-only rules (`public|auth|deny|claim:<field>=<values>`
+without strips) load — doc-bound kinds (`fields:`, `claim:uid=self`)
+and strip tails reject loud at load. Scope-bounded service keys never
+execute HQL (their scopes bind them to REST collection slots); unscoped
+keys fall through to the rule like ordinary authenticated callers. The
 script is classified with the engine parser before anything runs: read
 commands take the List gate (point reads are Get-filtered per row like list
 reads), INSERT/UPDATE/DELETE take their write gates, and field-scoped write

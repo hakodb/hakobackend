@@ -112,6 +112,11 @@ pub struct Args {
     /// `read_only = true` does the same without the flag.
     #[arg(long, default_value_t = false)]
     pub read_only: bool,
+    /// Close the HQL endpoint entirely (POST /api/hql answers 404 for
+    /// every caller, policy included). Default open; file
+    /// `hql_enabled = false` does the same without the flag. Reloadable.
+    #[arg(long = "no-hql", default_value_t = false)]
+    pub no_hql: bool,
     /// Gzip responses above 1 KB (default OFF: realtime backend optimizes
     /// latency + CPU; bandwidth is the proxy's job when one fronts this).
     #[arg(long, default_value_t = false)]
@@ -186,6 +191,10 @@ pub struct UbConfig {
     /// Maintenance mode (default false; flag --read-only sets). Reads,
     /// health and session flows stay up; data writes 503. Boot-time.
     pub read_only: bool,
+    /// HQL kill-switch (default true; flag --no-hql / file false closes).
+    /// False = POST /api/hql answers 404 for every caller regardless of
+    /// policy. Hot-reloadable like read_only.
+    pub hql_enabled: bool,
     /// TTL sweeper interval seconds (default 300; 0 = off, immortal docs
     /// stay without the periodic delete pass). Boot-time (spawner).
     pub ttl_sweep_secs: u64,
@@ -529,6 +538,8 @@ struct FileConfig {
     login_lockout_secs: Option<u64>,
     #[serde(default)]
     read_only: bool,
+    /// HQL kill-switch (None = enabled; false closes the endpoint).
+    hql_enabled: Option<bool>,
     ttl_sweep_secs: Option<u64>,
     max_batch_ops: Option<u64>,
     /// File endpoints (issue #11, all file-only, boot-time): storage dir
@@ -817,6 +828,7 @@ pub fn resolve(args: &Args) -> UbConfig {
         login_max_attempts: file.login_max_attempts.unwrap_or(0),
         login_lockout_secs: file.login_lockout_secs.unwrap_or(300),
         read_only: args.read_only || file.read_only,
+        hql_enabled: !args.no_hql && file.hql_enabled.unwrap_or(true),
         ttl_sweep_secs: file.ttl_sweep_secs.unwrap_or(300),
         max_batch_ops: file.max_batch_ops.unwrap_or(1000),
         file_dir: file.file_dir,
@@ -1164,6 +1176,7 @@ limit_auth_burst = 5
 # Maintenance mode: refuse data-plane writes with 503 (migrations,
 # backups). Reads, health and session flows stay up. Boot-time.
 # read_only = false  # or --read-only
+# hql_enabled = true  # false closes POST /api/hql entirely (404 for every caller); or --no-hql. Reloadable.
 
 # Local-auth hardening (all file-only, boot-time; UB_LOCAL_* env wins
 # when set). Defaults = today's behavior.
@@ -1399,6 +1412,7 @@ pub const RELOADABLE: &[&str] = &[
     "aliases",
     "indexes",
     "read_only",
+    "hql_enabled",
     "max_batch_ops",
     "realtime_snapshot_docs",
     "realtime_events_per_sec",
@@ -1496,6 +1510,7 @@ pub fn config_snapshot(cfg: &UbConfig) -> serde_json::Value {
         "login_max_attempts": cfg.login_max_attempts,
         "login_lockout_secs": cfg.login_lockout_secs,
         "read_only": cfg.read_only,
+        "hql_enabled": cfg.hql_enabled,
         "ttl_sweep_secs": cfg.ttl_sweep_secs,
         "max_batch_ops": cfg.max_batch_ops,
         "file_dir": cfg.file_dir,
@@ -1640,6 +1655,7 @@ mod tests {
             coalesce_writes: false,
             no_local_register: false,
             read_only: false,
+            no_hql: false,
             compress: false,
             wstats: false,
             benchmark: false,
@@ -1993,6 +2009,21 @@ mod tests {
         a2.read_only = true;
         assert!(resolve(&a2).read_only);
         let _ = std::fs::remove_file(f);
+    }
+
+    #[test]
+    fn hql_enabled_defaults_on_file_and_flag_close_it() {
+        // Default open (back-compat); reloadable like read_only.
+        assert!(resolve(&args()).hql_enabled);
+        assert!(RELOADABLE.contains(&"hql_enabled"));
+        let f = write_tmp("hakobackend_hqlcfg_test.toml", "hql_enabled = false\n");
+        let mut a = args();
+        a.config = Some(f.clone());
+        assert!(!resolve(&a).hql_enabled);
+        let _ = std::fs::remove_file(f);
+        let mut a2 = args();
+        a2.no_hql = true;
+        assert!(!resolve(&a2).hql_enabled);
     }
 
     #[test]
