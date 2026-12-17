@@ -288,6 +288,21 @@ pub fn backend_cfg(admin: &str, ip: &str, op: &str, section: &str, ok: bool, det
     );
 }
 
+/// HQL execution (#203): caller, shape counts and outcome only — never
+/// parameter values or row contents (they may carry denied data).
+pub fn hql_exec(uid: &str, ip: &str, stmts: usize, rows: usize, ok: bool) {
+    emit(
+        "hql.exec",
+        &[
+            ("uid", uid.into()),
+            ("ip", ip.into()),
+            ("stmts", stmts.to_string()),
+            ("rows", rows.to_string()),
+            ("ok", ok.to_string()),
+        ],
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

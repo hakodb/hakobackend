@@ -1816,6 +1816,34 @@ impl Database for HakoDb {
     }
 
     async fn hql_execute(&self, script: &str, params: serde_json::Value) -> Result<Vec<serde_json::Value>, AppError> {
+        // Unique guard (#203 security audit): engine-level HQL writes
+        // bypass the adapter shadow claims that enforce simple unique
+        // indexes, so mutations against unique-enforced collections are
+        // refused here — REST writes carry the claim check. Reads and
+        // mutations on other collections pass through.
+        {
+            use hakodb::hql::Stmt;
+            let stmts = hakodb::hql::parse(script).map_err(|e| match e {
+                hakodb::hql::HqlError::Runtime { message, .. } => {
+                    eprintln!("[ub] hql runtime error: {message}");
+                    AppError::Internal("hql runtime error".into())
+                }
+                other => AppError::BadRequest(other.to_string()),
+            })?;
+            for s in &stmts {
+                let (coll, is_mutation) = match s {
+                    Stmt::Insert(ins) => (ins.collection.segments.join("/"), true),
+                    Stmt::Update(u) => (u.collection.segments.join("/"), true),
+                    Stmt::Delete(d) => (d.collection.segments.join("/"), true),
+                    _ => (String::new(), false),
+                };
+                if is_mutation && !self.unique_fields(&coll).is_empty() {
+                    return Err(AppError::BadRequest(format!(
+                        "hql mutations bypass unique enforcement on `{coll}`; use REST writes"
+                    )));
+                }
+            }
+        }
         let mut p = hakodb::hql::HqlParams::new();
         match &params {
             serde_json::Value::Null => {}
@@ -1849,8 +1877,12 @@ impl Database for HakoDb {
                 })
                 .map_err(|e| match e {
                     hakodb::hql::HqlError::Runtime { message, .. } => {
-                        eprintln!("[ub] hql runtime error: {message}");
-                        AppError::Internal("hql runtime error".into())
+                        if is_schema_violation(&message) {
+                            AppError::BadRequest(message)
+                        } else {
+                            eprintln!("[ub] hql runtime error: {message}");
+                            AppError::Internal("hql runtime error".into())
+                        }
                     }
                     other => AppError::BadRequest(other.to_string()),
                 })
@@ -3500,6 +3532,20 @@ mod tests {
             .await
             .unwrap();
         assert!(db.get("users", "u9").await.unwrap().is_none());
+        // Unique-enforced collection: HQL mutations refused (REST owns
+        // the shadow claim); reads still work.
+        let uspec = hakobackend_core::IndexSpec {
+            name: None,
+            fields: vec!["nationalId".into()],
+            unique: true,
+            sparse: true,
+            kind: hakobackend_core::IndexKind::Simple,
+        };
+        db.create_index("people", &uspec).await.unwrap();
+        assert!(db
+            .hql_execute("INSERT INTO people ID 'p1' VALUES {nationalId: '123'}", serde_json::Value::Null)
+            .await
+            .is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
