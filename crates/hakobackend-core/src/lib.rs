@@ -1712,9 +1712,16 @@ pub enum HqlStmtKind {
     Select,
     /// `FROM collection/id` — a single-document read.
     PointRead,
+    /// A `JOIN` command — reads **two** collections (the outer side and
+    /// the inner side); the driver classifies both, so the gateway gates
+    /// both (#231).
+    Join,
     Insert,
     Update,
     Delete,
+    /// An `UPSERT` command — inserts **or** updates, so it takes both
+    /// write gates (#231).
+    Upsert,
     Traverse,
     Match,
     Near,

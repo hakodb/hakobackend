@@ -249,10 +249,11 @@ native drivers translate, the rest emulate with the same helpers
 (identical results).
 
 **HQL (`POST /api/hql {script, params?}`):** the engine command language
-(SELECT with point reads, expressions, TRAVERSE/MATCH/NEAR/HYBRID,
-INSERT/UPDATE/DELETE, BEGIN/COMMIT/ROLLBACK) executed in-process by the
-hako/cluster drivers; other drivers answer 501. `params` is a JSON object
-for named `$name` bindings or an array for positional `$1, $2, ...`.
+(SELECT with point reads, expressions, aggregates/grouping, JOIN, TRAVERSE/
+MATCH/NEAR/HYBRID, INSERT/UPSERT/UPDATE/DELETE, BEGIN/COMMIT/ROLLBACK)
+executed in-process by the hako/cluster drivers; other drivers answer 501.
+`params` is a JSON object for named `$name` bindings or an array for
+positional `$1, $2, ...`.
 **Two-layer close (#211):** server config `hql_enabled = false` (or
 `--no-hql`; default true) answers **404** for every caller regardless of
 policy — reloadable via `/api/admin/reload`, indistinguishable from an
@@ -279,6 +280,24 @@ rules are refused (use REST for field-controlled writes) — as are
 strip-guarded write slots (`claim:... !field`: REST silently drops the
 stripped fields from writes, engine-level writes cannot be stripped here).
 Mutation scripts answer 503 in read-only mode, like every REST write.
+**The SQL surface (engine 0.26.4):** `SELECT` also answers the aggregate
+commands (`COUNT(*)`, `SUM(x)`, …), the grouped form (`GROUP BY` with
+`HAVING` over the groups) and `SELECT DISTINCT` (one row per distinct
+projection). `JOIN <outer> <inner> ON <outerF> = <innerF|_id>` is the
+engine's keyed join: the outer side is scanned, the inner side is looked up
+by its document id or by an indexed field (the engine refuses an unindexed
+inner field). `UPSERT INTO <collection> ID <id> CONFLICT <field> VALUES
+{…}` inserts the document, or updates the one that holds the conflict
+target's value. The gates follow the shape, not the keyword: a **JOIN reads
+two collections**, so **both** sides take the List gate and a denied side
+refuses the whole join (403) — a joined row is not a document, so it is never
+Get-filtered per row and a multi-collection script's unrestricted-Get rule
+applies. An **UPSERT writes**, so it takes **both** the create and the update
+write gate (a slot that may create but not update refuses it — the conflict
+branch would write) and it is refused in read-only mode (503) like every
+other mutation. The upsert's document id passes the same name-charset
+validation as an INSERT's, and the unique-index refusal above covers it too
+(engine-level writes bypass the adapter's uniqueness claims).
 Every statement's collection name and literal document id pass the same
 name-charset validation as REST routes (400); parameter-bound INSERT ids
 are validated when bound. Multi-collection

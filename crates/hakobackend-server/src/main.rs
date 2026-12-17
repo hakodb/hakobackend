@@ -6842,7 +6842,7 @@ async fn hql_handler(
     let has_mutation = stmts.iter().any(|i| {
         matches!(
             i.kind,
-            HqlStmtKind::Insert | HqlStmtKind::Update | HqlStmtKind::Delete
+            HqlStmtKind::Insert | HqlStmtKind::Update | HqlStmtKind::Delete | HqlStmtKind::Upsert
         )
     });
     if has_mutation {
@@ -6891,6 +6891,22 @@ async fn hql_handler(
                     read_colls.push(info.collection.clone());
                 }
             }
+            // A join reads TWO collections (#231): the driver classifies
+            // both sides, so both take the List gate here. Missing one
+            // would let a join read a collection the caller may not read.
+            HqlStmtKind::Join => {
+                if !info.collection.is_empty() {
+                    if !hot.policy.allow(auth.as_ref(), &pol, Method::List, None)
+                        || hot.policy.rule_is_fields(&pol, Method::List)
+                    {
+                        audit::hql_exec(&audit_uid, &caller_ip, stmts.len(), 0, false);
+                        return forbidden();
+                    }
+                    if !read_colls.contains(&info.collection) {
+                        read_colls.push(info.collection.clone());
+                    }
+                }
+            }
             // Mutation gates (#208): slot allow on auth context alone
             // (REST parity for public/auth/claim rules; UidSelf needs the
             // doc id and fails closed with no resource). Fields-ruled
@@ -6924,15 +6940,38 @@ async fn hql_handler(
                     return forbidden();
                 }
             }
+            // An upsert inserts OR updates (#231): both write slots must
+            // allow it — a collection that may be created but not updated
+            // refuses the upsert (the conflict branch would write).
+            HqlStmtKind::Upsert => {
+                if !hot.policy.allow(auth.as_ref(), &pol, Method::Create, None)
+                    || hot.policy.rule_is_fields(&pol, Method::Create)
+                    || !hot.policy.strip_fields(&pol, Method::Create).is_empty()
+                    || !hot.policy.allow(auth.as_ref(), &pol, Method::Update, None)
+                    || hot.policy.rule_is_fields(&pol, Method::Update)
+                    || !hot.policy.strip_fields(&pol, Method::Update).is_empty()
+                {
+                    audit::hql_exec(&audit_uid, &caller_ip, stmts.len(), 0, false);
+                    return forbidden();
+                }
+            }
             HqlStmtKind::Begin | HqlStmtKind::Commit | HqlStmtKind::Rollback => {}
         }
     }
     // Per-row Get filtering needs one read collection to filter against.
     // Multi-collection read scripts require unrestricted Get on every read
     // collection; otherwise refuse before anything executes.
+    //
+    // A JOIN is always a multi-collection read (#231): its row is a JOINED
+    // row (the outer document + the inner document's fields), not a
+    // document, so the per-row Get filter cannot judge it. A self-join
+    // (one collection on both sides) would otherwise slip into the
+    // single-collection path and expose the inner side's fields under a
+    // per-document rule — so the join takes the strict path.
+    let has_join = stmts.iter().any(|i| i.kind == HqlStmtKind::Join);
     let filter_coll: Option<String> = if read_colls.is_empty() {
         None
-    } else if distinct.len() == 1 {
+    } else if distinct.len() == 1 && !has_join {
         Some(read_colls[0].clone())
     } else {
         for c in &read_colls {
@@ -13135,6 +13174,97 @@ mod tests {
             call(editor(), "INSERT INTO users ID 'e1' VALUES {name: 'Ed'}", None).await.status(),
             StatusCode::OK
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// HQL 0.26.4 surface (#231): a JOIN reads TWO collections (both
+    /// take the List gate — a denied side refuses the whole join), an
+    /// UPSERT takes the create+update write gates (a create-only slot
+    /// refuses it), and read-only mode refuses the new mutation.
+    #[tokio::test]
+    async fn hql_handler_join_and_upsert_gates() {
+        use axum::body::to_bytes;
+        use axum::response::IntoResponse as _;
+        let dir = std::env::temp_dir().join(format!("hakobackend_hqlnew_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pol = dir.join("policy.toml");
+        std::fs::write(
+            &pol,
+            "[defaults]\nread = \"public\"\nwrite = \"public\"\n\n\
+             [collections.secret]\nread = \"deny\"\nwrite = \"deny\"\n\n\
+             [collections.partial]\ncreate = \"public\"\nupdate = \"deny\"\n",
+        )
+        .unwrap();
+        let raw: Arc<dyn Database> =
+            Arc::new(HakoDb::open(dir.join("h.ub").to_string_lossy().as_ref()).unwrap());
+        let policy_hot = Arc::new(PolicyHot::new(Some(pol.to_string_lossy().into_owned())));
+        let chain_root: Arc<AuthChain> =
+            Arc::new(open_chain(&AuthSpec::Off, None, None).expect("off chain builds"));
+        let dbs: HashMap<String, Arc<dyn Database>> =
+            HashMap::from([("default".to_string(), raw.clone())]);
+        let st = finish_state(raw.clone(), dbs, policy_hot, chain_root, dir.clone()).await;
+        let call = |script: &'static str| {
+            let st2 = st.clone();
+            async move {
+                hql_handler(
+                    State(st2),
+                    Extension(None),
+                    axum::http::HeaderMap::new(),
+                    Query(std::collections::HashMap::<String, String>::new()),
+                    Json(HqlBody { script: script.to_string(), params: None }),
+                )
+                .await
+                .into_response()
+            }
+        };
+        // Fixtures: a user pointing at an order, and the order itself.
+        assert_eq!(
+            call("INSERT INTO users ID 'u1' VALUES {name: 'Alice', orderId: 'o1'}").await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            call("INSERT INTO orders ID 'o1' VALUES {total: 42}").await.status(),
+            StatusCode::OK
+        );
+        // The join works: both sides are readable, and the joined row
+        // carries the inner side's fields in the reserved namespace.
+        let res = call("JOIN users orders ON orderId = _id").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("Alice"), "the outer side is in the row: {text}");
+        assert!(text.contains("_inner_total"), "the inner side is in the row: {text}");
+        // A denied side refuses the WHOLE join (both sides are gated).
+        assert_eq!(
+            call("JOIN users secret ON orderId = _id").await.status(),
+            StatusCode::FORBIDDEN
+        );
+        // The upsert writes: allowed when both write slots allow it.
+        let res = call("UPSERT INTO users ID 'u2' CONFLICT email VALUES {email: 'a@b', name: 'Bob'}").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("inserted"));
+        // An upsert into a create-only slot refuses (the conflict branch
+        // would update a document the caller may not update).
+        assert_eq!(
+            call("UPSERT INTO partial ID 'p1' CONFLICT email VALUES {email: 'c@d', name: 'Cal'}").await.status(),
+            StatusCode::FORBIDDEN
+        );
+        // A denied collection refuses the upsert outright.
+        assert_eq!(
+            call("UPSERT INTO secret ID 's1' CONFLICT email VALUES {email: 'e@f', name: 'Eve'}").await.status(),
+            StatusCode::FORBIDDEN
+        );
+        // Read-only mode: the new mutation is 503 (REST parity), the
+        // join (a read) still runs.
+        st.read_only.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            call("UPSERT INTO users ID 'u3' CONFLICT email VALUES {email: 'g@h', name: 'Gil'}").await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(call("JOIN users orders ON orderId = _id").await.status(), StatusCode::OK);
+        st.read_only.store(false, std::sync::atomic::Ordering::Relaxed);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
