@@ -1730,6 +1730,11 @@ pub struct HqlStmtInfo {
     /// Logical collection name (joined path segments; empty for
     /// transaction markers).
     pub collection: String,
+    /// Literal document id where the statement carries one statically:
+    /// the point-read segment (`FROM coll/id`) and a literal-string
+    /// INSERT id. `None` when the id is parameter-bound (resolved at
+    /// execution) or the statement kind has no id.
+    pub doc_id: Option<String>,
 }
 
 /// One replica's health row (#37): lag in write-micros vs the writer.
