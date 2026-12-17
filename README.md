@@ -6,6 +6,7 @@ Universal HTTP backend gateway + plug-and-play databases (Rust + Axum)
 Successor to the legacy backend — wire-protocol compatible so existing SDKs keep working.
 
 - Full design notes: [`KAJIAN.md`](KAJIAN.md)
+- Development direction (umbrella): [`DIRECTION.md`](DIRECTION.md)
 - Database addon contract: [`DRIVER_CONTRACT.md`](DRIVER_CONTRACT.md) (+ `driver.example.toml`)
 - Auth provider contract: [`AUTH_CONTRACT.md`](AUTH_CONTRACT.md) (+ `custom.example.toml`)
 - HTTP translation contract: [`HTTP_CONTRACT.md`](HTTP_CONTRACT.md)
