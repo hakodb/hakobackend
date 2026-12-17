@@ -133,6 +133,15 @@ The query-language endpoint runs the same policy file through the same
 auth middleware (Bearer/cookie identity, host gate, global limiter,
 JSON body cap); there is no panel or service identity for scripts.
 
+- **Two-layer close.** `hql_enabled = false` in server config (or
+  `--no-hql`) answers 404 for every caller regardless of policy —
+  reloadable, and only the operator-controlled config can re-enable it
+  (a policy editor cannot). The policy `[hql] execute` rule (absent =
+  allow; global file only) gates callers before classify; only
+  caller-only rule kinds load (`fields:`/`claim:uid=self`/strips reject
+  loud at load, since they would silently mis-decide). Scope-bounded
+  service keys never execute HQL — their `collection:read|write` scopes
+  bind them to REST slots, so they cannot widen into script execution.
 - **Classify before execute.** The whole script is parsed up front and
   every statement is gated by slot — List for reads (point reads
   Get-filtered per row afterwards), Create/Update/Delete for mutations —

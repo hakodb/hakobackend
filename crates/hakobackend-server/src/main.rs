@@ -133,6 +133,9 @@ struct AppState {
     /// Maintenance mode: data-plane writes 503 (migrations/backups).
     /// Reads, health and session flows stay up. Atomic: reload swaps it.
     read_only: Arc<std::sync::atomic::AtomicBool>,
+    /// HQL kill-switch (#211): false = POST /api/hql answers 404 for every
+    /// caller regardless of policy. Atomic: reload swaps it.
+    hql_enabled: Arc<std::sync::atomic::AtomicBool>,
     /// Batch/transaction op cap (larger payloads 400). Atomic: reload swaps it.
     max_batch_ops: Arc<std::sync::atomic::AtomicU64>,
     /// Readiness verdict cache (see ready()): LB probes poll constantly
@@ -1239,6 +1242,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         )),
         local_register: cfg.local_register,
         read_only: Arc::new(std::sync::atomic::AtomicBool::new(cfg.read_only)),
+        hql_enabled: Arc::new(std::sync::atomic::AtomicBool::new(cfg.hql_enabled)),
         max_batch_ops: Arc::new(std::sync::atomic::AtomicU64::new(cfg.max_batch_ops)),
         ready_cache: Arc::new(std::sync::Mutex::new(None)),
         files: Arc::new(files::FileConf::from_cfg(
@@ -3238,6 +3242,7 @@ async fn reload(State(s): State<AppState>, Extension(auth): Extension<Option<Aut
     // (Sweep interval rides via open_driver above; already-running
     // pollers keep their spawn-time interval until churn.)
     s.read_only.store(cfg.read_only, std::sync::atomic::Ordering::Relaxed);
+    s.hql_enabled.store(cfg.hql_enabled, std::sync::atomic::Ordering::Relaxed);
     s.max_batch_ops
         .store(cfg.max_batch_ops, std::sync::atomic::Ordering::Relaxed);
     *s.rt_caps.write().unwrap() = realtime::RtCaps {
@@ -6524,7 +6529,10 @@ struct HqlBody {
 /// field conditions/stripping are REST-handler concerns, so use REST for
 /// field-controlled writes. Mutation scripts 503 under `read_only`
 /// (#208, REST parity), and every statement's collection/id names pass
-/// the same `valid_names` charset gate as REST routes.
+/// the same `valid_names` charset gate as REST routes. Two-layer close
+/// (#211): the server kill-switch (`hql_enabled = false`) answers 404
+/// for every caller, and the policy `[hql] execute` rule gates callers
+/// before classify (403) — both before any statement runs.
 /// `?db=` selects the database like every other route.
 async fn hql_handler(
     State(s): State<AppState>,
@@ -6536,6 +6544,15 @@ async fn hql_handler(
     use hakobackend_core::HqlStmtKind;
     let audit_uid = auth.as_ref().map(|a| a.uid.clone()).unwrap_or_else(|| "anon".to_string());
     let caller_ip = audit_ip(&headers, s.limits.trust_proxy);
+    // Kill-switch (#211): operator-closed endpoint answers 404 for every
+    // caller — indistinguishable from an unmounted route, policy and
+    // admin included. Audited like every other refusal (0 statements:
+    // nothing was classified). Checked BEFORE the size guard: a closed
+    // endpoint must not leak its existence through a 400 on big scripts.
+    if !s.hql_enabled.load(std::sync::atomic::Ordering::Relaxed) {
+        audit::hql_exec(&audit_uid, &caller_ip, 0, 0, false);
+        return err(StatusCode::NOT_FOUND, "not found");
+    }
     if body.script.chars().count() > 65_536 {
         return err(StatusCode::BAD_REQUEST, "hql script too large");
     }
@@ -6548,6 +6565,13 @@ async fn hql_handler(
         Ok(h) => h,
         Err(r) => return r,
     };
+    // Policy execute gate (#211): per-caller permission to run scripts at
+    // all, before classify (no parse oracle for denied callers). The
+    // per-statement slot gates below still apply afterwards.
+    if !hot.policy.allow_hql(auth.as_ref()) {
+        audit::hql_exec(&audit_uid, &caller_ip, 0, 0, false);
+        return forbidden();
+    }
     let stmts = match dbh.hql_classify(&body.script).await {
         Ok(v) => v,
         Err(e) => return driver_err(e),
@@ -11890,7 +11914,7 @@ mod tests {
                 trust_proxy: false, tls_cert: None, tls_key: None, validate: false,
                 print_default_config: false, coalesce_writes: false,
                 compress: false, body_limit_mb: None, cors_allowed_origins: vec![],
-                no_local_register: false, read_only: false,
+                no_local_register: false, read_only: false, no_hql: false,
                 wstats: false, benchmark: false, sock: None, http2: false,
                 sync_serve: None, sync_peer: vec![], allowed_hosts: vec![],
             }),
@@ -11924,6 +11948,7 @@ mod tests {
             login_guard: Arc::new(loginguard::LoginGuard::new(0, 300)),
             local_register: true,
             read_only: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            hql_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             max_batch_ops: Arc::new(std::sync::atomic::AtomicU64::new(1000)),
             ready_cache: Arc::new(std::sync::Mutex::new(None)),
             rt_caps: Arc::new(std::sync::RwLock::new(realtime::RtCaps::default())),
@@ -12536,6 +12561,202 @@ mod tests {
         // The refusal is slot-scoped: the same caller writes elsewhere.
         assert_eq!(
             call(editor(), "INSERT INTO users ID 'e1' VALUES {name: 'Ed'}", None).await.status(),
+            StatusCode::OK
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// HQL two-layer close (#211): policy execute="deny" refuses every
+    /// caller (403, reads and writes); the server kill-switch wins over
+    /// policy (404, indistinguishable from an absent route).
+    #[tokio::test]
+    async fn hql_handler_kill_switch_and_policy_deny() {
+        use axum::response::IntoResponse as _;
+        let dir = std::env::temp_dir().join(format!("hakobackend_hqlkill_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pol = dir.join("policy.toml");
+        std::fs::write(
+            &pol,
+            "[defaults]\nread = \"public\"\nwrite = \"public\"\n\n[hql]\nexecute = \"deny\"\n",
+        )
+        .unwrap();
+        let raw: Arc<dyn Database> =
+            Arc::new(HakoDb::open(dir.join("h.ub").to_string_lossy().as_ref()).unwrap());
+        let policy_hot = Arc::new(PolicyHot::new(Some(pol.to_string_lossy().into_owned())));
+        let chain_root: Arc<AuthChain> =
+            Arc::new(open_chain(&AuthSpec::Off, None, None).expect("off chain builds"));
+        let dbs: HashMap<String, Arc<dyn Database>> =
+            HashMap::from([("default".to_string(), raw.clone())]);
+        let st = finish_state(raw.clone(), dbs, policy_hot, chain_root, dir.clone()).await;
+        let call = |script: String| {
+            let st2 = st.clone();
+            async move {
+                hql_handler(
+                    State(st2),
+                    Extension(None),
+                    axum::http::HeaderMap::new(),
+                    Query(std::collections::HashMap::<String, String>::new()),
+                    Json(HqlBody { script, params: None }),
+                )
+                .await
+                .into_response()
+            }
+        };
+        // Policy deny: reads and writes refused before classify.
+        assert_eq!(
+            call("SELECT * FROM users".to_string()).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call("INSERT INTO users ID 'u1' VALUES {name: 'A'}".to_string()).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        // Kill-switch wins over policy.
+        st.hql_enabled.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            call("SELECT * FROM users".to_string()).await.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            call("INSERT INTO users ID 'u1' VALUES {name: 'A'}".to_string()).await.status(),
+            StatusCode::NOT_FOUND
+        );
+        // A closed endpoint stays indistinguishable from an unmounted
+        // route: even an oversized script answers 404, not 400.
+        let big = "x".repeat(65_537);
+        assert_eq!(call(big).await.status(), StatusCode::NOT_FOUND);
+        // Re-enabled: the size guard applies again (400), then policy deny.
+        st.hql_enabled.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(call("x".repeat(65_537)).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            call("SELECT * FROM users".to_string()).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// HQL execute rule per caller (#211): claim matching decides;
+    /// scoped service keys never execute, unscoped keys fall through.
+    #[tokio::test]
+    async fn hql_handler_hql_claim_and_svc() {
+        use axum::response::IntoResponse as _;
+        // State 1: execute = claim:role=editor.
+        let dir = std::env::temp_dir().join(format!("hakobackend_hqlclaim_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pol = dir.join("policy.toml");
+        std::fs::write(
+            &pol,
+            "[defaults]\nread = \"public\"\nwrite = \"public\"\n\n[hql]\nexecute = \"claim:role=editor\"\n",
+        )
+        .unwrap();
+        let raw: Arc<dyn Database> =
+            Arc::new(HakoDb::open(dir.join("h.ub").to_string_lossy().as_ref()).unwrap());
+        let policy_hot = Arc::new(PolicyHot::new(Some(pol.to_string_lossy().into_owned())));
+        let chain_root: Arc<AuthChain> =
+            Arc::new(open_chain(&AuthSpec::Off, None, None).expect("off chain builds"));
+        let dbs: HashMap<String, Arc<dyn Database>> =
+            HashMap::from([("default".to_string(), raw.clone())]);
+        let st = finish_state(raw.clone(), dbs, policy_hot, chain_root, dir.clone()).await;
+        let editor = || {
+            Some(AuthContext {
+                uid: "local:ed".into(),
+                extra: [("role".to_string(), serde_json::json!("editor"))]
+                    .into_iter()
+                    .collect(),
+            })
+        };
+        let plain = || {
+            Some(AuthContext {
+                uid: "local:vw".into(),
+                extra: Default::default(),
+            })
+        };
+        let call = |auth: Option<AuthContext>, script: &'static str| {
+            let st2 = st.clone();
+            async move {
+                hql_handler(
+                    State(st2),
+                    Extension(auth),
+                    axum::http::HeaderMap::new(),
+                    Query(std::collections::HashMap::<String, String>::new()),
+                    Json(HqlBody { script: script.to_string(), params: None }),
+                )
+                .await
+                .into_response()
+            }
+        };
+        assert_eq!(
+            call(editor(), "INSERT INTO users ID 'e1' VALUES {name: 'Ed'}").await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(call(editor(), "SELECT * FROM users").await.status(), StatusCode::OK);
+        assert_eq!(
+            call(None, "INSERT INTO users ID 'a1' VALUES {name: 'An'}").await.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(plain(), "INSERT INTO users ID 'v1' VALUES {name: 'Vw'}").await.status(),
+            StatusCode::FORBIDDEN
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        // State 2: execute = "auth" — service-key behavior.
+        let dir = std::env::temp_dir().join(format!("hakobackend_hqlsvc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pol = dir.join("policy.toml");
+        std::fs::write(
+            &pol,
+            "[defaults]\nread = \"public\"\nwrite = \"public\"\n\n[hql]\nexecute = \"auth\"\n",
+        )
+        .unwrap();
+        let raw: Arc<dyn Database> =
+            Arc::new(HakoDb::open(dir.join("h.ub").to_string_lossy().as_ref()).unwrap());
+        let policy_hot = Arc::new(PolicyHot::new(Some(pol.to_string_lossy().into_owned())));
+        let chain_root: Arc<AuthChain> =
+            Arc::new(open_chain(&AuthSpec::Off, None, None).expect("off chain builds"));
+        let dbs: HashMap<String, Arc<dyn Database>> =
+            HashMap::from([("default".to_string(), raw.clone())]);
+        let st = finish_state(raw.clone(), dbs, policy_hot, chain_root, dir.clone()).await;
+        let scoped_svc = || {
+            Some(AuthContext {
+                uid: "svc:key1".into(),
+                extra: [(hakobackend_core::SVC_SCOPE.to_string(), serde_json::json!(["users:write"]))]
+                    .into_iter()
+                    .collect(),
+            })
+        };
+        let unscoped_svc = || {
+            Some(AuthContext {
+                uid: "svc:key1".into(),
+                extra: Default::default(),
+            })
+        };
+        let call = |auth: Option<AuthContext>, script: &'static str| {
+            let st2 = st.clone();
+            async move {
+                hql_handler(
+                    State(st2),
+                    Extension(auth),
+                    axum::http::HeaderMap::new(),
+                    Query(std::collections::HashMap::<String, String>::new()),
+                    Json(HqlBody { script: script.to_string(), params: None }),
+                )
+                .await
+                .into_response()
+            }
+        };
+        assert_eq!(
+            call(None, "INSERT INTO users ID 'a1' VALUES {name: 'An'}").await.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(scoped_svc(), "INSERT INTO users ID 's1' VALUES {name: 'Sc'}").await.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(unscoped_svc(), "INSERT INTO users ID 's2' VALUES {name: 'Un'}").await.status(),
             StatusCode::OK
         );
         let _ = std::fs::remove_dir_all(&dir);

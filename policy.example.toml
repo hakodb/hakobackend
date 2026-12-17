@@ -17,6 +17,13 @@ users_collection = "users"
 # User-doc fields minted into token claims for claim:/fields: rules.
 # attrs = ["role", "department"]
 
+# HQL gateway (#211): who may run POST /api/hql scripts at all, before
+# per-collection gates. Absent = allow. Caller-only rules only:
+# public|auth|deny|claim:<field>=<values> (no fields:/uid=self/!strip).
+# Server config hql_enabled=false closes the endpoint entirely (404).
+# [hql]
+# execute = "claim:role=superadmin"
+
 [defaults]
 read = "public"
 write = "deny"

@@ -93,6 +93,11 @@ data = "./data/hako.ub"
 # Leave empty (= open dev mode) only for local development.
 rules = "./policy.toml"
 
+# HQL kill-switch (#211): false closes POST /api/hql for every caller
+# (404, policy cannot override). Default true. Reloadable via admin reload;
+# also --no-hql. The policy [hql] execute rule narrows callers further.
+# hql_enabled = false
+
 # Ready-made indexes: created at startup + reload (per-item failure = WARN).
 # RULE: index every field you filter or order_by (nothing is inferred —
 # unindexed order+limit is a full scan; see HTTP_CONTRACT §3).
