@@ -127,7 +127,9 @@ binaries are built by the release workflow; source builds are also supported.
 - **Close the query-language endpoint while the server runs:** set `hql_enabled = false` in the
   config (or `--no-hql`) and `POST /api/admin/reload` — `POST /api/hql` then answers 404 for every
   caller, indistinguishable from an unmounted route; re-enable the same way. The policy can narrow
-  who may run scripts with `[hql] execute` (absent = allow, caller-only rules only).
+  who may run scripts with `[hql] execute` (absent = allow, caller-only rules only); per database,
+  that rule may only tighten the global one (`[db_hql."app1"]`, or the `[hql]` section of that
+  database's own policy file).
 - Lists are filtered per document (replaces the `server.ts:233` loop in the legacy backend).
 - **2-layer flood protection (no redis):** loose global + strict `/api/auth/*`,
   honest 429 + `Retry-After`, `/api/health` exempt. Numbers hot-reload via reload.

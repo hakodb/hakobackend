@@ -298,9 +298,19 @@ pub struct PolicyFile {
     /// User-owned identity config (user collection, role/owner fields).
     #[serde(default)]
     pub identity: Identity,
-    /// HQL execute permission (global file only, like identity/performance).
+    /// HQL execute permission — the global floor for every database.
+    /// Absent = allow (back-compat). A per-database rule may only TIGHTEN
+    /// it (see [`PolicyFile::allow_hql`]); the global rule can never be
+    /// widened by a per-db one.
     #[serde(default)]
     pub hql: Option<HqlSection>,
+    /// Per-database HQL execute permission (#220): the rule that applies
+    /// to one named database. Filled by the server's policy loader from
+    /// that database's own policy file (`[hql] execute = ...`), or
+    /// declared in the global file as `[db_hql."app1"]`. One slot per db:
+    /// two sources for the same db refuse to load (loudly).
+    #[serde(default)]
+    pub db_hql: HashMap<String, HqlSection>,
     #[serde(default)]
     pub defaults: Defaults,
     #[serde(default)]
@@ -355,6 +365,7 @@ impl PolicyFile {
         Self {
             identity: Identity::default(),
             hql: None,
+            db_hql: HashMap::new(),
             defaults: Defaults {
                 read: Rule::Public,
                 write: Rule::Public,
@@ -378,15 +389,12 @@ impl PolicyFile {
         // (fields: defers to true, uid=self needs a doc id, strips have
         // no write data to drop). Reject loud like removed rules.
         if let Some(h) = &pf.hql {
-            match &h.execute {
-                Rule::Public | Rule::Auth | Rule::Deny => {}
-                Rule::Claim { strip, .. } if strip.is_empty() => {}
-                other => {
-                    return Err(format!(
-                        "invalid [hql] execute rule {other:?}: only public|auth|deny|claim:<field>=<values> without !strip"
-                    ))
-                }
-            }
+            check_hql_rule(&h.execute, "[hql]")?;
+        }
+        // Per-db rules (#220) obey the same restriction — a per-db rule
+        // that decides on a document would mis-decide just as silently.
+        for (db, h) in &pf.db_hql {
+            check_hql_rule(&h.execute, &format!("[db_hql.\"{db}\"]"))?;
         }
         Ok(pf)
     }
@@ -465,27 +473,37 @@ impl PolicyFile {
         eval(rule, auth, resource)
     }
 
-    /// HQL execute permission (#211): may this caller run scripts at all?
-    /// Evaluated before classify; the per-statement slot gates still apply
-    /// afterwards. Absent `[hql]` section = allow (back-compat). Scoped
-    /// service keys never execute HQL (their scopes bound them to REST
-    /// collection slots — no hql scope exists); unscoped keys fall through
-    /// to the rule like ordinary authenticated callers. Doc-bound rule
-    /// kinds are load-rejected; the match arms below are defense in depth
-    /// for directly constructed policies.
-    pub fn allow_hql(&self, auth: Option<&AuthContext>) -> bool {
+    /// HQL execute permission (#211, #220): may this caller run scripts on
+    /// this database at all? Evaluated before classify; the per-statement
+    /// slot gates still apply afterwards.
+    ///
+    /// Effective permission = the **global** rule AND the **per-db** rule
+    /// (#220): a per-db rule can only tighten, never widen — the global
+    /// rule stays the floor for every database, and two `claim:` rules on
+    /// different fields must BOTH hold. Absent per-db rule = the global
+    /// rule alone (a named db inherits it).
+    ///
+    /// Scoped service keys never execute HQL (their scopes bind them to
+    /// REST collection slots — no hql scope exists); unscoped keys fall
+    /// through to the rule like ordinary authenticated callers. Doc-bound
+    /// rule kinds are load-rejected; the match arms below are defense in
+    /// depth for directly constructed policies.
+    pub fn allow_hql(&self, auth: Option<&AuthContext>, db: &str) -> bool {
         if let Some(a) = auth {
             if is_scoped_svc(a) {
                 return false;
             }
         }
-        match &self.hql {
+        // Global conjunct — the floor for every database.
+        if let Some(h) = &self.hql {
+            if !hql_rule_allows(&h.execute, auth) {
+                return false;
+            }
+        }
+        // Per-db conjunct — may only tighten.
+        match self.db_hql.get(db) {
             None => true,
-            Some(h) => match &h.execute {
-                Rule::Fields { .. } | Rule::UidSelf { .. } => false,
-                Rule::Claim { strip, .. } if !strip.is_empty() => false,
-                rule => eval(rule, auth, None),
-            },
+            Some(h) => hql_rule_allows(&h.execute, auth),
         }
     }
 
@@ -555,6 +573,31 @@ impl PolicyFile {
     /// flag is set. PATCH merge always reads (it needs the base).
     pub fn skip_read_before_write(&self, _collection: &str, _method: Method) -> bool {
         self.performance.skip_read_before_write
+    }
+}
+
+/// One HQL conjunct (#211, #220): caller-only rule kinds decide on the
+/// caller alone. Doc-bound kinds (fields:, claim:uid=self) and strip
+/// tails are rejected loud at load; here they fail closed (defense in
+/// depth for directly constructed policies).
+fn hql_rule_allows(rule: &Rule, auth: Option<&AuthContext>) -> bool {
+    match rule {
+        Rule::Fields { .. } | Rule::UidSelf { .. } => false,
+        Rule::Claim { strip, .. } if !strip.is_empty() => false,
+        rule => eval(rule, auth, None),
+    }
+}
+
+/// HQL execute rule kind restriction (#211): only caller-only rules make
+/// sense — the execute gate decides on the caller alone, before any
+/// document is in hand. `where_` names the section for the error.
+fn check_hql_rule(rule: &Rule, where_: &str) -> Result<(), String> {
+    match rule {
+        Rule::Public | Rule::Auth | Rule::Deny => Ok(()),
+        Rule::Claim { strip, .. } if strip.is_empty() => Ok(()),
+        other => Err(format!(
+            "invalid {where_} execute rule {other:?}: only public|auth|deny|claim:<field>=<values> without !strip"
+        )),
     }
 }
 
@@ -867,26 +910,30 @@ mod tests {
     }
 
     /// [hql] execute gate (#211): caller-only rules decide execution
-    /// permission; absent section allows (back-compat).
+    /// permission; absent section allows (back-compat). The global rule
+    /// is the floor for every database (#220).
     #[test]
     fn hql_execute_rule_gates_callers() {
         let absent = policy("[defaults]\nread = \"deny\"\n");
-        assert!(absent.allow_hql(None));
-        assert!(absent.allow_hql(Some(&auth("local:a"))));
+        assert!(absent.allow_hql(None, "default"));
+        assert!(absent.allow_hql(Some(&auth("local:a")), "default"));
         let deny = policy("[hql]\nexecute = \"deny\"\n");
-        assert!(!deny.allow_hql(None));
-        assert!(!deny.allow_hql(Some(&auth("local:a"))));
+        assert!(!deny.allow_hql(None, "default"));
+        assert!(!deny.allow_hql(Some(&auth("local:a")), "default"));
         let authonly = policy("[hql]\nexecute = \"auth\"\n");
-        assert!(!authonly.allow_hql(None));
-        assert!(authonly.allow_hql(Some(&auth("local:a"))));
+        assert!(!authonly.allow_hql(None, "default"));
+        assert!(authonly.allow_hql(Some(&auth("local:a")), "default"));
         let claim = policy("[hql]\nexecute = \"claim:role=editor\"\n");
         let mut ed = auth("local:ed");
         ed.extra.insert("role".into(), json!("editor"));
-        assert!(claim.allow_hql(Some(&ed)));
+        assert!(claim.allow_hql(Some(&ed), "default"));
         let mut viewer = auth("local:vw");
         viewer.extra.insert("role".into(), json!("viewer"));
-        assert!(!claim.allow_hql(Some(&viewer)));
-        assert!(!claim.allow_hql(None));
+        assert!(!claim.allow_hql(Some(&viewer), "default"));
+        assert!(!claim.allow_hql(None, "default"));
+        // The global floor applies to every database, not just the default.
+        assert!(!deny.allow_hql(None, "app1"));
+        assert!(!claim.allow_hql(Some(&viewer), "app1"));
         // Scoped service keys never execute HQL (bound to REST collection
         // slots, #139 M2) — even under a permissive auth rule. Unscoped
         // keys fall through like ordinary authenticated callers.
@@ -894,9 +941,53 @@ mod tests {
         scoped
             .extra
             .insert(hakobackend_core::SVC_SCOPE.into(), json!(["posts:read"]));
-        assert!(!authonly.allow_hql(Some(&scoped)));
+        assert!(!authonly.allow_hql(Some(&scoped), "default"));
         let unscoped = auth("svc:key1");
-        assert!(authonly.allow_hql(Some(&unscoped)));
+        assert!(authonly.allow_hql(Some(&unscoped), "default"));
+    }
+
+    /// Per-db HQL permission (#220): effective = global AND per-db, so a
+    /// per-db rule can only tighten — never widen — and two claim rules on
+    /// different fields must BOTH hold.
+    #[test]
+    fn hql_per_db_rule_tightens_global() {
+        // Global absent + per-db deny: only that database is closed.
+        let p = PolicyFile::load_str("[db_hql.\"app1\"]\nexecute = \"deny\"\n").unwrap();
+        assert!(!p.allow_hql(None, "app1"));
+        assert!(p.allow_hql(None, "default"));
+        assert!(p.allow_hql(None, "app2"));
+        // Global deny is the floor: a per-db "public" cannot widen it.
+        let p = PolicyFile::load_str(
+            "[hql]\nexecute = \"deny\"\n[db_hql.\"app1\"]\nexecute = \"public\"\n",
+        )
+        .unwrap();
+        assert!(!p.allow_hql(None, "app1"));
+        assert!(!p.allow_hql(None, "default"));
+        // Global claim AND per-db claim (different fields): both must hold.
+        let p = PolicyFile::load_str(
+            "[hql]\nexecute = \"claim:role=editor\"\n[db_hql.\"app1\"]\nexecute = \"claim:team=core\"\n",
+        )
+        .unwrap();
+        let mut both = auth("local:u1");
+        both.extra.insert("role".into(), json!("editor"));
+        both.extra.insert("team".into(), json!("core"));
+        assert!(p.allow_hql(Some(&both), "app1"));
+        let mut only_role = auth("local:u2");
+        only_role.extra.insert("role".into(), json!("editor"));
+        assert!(!p.allow_hql(Some(&only_role), "app1"));
+        let mut only_team = auth("local:u3");
+        only_team.extra.insert("team".into(), json!("core"));
+        assert!(!p.allow_hql(Some(&only_team), "app1"));
+        // The global conjunct applies to the named db too.
+        assert!(!p.allow_hql(None, "app1"));
+        // Other databases keep the global rule alone.
+        assert!(p.allow_hql(Some(&only_role), "default"));
+        assert!(!p.allow_hql(Some(&only_team), "default"));
+        // Per-db rule alone: only the named database is restricted.
+        let p = PolicyFile::load_str("[db_hql.\"app1\"]\nexecute = \"claim:team=core\"\n").unwrap();
+        assert!(p.allow_hql(Some(&only_role), "default"));
+        assert!(!p.allow_hql(Some(&only_role), "app1"));
+        assert!(p.allow_hql(Some(&both), "app1"));
     }
 
     /// Doc-bound execute rules are load-rejected loud (#211): fields:
@@ -910,6 +1001,21 @@ mod tests {
         }
         for good in ["public", "auth", "deny", "claim:role=editor"] {
             let toml = format!("[hql]\nexecute = \"{good}\"\n");
+            assert!(PolicyFile::load_str(&toml).is_ok(), "{good} must load");
+        }
+    }
+
+    /// Per-db execute rules obey the same caller-only restriction (#220):
+    /// a doc-bound kind would mis-decide just as silently as in the
+    /// global section.
+    #[test]
+    fn hql_per_db_rule_rejects_doc_bound_kinds_at_load() {
+        for bad in ["fields:x=1", "claim:uid=self", "claim:role=editor !role"] {
+            let toml = format!("[db_hql.\"app1\"]\nexecute = \"{bad}\"\n");
+            assert!(PolicyFile::load_str(&toml).is_err(), "{bad} must reject");
+        }
+        for good in ["public", "auth", "deny", "claim:role=editor"] {
+            let toml = format!("[db_hql.\"app1\"]\nexecute = \"{good}\"\n");
             assert!(PolicyFile::load_str(&toml).is_ok(), "{good} must load");
         }
     }
