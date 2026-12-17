@@ -89,6 +89,12 @@ resolve/DPoP/CSRF. Policy arm allows on scope hit; policy.toml untouched
 (`deny/deny` stays denying for everyone else). Empty keys = off.
 Rotation: add key, `POST /api/admin/reload`, drop old.
 
+A scope names a **policy namespace**: a bare scope (`users:read`) reaches
+the default database, a dotted scope (`app1.users:read`) the named one
+(dots are illegal inside a collection segment, so the split is
+unambiguous). A scope naming a database that is not configured can never
+match — the boot log names it (#222).
+
 ## 6. DPoP (RFC 9449, `local` tokens)
 
 A stolen token is unusable without the private key. Mode via env `UB_LOCAL_DPOP`

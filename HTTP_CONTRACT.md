@@ -597,6 +597,10 @@ today's behavior exactly.
   only). Alias merge is per-key: `db` = alias-wins (pinned db cannot
   be escaped via the request query), `options` = request-wins.
   Cursors are db-scoped by contract.
+- Service-key scopes are database-qualified: a bare scope (`users:read`)
+  reaches the default database, a dotted scope (`app1.users:read`) the
+  named one. A scope naming a database that is not configured is dead
+  config — the boot log names it (#222).
 - Realtime lanes partition by database (dotted bus names); WS
   subscribe takes a per-message `db`, SSE reads URL `?db=`.
 - Files: metadata lives in the addressed db's collection; bytes are
