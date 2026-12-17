@@ -45,6 +45,8 @@ path = "postgres://user:pass@host/db"
 | `list` filter/order/limit | **identical** semantics (§5) on every driver |
 | `subscribe` | return a receiver; where the engine has no push, return an empty channel and set `watch=false` so core polls |
 | `run_transaction` | **atomic**: all ops apply or none do; reads inside observe the batch's own writes; `Put.must_exist` on a missing doc aborts with `NotFound` |
+| unique index creation | Existing documents are backfilled before enforcement starts; historical duplicates reject creation loudly instead of leaving their values unclaimed |
+| `cluster_info` / `cluster_epoch` / `cluster_promote` / `cluster_refresh_health` / `cluster_health` | Optional cluster-admin surface. The trait default is a clear unsupported response (501 at HTTP); cluster drivers override it. Promote is serialized by the driver, and `epoch` is in-process ordering only, never a fencing token |
 
 ## 4. Mandatory conformance
 
@@ -58,18 +60,19 @@ async fn conformance() {
 }
 ```
 
-The suite covers: CRUD roundtrip, all 9 filter operators, order+limit, count,
-replace/merge semantics, delete-returns-prev, subscribe. **Fail = not yet
-registrable.**
+The suite covers: CRUD roundtrip, the full supported filter/ordering surface
+(including text, presence/range, array element predicates, and NULL ordering),
+unique-index backfill, order+limit, count, replace/merge semantics,
+delete-returns-prev, and subscribe. Capability-gated features are exercised
+only where declared. **Fail = not yet registrable.**
 
-Honest status (2026-12-13, #115): `hakobackend-db-hako` marks its test
-`#[ignore]` because it needs a full HakoDB build — run on release builds, not
-on every edit. The sqlite suite runs in-process (`:memory:`) under `cargo test`.
-The postgres/mysql suites need live servers: they are env-gated
+Honest status: `hakobackend-db-hako` marks its test `#[ignore]` because it
+needs a full HakoDB build — run on release builds, not on every edit. The
+sqlite suite runs in-process (`:memory:`) under `cargo test`. The
+postgres/mysql suites need live servers: they are env-gated
 (`UB_PG_DSN`/`UB_MYSQL_DSN`, skip when unset) and run in `ci-quick`
 against service containers as part of the required gate (#115).
-Removed drivers' suites go with them (the Tier 3 `rethinkdb` driver was
-removed in 0.13.0, #115; its suite was `#[ignore]`d while it lived).
+Removed drivers' suites go with them.
 
 ## 5. Standard query semantics (single source of truth)
 
@@ -79,25 +82,37 @@ Drivers **with** native JSON filtering (HakoDB, Postgres `jsonb`) translate
 operators into their query language; drivers **without** it use these helpers
 (fetch → filter in memory). Results are exactly the same on every driver.
 
-Operator contract = 9 legacy symbolic ops (`== != > < >= <= array-contains
-array-contains-any in`) + word aliases + cursors (`startAt/startAfter/endAt/endBefore`)
-+ `offset`, plus the word/text group (#84): `match`, `match-prefix`,
-`contains`, `starts-with`, `not-in`, `array-all-eq` — engine semantics live
-in `conformance::filter_matches`. Drivers that cannot push an op down
-faithfully must reject it loudly (400), never approximate: SQL drivers
-implement the text ops natively; `match`/`match-prefix` cannot push
-down (dialect FTS tokenization differs from the engine's whitespace
-split) and are served by a **capped** in-memory scan instead (#120,
-≤ `MAX_RAM_SCAN_DOCS`, loud 400 above the cap).
-Absent-field rule (#85): missing field fails every value op (`Ne`
-included); present `null` compares as a value. Pushdowns must not
+Operator contract covers the legacy symbolic operators, word aliases,
+cursors (`startAt/startAfter/endAt/endBefore`), `offset`, the text/presence/
+range group, and element-wise array predicates. Engine semantics live in
+`conformance::filter_matches`; the conformance suite is the cross-driver
+oracle. Drivers that cannot push an operation down faithfully must reject it
+loudly (400), never approximate. SQL drivers implement the text ops natively;
+`match`/`match-prefix` cannot use dialect FTS tokenization as a substitute for
+the engine's whitespace matching and are served by a **capped** in-memory scan
+instead (#120, ≤ `MAX_RAM_SCAN_DOCS`, loud 400 above the cap).
+
+Absent-field rule: a missing field fails every value-comparing operator
+(`Ne`/`NotIn` included); a present `null` is a value. Pushdowns must not
 reintroduce `OR IS NULL` shortcuts for `Ne`/`NotIn`.
-0.25.x ops (#96): `between`, `is-null`, `is-not-null`, `exists`, `like`,
-`ends-with` are contract. The pinned hakodb 0.25.6 engine only natively
-has `between` of these — the hako adapter emulates the other five
-driver-side via `conformance::doc_matches` (partition in its `list`) and
-must switch them to the native `Operator` arms when the engine releases
-them. SQL drivers push all six down natively.
+
+Ordering across types uses type weight (`null < bool < number < string <
+array < object`), so `gt: null` matches every present non-null value,
+`gte: null` every present value, `lt: null` nothing, and `lte: null` only
+present nulls. The same weight rules apply to null `between` bounds.
+
+`array-contains-all` requires the document array to contain every listed
+value; an empty operand list fails closed. `array-all` takes
+`{"op": "<element-op>", "value": <rhs>}` and requires every element to
+satisfy that predicate; non-array and empty document arrays fail closed.
+Element predicates may recurse where the driver supports them natively;
+drivers with a scalar/presence-only pushdown must reject nested array or
+word-match element predicates rather than return approximate results.
+
+Unique indexes may be `sparse`: documents where an indexed field is absent
+or null are not indexed or uniqueness-claimed, so any number of them may
+coexist while present values remain unique. Creation backfills existing
+values and rejects historical duplicates on every supporting driver.
 
 ## 6. Registration (the only core touchpoint)
 
@@ -107,7 +122,7 @@ them. SQL drivers push all six down natively.
 
 That is all. Handlers, policy, and realtime never know which driver is in use.
 
-## 7. Driver registry & tiers (#115 decision, 2026-12-13)
+## 7. Driver registry & tiers (#115 decision)
 
 Support is tiered. The full differentiator surface (native vector/graph/
 hybrid, soft-delete+restore, socket sync, native aggregation, explain) is
@@ -123,7 +138,7 @@ flags) and reject Tier-1-only surface explicitly (501/400), never silently.
   search is the capped exact-scan emulation (≤50k docs), `match` is the
   capped RAM-scan emulation (#120) — no ANN/graph/hybrid investment.
   postgres/mysql run their suites in `ci-quick` service containers (#115).
-- **Removed (0.13.0, #115):** `rethinkdb` (formerly Tier 3 deprecated).
+- **Removed:** `rethinkdb` (formerly Tier 3 deprecated).
   No composite/unique/FTS indexes, emulated non-atomic transactions, and
   a separate ReQL implementation to maintain for a shrinking user base;
   dropped at this breaking release per the tiering decision. The crate
