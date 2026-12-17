@@ -369,6 +369,12 @@ path did not change (the policy file is re-read by mtime; the config and
 auth files on reload). Failure semantics are unchanged: fail-closed, old
 config retained, `400` with an error string.
 
+Reload reopens the driver, so the live engines are **flushed first**:
+writes accepted before the reload are persisted before the new instance
+opens and survive it (documents and `__backend` config sections alike).
+A driver that cannot flush (SQL engines commit on their own) is skipped;
+a flush failure is logged and the reload continues.
+
 `/api/auth/*` see AUTH_CONTRACT (local BFF, GitHub OAuth, DPoP).
 
 ## 7. Realtime (WS + SSE)
