@@ -7,7 +7,7 @@ edition = "2021"
 hakobackend-core = { path = "../hakobackend-core" }
 hakobackend-db-hako = { path = "../hakobackend-db-hako" }
 hakocluster = { version = "0.6", features = ["tailer-mesh", "tailer-cloud"] }
-hakodb = { version = "0.26.2", default-features = false, features = ["socket-sync"] }
+hakodb = { version = "0.26.3", default-features = false, features = ["socket-sync"] }
 async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
