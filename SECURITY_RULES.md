@@ -159,6 +159,21 @@ JSON body cap); there is no panel or service identity for scripts.
   current policy. A section that is accepted and then ignored would lose
   the operator's intent without a trace (and, for a permission, fail
   open).
+- **In-database policy documents (#223).** The `__backend/policy` doc of a
+  named database is that database's per-db policy (the default database's
+  doc is the global policy). The same rules apply to a document as to a
+  per-db file: only `[collections.*]`, `[defaults]` and `[hql]`, a
+  global-only section refuses the load loudly, and the global policy
+  stays the floor. A malformed document refuses the boot / the reload
+  (400, the old policy retained) — it is **never skipped**, because
+  skipping it would silently widen that database to the global policy.
+  One source per scope: the document wins over the file of the same
+  scope, and the overridden file is named in the log (never dropped in
+  silence). Removing the document + a reload hands the scope back to its
+  file (the rollback path). The `__backend` collection stays
+  admin-only (`__` is reserved on the data plane): "the database owns its
+  configuration" means the admin stores it there — it never lets an app
+  owner widen its own policy.
 - **Classify before execute.** The whole script is parsed up front and
   every statement is gated by slot — List for reads (point reads
   Get-filtered per row afterwards), Create/Update/Delete for mutations —
@@ -200,3 +215,11 @@ JSON body cap); there is no panel or service identity for scripts.
   flush keeps the reopened instance consistent with the outgoing one; a
   full quiesce (drain in-flight requests, stop background writers) and a
   single-writer lock are not enforced by the gateway yet.
+- A reload re-reads every in-database policy document (the global scope
+  + each database's own scope) and re-merges it with the policy files.
+  Any failure — a malformed document, a global-only section in a per-db
+  document, a collision — refuses the reload with **400** and the old
+  world is fully retained (the documents, the policy and the file watch
+  are unchanged). The file watch then follows the *active* sources: a
+  scope owned by a document has no file to watch, and the overridden
+  file is named in the log.
