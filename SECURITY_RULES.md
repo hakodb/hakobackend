@@ -126,3 +126,40 @@ skip_read_before_write = true  # PUT skips the old-doc lookup (~115us saved)
 - DPoP (RFC 9449, local tokens): `off|accept|require` via `UB_LOCAL_DPOP`/`dpop`
   in custom.toml; a stolen token without the private key is unusable; replays rejected.
 - `/api/admin/reload` locked behind `admin_uids` (UID allowlist).
+
+## 9. HQL gateway (`POST /api/hql`)
+
+The query-language endpoint runs the same policy file through the same
+auth middleware (Bearer/cookie identity, host gate, global limiter,
+JSON body cap); there is no panel or service identity for scripts.
+
+- **Classify before execute.** The whole script is parsed up front and
+  every statement is gated by slot — List for reads (point reads
+  Get-filtered per row afterwards), Create/Update/Delete for mutations —
+  before any statement runs. Unknown future statement kinds fail at
+  compile time (exhaustive classification), never silently ungated.
+- **Parameters cannot inject.** `$name`/`$1` bind as typed values during
+  evaluation; they are never spliced into the script text and the grammar
+  admits them only in value positions — never as collection or field
+  names. A bound value therefore cannot redirect a statement to another
+  collection or widen its gate; classification and execution parse the
+  identical text with the identical parser.
+- **Fail-closed refusals** mirror REST handler concerns the engine lane
+  cannot reproduce: field-scoped (`fields:`) and strip-guarded write
+  slots refuse (403), unique-indexed collections refuse mutations (400,
+  REST shadow claims own uniqueness), read-only mode 503s mutation
+  scripts, and collection/id names pass the REST charset gate (400).
+  Reserved `__` collections refuse per statement; multi-collection read
+  scripts require unrestricted Get on every read collection.
+- **Bounds + audit.** Script ≤64 KiB, ≤100 statements, ≤10k result rows
+  (loud 400 past any cap); every execution emits `hql.exec` (caller,
+  counts, outcome — never parameter values). Runtime errors scrub to a
+  generic 500 (details server-log only); parse/plan errors are 400.
+- **Known residuals.** Read rows are Get-filtered after engine
+  evaluation (expressions see full documents; only timing/error side
+  channels remain — row values never cross the filter; a forbidden
+  point read returns `200 []` where REST GET answers 403). HQL writes
+  skip REST-handler concerns (stamps, atomics, coalescing, TTL stamping)
+  and are atomic only inside `BEGIN..COMMIT`. Unbounded SELECTs pay the
+  engine scan before the row cap refuses them — the same scan cost a
+  REST list pays, minus serialization.
