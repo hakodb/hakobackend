@@ -30,10 +30,12 @@ users_collection = "users"
 
 # Per-database HQL permission (#220) — same rule kinds as [hql], one
 # slot per database. Use this when the deployment has no per-db policy
-# file; otherwise put the rule in that database's own policy file
+# source; otherwise put the rule in that database's own policy file
 # ([databases].app1 = { data = ..., policy_file = "app1-policy.toml" }
-# with [hql] execute = ... inside it). Declaring both for the same db
-# refuses to load (loud collision — never a silent override).
+# with [hql] execute = ... inside it) or in that database's own
+# __backend/policy document (#223). Declaring the rule here AND in a
+# per-db source for the same db refuses to load (loud collision — never
+# a silent override).
 # [db_hql."app1"]
 # execute = "deny"
 

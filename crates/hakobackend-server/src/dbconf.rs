@@ -2,7 +2,7 @@
 //! (issue #68, study 2) — policy, path aliases and service keys live in the
 //! database instead of (or on top of) the config file.
 //!
-//! Doc shapes (one doc per section, default database only):
+//! Doc shapes (one doc per section):
 //! ```json
 //! { "id": "policy",  "toml": "<policy.toml content>" }
 //! { "id": "aliases", "decl": [ { "pattern": "/x/:id", "target_path": "/api/collections/x", "target_query": "" } ] }
@@ -17,6 +17,15 @@
 //! Fail-closed: a malformed section is skipped with a loud WARN (boot
 //! falls back to the file, reload fails with 400 and the old config is
 //! fully retained — the discipline of every other config source here).
+//!
+//! Per-database scope (#223): the `policy` doc is read per database —
+//! the DEFAULT database's doc keeps the global role (it IS the global
+//! policy), while a NAMED database's own `__backend/policy` doc is that
+//! database's per-db policy (the in-database counterpart of the per-db
+//! policy file). The `aliases` and `service` docs stay global for now
+//! (slice 2 of #229). A malformed PER-DB policy doc is refused loudly
+//! (not skipped): skipping it would silently widen that database to the
+//! global policy.
 //!
 //! Reloading: `/api/admin/reload` re-reads the docs (boot does too). The
 //! policy file's per-request mtime watch keeps working for file mode;
@@ -82,6 +91,39 @@ async fn get(db: &dyn Database, id: &str) -> Option<Doc> {
     // Missing collection / driver hiccup = section absent, no WARN: a
     // fresh database would otherwise nag at every boot.
     db.get(COLL, id).await.ok().flatten()
+}
+
+/// Read the per-database policy docs (#223): every NAMED database may own
+/// its own `__backend/policy` doc — that database's per-db policy (the
+/// default database's doc keeps the global role). Returns the raw TOMLs
+/// keyed by database name.
+///
+/// Fail-closed: a present-but-malformed doc is an Err (the caller
+/// refuses the boot / the reload). Skipping it would silently widen that
+/// database to the global policy — the #219 class of bug.
+pub async fn load_per_db_policies(
+    dbs: &std::collections::HashMap<String, std::sync::Arc<dyn Database>>,
+) -> Result<Vec<(String, String)>, String> {
+    let mut names: Vec<&String> = dbs.keys().filter(|n| n.as_str() != "default").collect();
+    names.sort();
+    let mut out = Vec::new();
+    for n in names {
+        let db = &dbs[n];
+        let doc = db
+            .get(COLL, "policy")
+            .await
+            .map_err(|e| format!("__backend/policy@{n}: read failed: {e}"))?;
+        let Some(doc) = doc else { continue };
+        match doc.data.get("toml").and_then(Value::as_str) {
+            Some(t) if !t.trim().is_empty() => out.push((n.clone(), t.to_string())),
+            _ => {
+                return Err(format!(
+                    "__backend/policy@{n}: doc has no non-empty `toml` string (a per-database policy doc carries the policy TOML)"
+                ))
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Compile DB alias declarations into the router table. Duplicate patterns
@@ -212,5 +254,39 @@ mod tests {
         assert_eq!(compile_aliases(&ok).unwrap().len(), 1);
         let dup = vec![ok[0].clone(), ok[0].clone()];
         assert!(compile_aliases(&dup).is_err());
+    }
+
+    /// Per-db policy docs (#223): every NAMED database may own its own
+    /// `__backend/policy` doc; the default database's doc keeps the
+    /// global role (it is not read here).
+    #[tokio::test]
+    async fn per_db_policy_docs_are_read_per_database() {
+        let mut app1 = HashMap::new();
+        app1.insert(
+            "policy".into(),
+            doc("policy", serde_json::json!({ "toml": "[hql]\nexecute = \"deny\"\n" })),
+        );
+        let dbs: std::collections::HashMap<String, std::sync::Arc<dyn Database>> = std::collections::HashMap::from([
+            ("default".to_string(), std::sync::Arc::new(MapDb(HashMap::new())) as std::sync::Arc<dyn Database>),
+            ("app1".to_string(), std::sync::Arc::new(MapDb(app1)) as std::sync::Arc<dyn Database>),
+        ]);
+        let out = load_per_db_policies(&dbs).await.unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, "app1");
+        assert!(out[0].1.contains("execute = \"deny\""));
+    }
+
+    /// A malformed per-db policy doc is refused loudly (#223): skipping
+    /// it would silently widen that database to the global policy.
+    #[tokio::test]
+    async fn malformed_per_db_policy_doc_is_refused() {
+        let mut app1 = HashMap::new();
+        app1.insert("policy".into(), doc("policy", serde_json::json!({ "toml": 123 })));
+        let dbs: std::collections::HashMap<String, std::sync::Arc<dyn Database>> = std::collections::HashMap::from([
+            ("default".to_string(), std::sync::Arc::new(MapDb(HashMap::new())) as std::sync::Arc<dyn Database>),
+            ("app1".to_string(), std::sync::Arc::new(MapDb(app1)) as std::sync::Arc<dyn Database>),
+        ]);
+        let err = load_per_db_policies(&dbs).await.unwrap_err();
+        assert!(err.contains("app1") && err.contains("toml"), "must name the doc: {err}");
     }
 }

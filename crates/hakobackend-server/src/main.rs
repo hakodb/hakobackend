@@ -535,25 +535,76 @@ struct LimitLayers {
     trust_proxy: bool,
 }
 
-/// Sections that only the **global** policy file may declare (#219).
-/// A per-db file carries `[collections.*]`, `[defaults]` and — since
-/// #220 — `[hql]`; anything else belongs to the global file and is
+/// Sections that only the **global** policy source may declare (#219).
+/// A per-db source carries `[collections.*]`, `[defaults]` and — since
+/// #220 — `[hql]`; anything else belongs to the global source and is
 /// refused loudly there instead of being dropped in silence.
 const GLOBAL_ONLY_SECTIONS: &[&str] = &["identity", "performance", "db_defaults", "db_hql"];
 
+/// The global policy source (#223): the default db's `__backend/policy`
+/// doc (parsed by the caller) or the global policy file (parsed here, so
+/// the mtime watch can re-read it).
+#[derive(Clone)]
+enum GlobalSource {
+    /// The global policy file (`rules` in the config).
+    File(String),
+    /// The default db's `__backend/policy` doc (already parsed).
+    Doc(PolicyFile),
+}
+
+/// One database's policy source (#223): its own `__backend/policy` doc
+/// or its per-db policy file. The doc wins over the file (the lattice in
+/// #229) — the overridden file is named in the log, never dropped in
+/// silence (#219's lesson).
+#[derive(Clone)]
+enum PerDbSource {
+    /// The db's per-db policy file (`[databases].<db>.policy_file`).
+    File(String),
+    /// The db's own `__backend/policy` doc (raw TOML).
+    Doc(String),
+}
+
+/// The active policy sources (#223): the global source + one source per
+/// database. Swapped as a whole at reload, so a merge never mixes
+/// generations.
+#[derive(Clone, Default)]
+struct PolicySources {
+    /// The global source; `None` = no global policy (the base is
+    /// deny-defaults — only reachable when per-db sources exist).
+    global: Option<GlobalSource>,
+    /// The per-db sources, one per database that owns a policy.
+    per_db: Vec<(String, PerDbSource)>,
+}
+
+impl PolicySources {
+    /// No source at all = dev-open mode (the loud WARN path).
+    fn is_empty(&self) -> bool {
+        self.global.is_none() && self.per_db.is_empty()
+    }
+
+    /// The files that are actually in charge: a source overridden by a
+    /// doc is not watched (it has no effect) and is named in the log.
+    fn watched_files(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(GlobalSource::File(p)) = &self.global {
+            out.push(p.clone());
+        }
+        for (_, src) in &self.per_db {
+            if let PerDbSource::File(p) = src {
+                out.push(p.clone());
+            }
+        }
+        out
+    }
+}
+
 /// Self-reloading policy when the file changes (checks mtime each request — 1 stat call).
 struct PolicyHot {
-    /// File specs for the per-request mtime watch: `(db prefix, path)`;
-    /// `None` prefix = the global policy file (#172: per-db files merge
-    /// into the one hot PolicyFile — collections under their dotted db
-    /// namespace, their `[defaults]` under `db_defaults`). Outer `None`
-    /// after a DB policy was adopted (`__backend/policy`): the doc owns
-    /// the policy and `/api/admin/reload` re-reads it (files ignored).
-    specs: std::sync::RwLock<Option<Vec<(Option<String>, String)>>>,
-    /// True while a `__backend/policy` doc owns the policy (file watch
-    /// off). Distinguishes DB-ownership from plain dev-open so a section
-    /// removal can hand the policy back.
-    db_owned: std::sync::atomic::AtomicBool,
+    /// The active sources (the policy files + the in-database policy
+    /// docs). `None` = dev-open mode (no policy source at all). Swapped
+    /// as a whole at reload: a reader never sees half a generation.
+    sources: std::sync::RwLock<Option<PolicySources>>,
+    /// The merged policy + the mtimes of the watched files.
     cached: tokio::sync::RwLock<(Vec<(String, Option<SystemTime>)>, Arc<PolicyFile>)>,
 }
 
@@ -566,67 +617,76 @@ impl PolicyHot {
     /// Any configured file failing to load refuses boot fail-closed
     /// (the dev-open WARN path only applies when NO file is configured).
     fn with_files(global: Option<String>, per_db: Vec<(String, String)>) -> Self {
-        let mut specs: Vec<(Option<String>, String)> = Vec::new();
+        let mut sources = PolicySources::default();
         if let Some(p) = global {
-            specs.push((None, p));
+            sources.global = Some(GlobalSource::File(p));
         }
         for (db, p) in per_db {
-            specs.push((Some(db), p));
+            sources.per_db.push((db, PerDbSource::File(p)));
         }
-        Self::from_specs(specs)
+        Self::from_sources(sources)
     }
 
-    fn from_specs(specs: Vec<(Option<String>, String)>) -> Self {
-        if specs.is_empty() {
-            // ponytail: no policy file = open dev mode + loud WARN.
+    /// Boot constructor (#223): the file sources + the in-database policy
+    /// docs. Any source failing to load refuses boot fail-closed (the
+    /// dev-open WARN path only applies when NO source is configured).
+    fn from_sources(sources: PolicySources) -> Self {
+        if sources.is_empty() {
+            // ponytail: no policy source = open dev mode + loud WARN.
             // No token = anonymous; policy rules decide (fail-closed
-            // when a policy file exists).
+            // when a policy source exists).
             eprintln!("[ub] WARN: without policy file — all endpoints OPEN (dev mode). Set `policy_file` in hakobackend.toml for production.");
             return Self::open_dev();
         }
-        let file = Self::load_merged(&specs).unwrap_or_else(|e| {
-            panic!("[ub] FATAL: policy file(s) failed to load: {e}; refusing to boot fail-open (fix the files or remove policy_file for explicit dev-open mode)")
+        let file = Self::merge_sources(&sources).unwrap_or_else(|e| {
+            panic!("[ub] FATAL: policy source(s) failed to load: {e}; refusing to boot fail-open (fix the source or remove it for explicit dev-open mode)")
         });
-        let m = Self::mtimes(&specs);
+        let m = Self::mtimes(&sources.watched_files());
         Self {
-            specs: std::sync::RwLock::new(Some(specs)),
-            db_owned: std::sync::atomic::AtomicBool::new(false),
+            sources: std::sync::RwLock::new(Some(sources)),
             cached: tokio::sync::RwLock::new((m, Arc::new(file))),
         }
     }
 
-    /// Merge global + per-db files into one PolicyFile (#172): per-db
-    /// collections land under `{db}.` keys (own file wins collisions,
-    /// loudly), per-db `[defaults]` ride `db_defaults`. With per-db
-    /// files but no global file the base is deny-defaults — never the
-    /// dev-open public policy.
+    /// Merge the active sources into one PolicyFile (#172/#219/#220/#223):
+    /// the global policy is the base, each per-db source lands in that
+    /// db's dotted namespace (its `[defaults]` under `db_defaults`, its
+    /// `[hql]` under `db_hql`). With per-db sources but no global source
+    /// the base is deny-defaults — never the dev-open public policy.
     ///
-    /// A per-db file may carry only the per-db sections (`[collections.*]`,
-    /// `[defaults]`, `[hql]` — #220). A global-only section in a per-db
-    /// file refuses the load loudly (#219): dropping it in silence would
-    /// lose the operator's intent (and, for a permission, fail open).
-    fn load_merged(specs: &[(Option<String>, String)]) -> Result<PolicyFile, String> {
-        let mut base: Option<PolicyFile> = None;
-        let mut per_db: Vec<(String, PolicyFile)> = Vec::new();
-        for (prefix, path) in specs {
-            match prefix {
-                None => base = Some(PolicyFile::load(path)?),
-                Some(db) => {
-                    let (f, sections) = PolicyFile::load_with_sections(path)?;
-                    for s in GLOBAL_ONLY_SECTIONS {
-                        if sections.iter().any(|x| x == s) {
-                            return Err(format!(
-                                "policy file {path}: [{s}] is global-only — move it to the global policy file (per-db files carry [collections.*], [defaults] and [hql] only)"
-                            ));
-                        }
-                    }
-                    per_db.push((db.clone(), f));
+    /// A per-db source may carry only the per-db sections
+    /// (`[collections.*]`, `[defaults]`, `[hql]` — #220). A global-only
+    /// section in a per-db source refuses the merge loudly (#219):
+    /// dropping it in silence would lose the operator's intent (and,
+    /// for a permission, fail open).
+    fn merge_sources(sources: &PolicySources) -> Result<PolicyFile, String> {
+        let mut base = match &sources.global {
+            None => PolicyFile::default(),
+            Some(GlobalSource::File(p)) => PolicyFile::load(p)?,
+            Some(GlobalSource::Doc(f)) => f.clone(),
+        };
+        for (db, src) in &sources.per_db {
+            let (f, sections, label) = match src {
+                PerDbSource::File(p) => {
+                    let (f, sections) = PolicyFile::load_with_sections(p)?;
+                    (f, sections, format!("policy file {p}"))
+                }
+                PerDbSource::Doc(t) => {
+                    let sections = PolicyFile::present_sections(t)
+                        .map_err(|e| format!("__backend/policy@{db}: {e}"))?;
+                    let f = PolicyFile::load_str(t)
+                        .map_err(|e| format!("__backend/policy@{db}: {e}"))?;
+                    (f, sections, format!("__backend/policy@{db}"))
+                }
+            };
+            for s in GLOBAL_ONLY_SECTIONS {
+                if sections.iter().any(|x| x == s) {
+                    return Err(format!(
+                        "{label}: [{s}] is global-only — move it to the global policy (per-db sources carry [collections.*], [defaults] and [hql] only)"
+                    ));
                 }
             }
-        }
-        let mut base = base.unwrap_or_default();
-        for (db, f) in per_db {
-            // Collisions refuse to load (#170 wave-3 L1): a per-db file
+            // Collisions refuse to load (#170 wave-3 L1): a per-db source
             // silently overriding a global constraint (or vice versa)
             // would widen access at a security boundary. Boot fails
             // closed; hot-reload keeps the old policy.
@@ -637,20 +697,20 @@ impl PolicyHot {
                 let key = format!("{db}.{name}");
                 if base.collections.insert(key.clone(), pol).is_some() {
                     return Err(format!(
-                        "policy collision: {key} defined in both the global and the per-db ({db}) policy files"
+                        "policy collision: {key} defined in both the global and the per-db ({db}) policy source"
                     ));
                 }
             }
-            // Per-db HQL permission (#220): the db's own file may carry
+            // Per-db HQL permission (#220): the db's own source may carry
             // `[hql] execute = ...`; the global `[hql]` stays the floor
-            // for every db. One slot per db: the global file's
-            // `[db_hql."<db>"]` plus the per-db file's `[hql]` is a
+            // for every db. One slot per db: the global policy's
+            // `[db_hql."<db>"]` plus the per-db source's `[hql]` is a
             // collision and refuses to load (loudly, never a silent
             // override).
             if let Some(h) = &f.hql {
                 if base.db_hql.insert(db.clone(), h.clone()).is_some() {
                     return Err(format!(
-                        "policy collision: [hql] for `{db}` defined in both the global ([db_hql.\"{db}\"]) and the per-db ({db}) policy files"
+                        "policy collision: [hql] for `{db}` defined in both the global ([db_hql.\"{db}\"]) and the per-db ({db}) policy source"
                     ));
                 }
             }
@@ -658,74 +718,69 @@ impl PolicyHot {
         Ok(base)
     }
 
-    fn mtimes(specs: &[(Option<String>, String)]) -> Vec<(String, Option<SystemTime>)> {
-        specs.iter().map(|(_, p)| (p.clone(), mtime(p))).collect()
+    /// Merge the file-only sources (the #172 shape): the global file +
+    /// the per-db files. The file-only entry point for tests and for
+    /// the file-based boot path.
+    fn load_merged(specs: &[(Option<String>, String)]) -> Result<PolicyFile, String> {
+        let mut sources = PolicySources::default();
+        for (prefix, path) in specs {
+            match prefix {
+                None => sources.global = Some(GlobalSource::File(path.clone())),
+                Some(db) => sources.per_db.push((db.clone(), PerDbSource::File(path.clone()))),
+            }
+        }
+        Self::merge_sources(&sources)
+    }
+
+    fn mtimes(paths: &[String]) -> Vec<(String, Option<SystemTime>)> {
+        paths.iter().map(|p| (p.clone(), mtime(p))).collect()
     }
 
     /// Dev-open mode (no source at all).
     fn open_dev() -> Self {
         Self {
-            specs: std::sync::RwLock::new(None),
-            db_owned: std::sync::atomic::AtomicBool::new(false),
+            sources: std::sync::RwLock::new(None),
             cached: tokio::sync::RwLock::new((Vec::new(), Arc::new(PolicyFile::open()))),
         }
     }
 
     /// DB-sourced policy (`__backend/policy`): no file watch, reload-driven.
     fn from_policy(file: PolicyFile) -> Self {
-        Self {
-            specs: std::sync::RwLock::new(None),
-            db_owned: std::sync::atomic::AtomicBool::new(true),
-            cached: tokio::sync::RwLock::new((Vec::new(), Arc::new(file))),
-        }
+        let sources = PolicySources {
+            global: Some(GlobalSource::Doc(file)),
+            per_db: Vec::new(),
+        };
+        Self::from_sources(sources)
     }
 
-    /// Adopt a DB policy at reload: disable the file watch, swap the cache.
-    async fn adopt(&self, file: PolicyFile) {
-        *self.specs.write().unwrap() = None;
-        self.db_owned.store(true, std::sync::atomic::Ordering::Relaxed);
-        *self.cached.write().await = (Vec::new(), Arc::new(file));
-    }
-
-    /// Currently owned by a `__backend/policy` doc?
-    fn is_db_owned(&self) -> bool {
-        self.db_owned.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// Hand the policy back to the files after the DB section was
-    /// removed (DELETE + reload). Empty specs = dev-open mode (loud
-    /// WARN, same discipline as boot without a policy file).
-    async fn restore_file(&self, specs: Vec<(Option<String>, String)>) {
-        self.db_owned.store(false, std::sync::atomic::Ordering::Relaxed);
-        if specs.is_empty() {
-            *self.specs.write().unwrap() = None;
-            eprintln!("[ub] WARN: DB policy removed and no policy file configured — all endpoints OPEN (dev mode)");
+    /// Adopt a new source set at reload: swap the sources first, then
+    /// the cached policy — a reader that catches the window re-merges the
+    /// NEW sources instead of reverting to the old ones.
+    ///
+    /// No source at all = dev-open mode (the loud WARN path, the same
+    /// discipline as boot without a policy source).
+    async fn adopt(&self, sources: PolicySources, file: PolicyFile) {
+        if sources.is_empty() {
+            eprintln!("[ub] WARN: no policy source configured — all endpoints OPEN (dev mode)");
+            *self.sources.write().unwrap() = None;
             *self.cached.write().await = (Vec::new(), Arc::new(PolicyFile::open()));
             return;
         }
-        *self.specs.write().unwrap() = Some(specs.clone());
-        match Self::load_merged(&specs) {
-            Ok(file) => {
-                *self.cached.write().await = (Self::mtimes(&specs), Arc::new(file));
-            }
-            Err(e) => {
-                // Keep the current (DB-owned) policy rather than
-                // falling open while the file is broken.
-                eprintln!("[ub] WARN: policy file(s) failed to load ({e}); keeping current policy");
-            }
-        }
+        let m = Self::mtimes(&sources.watched_files());
+        *self.sources.write().unwrap() = Some(sources);
+        *self.cached.write().await = (m, Arc::new(file));
     }
 
     async fn get(&self) -> Arc<PolicyFile> {
-        let Some(specs) = self.specs.read().unwrap().clone() else {
+        let Some(sources) = self.sources.read().unwrap().clone() else {
             return self.cached.read().await.1.clone();
         };
-        let current = Self::mtimes(&specs);
+        let current = Self::mtimes(&sources.watched_files());
         // Reload only when some file's mtime changes (edits land immediately).
         if self.cached.read().await.0 != current {
             let mut w = self.cached.write().await;
             if w.0 != current {
-                match Self::load_merged(&specs) {
+                match Self::merge_sources(&sources) {
                     Ok(f) => {
                         for (path, _) in &current {
                             eprintln!("[ub] policy reload: {path}");
@@ -753,21 +808,87 @@ impl PolicyHot {
     }
 }
 
-/// Policy file specs from resolved config (#172): global file (if any)
-/// plus one entry per `[databases]` entry carrying a `policy_file`.
-fn policy_file_specs(cfg: &crate::config::UbConfig) -> Vec<(Option<String>, String)> {
-    let mut specs: Vec<(Option<String>, String)> = Vec::new();
-    if let Some(p) = &cfg.rules {
-        specs.push((None, p.clone()));
-    }
-    let mut names: Vec<&String> = cfg.databases.keys().collect();
-    names.sort();
-    for n in names {
-        if let Some(p) = cfg.databases[n].policy_file() {
-            specs.push((Some(n.clone()), p.to_string()));
+/// Build the active policy sources (#223): the global source + one
+/// source per database.
+///
+/// - **Global scope**: the default db's `__backend/policy` doc when it is
+///   present and valid, else the global policy file (#68: a DB section
+///   that is present AND valid wins over the file; the file stays the
+///   bootstrap source).
+/// - **Per-db scope**: the database's own `__backend/policy` doc when it
+///   is present, else its per-db policy file.
+///
+/// The overridden file is never dropped in silence (#219's lesson): the
+/// log names it, and the file stays the bootstrap / rollback source
+/// (delete the doc + reload → the file takes over again).
+fn build_policy_sources(
+    global_file: Option<String>,
+    global_doc: Option<PolicyFile>,
+    per_db_files: &[(String, String)],
+    per_db_docs: &[(String, String)],
+) -> PolicySources {
+    let mut sources = PolicySources::default();
+    match global_doc {
+        Some(f) => {
+            sources.global = Some(GlobalSource::Doc(f));
+            if let Some(p) = &global_file {
+                eprintln!("[ub] WARN: the global policy file {p} is ignored — the default database owns the policy through __backend/policy (the file stays the bootstrap / rollback source)");
+            }
+        }
+        None => {
+            sources.global = global_file.map(GlobalSource::File);
         }
     }
-    specs
+    // Every database that has a source: the docs first, then the files.
+    let mut names: Vec<String> = per_db_docs.iter().map(|(d, _)| d.clone()).collect();
+    for (d, _) in per_db_files {
+        if !names.contains(d) {
+            names.push(d.clone());
+        }
+    }
+    names.sort();
+    for n in names {
+        let doc = per_db_docs
+            .iter()
+            .find(|(d, _)| *d == n)
+            .map(|(_, t)| t.clone());
+        let file = per_db_files
+            .iter()
+            .find(|(d, _)| *d == n)
+            .map(|(_, p)| p.clone());
+        match (doc, file) {
+            (Some(t), Some(p)) => {
+                eprintln!("[ub] WARN: the per-db policy file {p} is ignored — the database `{n}` owns its policy through __backend/policy (the file stays the bootstrap / rollback source)");
+                println!("[ub] policy source: __backend/policy@{n} (per-db policy DB-owned)");
+                sources.per_db.push((n, PerDbSource::Doc(t)));
+            }
+            (Some(t), None) => {
+                println!("[ub] policy source: __backend/policy@{n} (per-db policy DB-owned)");
+                sources.per_db.push((n, PerDbSource::Doc(t)));
+            }
+            (None, Some(p)) => {
+                println!("[ub] policy source: {p} (per-db policy file)");
+                sources.per_db.push((n, PerDbSource::File(p)));
+            }
+            (None, None) => {}
+        }
+    }
+    sources
+}
+
+/// The per-db policy files from the resolved config (#172): one entry
+/// per `[databases]` entry carrying a `policy_file`.
+fn per_db_policy_files(cfg: &crate::config::UbConfig) -> Vec<(String, String)> {
+    let mut names: Vec<&String> = cfg.databases.keys().collect();
+    names.sort();
+    names
+        .into_iter()
+        .filter_map(|n| {
+            cfg.databases[n]
+                .policy_file()
+                .map(|p| (n.clone(), p.to_string()))
+        })
+        .collect()
 }
 
 fn mtime(path: &str) -> Option<SystemTime> {
@@ -1182,21 +1303,35 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let policy = match &dbc.policy_toml {
+    // The global policy source (#223): the default db's `__backend/policy`
+    // doc when it is present and valid, else the global policy file.
+    let global_doc = match &dbc.policy_toml {
         Some(t) => match PolicyFile::load_str(t) {
             Ok(f) => {
-                println!("[ub] policy source: __backend/policy (file watch disabled)");
+                println!("[ub] policy source: __backend/policy (global policy DB-owned)");
                 audit::policy_reload("__backend/policy", true);
-                Arc::new(PolicyHot::from_policy(f))
+                Some(f)
             }
             // Fail-closed boot: malformed DB policy = fall back to the file.
             Err(e) => {
                 eprintln!("[ub] WARN: __backend/policy malformed ({e}); falling back to file policy");
-                Arc::new(PolicyHot::from_specs(policy_file_specs(&cfg)))
+                None
             }
         },
-        None => Arc::new(PolicyHot::from_specs(policy_file_specs(&cfg))),
+        None => None,
     };
+    // Per-db policy docs (#223): every named database may own its own
+    // `__backend/policy` doc. A malformed one refuses the boot loudly —
+    // skipping it would silently widen that database to the global policy.
+    let per_db_docs = dbconf::load_per_db_policies(&dbs_map)
+        .await
+        .unwrap_or_else(|e| panic!("[ub] FATAL: {e}; refusing to boot fail-open"));
+    let policy = Arc::new(PolicyHot::from_sources(build_policy_sources(
+        cfg.rules.clone(),
+        global_doc,
+        &per_db_policy_files(&cfg),
+        &per_db_docs,
+    )));
     bridge_local_env(&cfg);
     // Audit verbosity (unknown values warn + fall back to all — never
     // fail boot on a logging typo).
@@ -2979,11 +3114,46 @@ async fn admin_config(
 /// other hot-reload surface).
 const BACKEND_SECTIONS: [&str; 3] = ["policy", "aliases", "service"];
 
+/// The database a `__backend` section request targets (#223): absent =
+/// the default database (the global scope — today's behaviour); `?db=<name>`
+/// = that database's own scope. Only the `policy` section has a per-db
+/// scope for now (slice 2 of #229 adds the others).
+async fn backend_section_db(
+    s: &AppState,
+    section: &str,
+    q: &HashMap<String, String>,
+) -> Result<(String, Arc<dyn Database>), Response> {
+    let dbname = resolve_db_name(q)?;
+    if dbname != "default" && section != "policy" {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "only the `policy` section has a per-database scope (aliases and service stay global)",
+        ));
+    }
+    let db = s.hot().await.db_for(&dbname)?;
+    Ok((dbname, db))
+}
+
+/// Validate a per-db policy document (write time): a per-db source may
+/// carry only the per-db sections — #219's rule, applied to documents.
+fn validate_per_db_policy(toml: &str) -> Result<(), String> {
+    let sections = PolicyFile::present_sections(toml)?;
+    for s in GLOBAL_ONLY_SECTIONS {
+        if sections.iter().any(|x| x == s) {
+            return Err(format!(
+                "[{s}] is global-only — a per-database policy carries [collections.*], [defaults] and [hql] only"
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn admin_backend_get(
     State(s): State<AppState>,
     Extension(auth): Extension<Option<AuthContext>>,
     headers: HeaderMap,
     axum::extract::Path(section): axum::extract::Path<String>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let admin = auth.as_ref().map(|a| a.uid.clone()).unwrap_or_else(|| "-".into());
     let ip = audit_ip(&headers, s.limits.trust_proxy);
@@ -2994,12 +3164,15 @@ async fn admin_backend_get(
         audit::backend_cfg(&admin, &ip, "read", &section, false, "forbidden");
         return forbidden();
     }
-    let db = s.hot().await.db.clone();
+    let (dbname, db) = match backend_section_db(&s, &section, &q).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     match db.get(dbconf::COLL, &section).await {
         Ok(Some(doc)) => {
             // Sections carry server config (service keys included): reads
             // are audited too, same trust level as reading the config file.
-            audit::backend_cfg(&admin, &ip, "read", &section, true, "served");
+            audit::backend_cfg(&admin, &ip, &format!("read:{dbname}"), &section, true, "served");
             Json(serde_json::Value::Object(doc.data.into_iter().collect())).into_response()
         }
         Ok(None) => err(StatusCode::NOT_FOUND, "section not set"),
@@ -3012,6 +3185,7 @@ async fn admin_backend_put(
     Extension(auth): Extension<Option<AuthContext>>,
     headers: HeaderMap,
     axum::extract::Path(section): axum::extract::Path<String>,
+    Query(q): Query<HashMap<String, String>>,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
     let admin = auth.as_ref().map(|a| a.uid.clone()).unwrap_or_else(|| "-".into());
@@ -3023,6 +3197,10 @@ async fn admin_backend_put(
         audit::backend_cfg(&admin, &ip, "write", &section, false, "forbidden");
         return forbidden();
     }
+    let (dbname, db) = match backend_section_db(&s, &section, &q).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     // Validate at write time: a bad section must be rejected here, not
     // discovered at reload (where it 400s and keeps the old world anyway).
     let mut data: std::collections::HashMap<String, serde_json::Value> = body
@@ -3032,9 +3210,20 @@ async fn admin_backend_put(
         .into_iter()
         .collect();
     data.remove("id");
+    let per_db = dbname != "default";
     let outcome: Result<(), String> = match section.as_str() {
         "policy" => match data.get("toml").and_then(serde_json::Value::as_str) {
-            Some(t) if !t.trim().is_empty() => PolicyFile::load_str(t).map(|f| { let _ = &f; () }).map_err(|e| e),
+            Some(t) if !t.trim().is_empty() => {
+                PolicyFile::load_str(t).map(|f| { let _ = &f; () }).map_err(|e| e).and_then(|()| {
+                    // A per-db policy doc may not carry a global-only section
+                    // (#219's rule): it would be dropped in silence at load.
+                    if per_db {
+                        validate_per_db_policy(t)
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
             _ => Err("policy doc needs a non-empty `toml` string".into()),
         },
         "aliases" => match data.get("decl") {
@@ -3052,10 +3241,9 @@ async fn admin_backend_put(
         _ => unreachable!(),
     };
     if let Err(e) = outcome {
-        audit::backend_cfg(&admin, &ip, "write", &section, false, "rejected");
+        audit::backend_cfg(&admin, &ip, &format!("write:{dbname}"), &section, false, "rejected");
         return err(StatusCode::BAD_REQUEST, e);
     }
-    let db = s.hot().await.db.clone();
     if let Err(e) = db.ensure_collection(dbconf::COLL).await {
         return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
@@ -3063,8 +3251,8 @@ async fn admin_backend_put(
     if let Err(e) = db.set(dbconf::COLL, &section, doc, false).await {
         return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
-    audit::backend_cfg(&admin, &ip, "write", &section, true, "stored");
-    Json(serde_json::json!({ "stored": section, "apply": "POST /api/admin/reload" })).into_response()
+    audit::backend_cfg(&admin, &ip, &format!("write:{dbname}"), &section, true, "stored");
+    Json(serde_json::json!({ "stored": section, "db": dbname, "apply": "POST /api/admin/reload" })).into_response()
 }
 
 /// Remove a section: the next reload drops it and the config file's value
@@ -3074,6 +3262,7 @@ async fn admin_backend_delete(
     Extension(auth): Extension<Option<AuthContext>>,
     headers: HeaderMap,
     axum::extract::Path(section): axum::extract::Path<String>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let admin = auth.as_ref().map(|a| a.uid.clone()).unwrap_or_else(|| "-".into());
     let ip = audit_ip(&headers, s.limits.trust_proxy);
@@ -3084,11 +3273,14 @@ async fn admin_backend_delete(
         audit::backend_cfg(&admin, &ip, "delete", &section, false, "forbidden");
         return forbidden();
     }
-    let db = s.hot().await.db.clone();
+    let (dbname, db) = match backend_section_db(&s, &section, &q).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     match db.delete(dbconf::COLL, &section).await {
         Ok(Some(_)) => {
-            audit::backend_cfg(&admin, &ip, "delete", &section, true, "removed");
-            Json(serde_json::json!({ "removed": section, "apply": "POST /api/admin/reload" })).into_response()
+            audit::backend_cfg(&admin, &ip, &format!("delete:{dbname}"), &section, true, "removed");
+            Json(serde_json::json!({ "removed": section, "db": dbname, "apply": "POST /api/admin/reload" })).into_response()
         }
         Ok(None) => err(StatusCode::NOT_FOUND, "section not set"),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -3147,6 +3339,32 @@ async fn reload(State(s): State<AppState>, Extension(auth): Extension<Option<Aut
         },
         None => None,
     };
+    // Per-db policy docs (#223): every named database may own its own
+    // `__backend/policy` doc. A malformed one fails the reload with 400 —
+    // skipping it would silently widen that database to the global policy.
+    let per_db_docs = match dbconf::load_per_db_policies(&dbs_map).await {
+        Ok(v) => v,
+        Err(e) => {
+            audit::reload(&admin, &ip, false, &e);
+            return err(StatusCode::BAD_REQUEST, format!("[ub] {e}"));
+        }
+    };
+    // The merged policy (the global source + every per-db source): a
+    // malformed source or a collision fails the reload with 400 before
+    // anything swaps — the old world is fully retained.
+    let policy_sources = build_policy_sources(
+        cfg.rules.clone(),
+        db_policy,
+        &per_db_policy_files(&cfg),
+        &per_db_docs,
+    );
+    let merged_policy = match PolicyHot::merge_sources(&policy_sources) {
+        Ok(f) => f,
+        Err(e) => {
+            audit::reload(&admin, &ip, false, &e);
+            return err(StatusCode::BAD_REQUEST, format!("[ub] {e}"));
+        }
+    };
     if !dbc.aliases.is_empty() {
         match dbconf::compile_aliases(&dbc.aliases) {
             Ok(a) => cfg.aliases = a,
@@ -3162,10 +3380,9 @@ async fn reload(State(s): State<AppState>, Extension(auth): Extension<Option<Aut
             cfg.service_allow = dbc.service_allow.clone();
         }
     }
-    let identity = match db_policy.as_ref() {
-        Some(f) => f.identity.clone(),
-        None => s.hot().await.policy.identity.clone(),
-    };
+    // The identity comes from the global source (the default db's doc or
+    // the global policy file) — a per-db source may not carry one.
+    let identity = merged_policy.identity.clone();
     bridge_local_env(&cfg);
     match audit::parse_level(&cfg.audit_level) {
         Ok(level) => audit::set_level(level),
@@ -3199,26 +3416,30 @@ async fn reload(State(s): State<AppState>, Extension(auth): Extension<Option<Aut
     // Hot snapshot may hold pre-reload Arcs (policy/db/auth/service/local):
     // expire it so the next request refetches. ≤1s staleness otherwise.
     s.hot_cache.invalidate().await;
-    // All failure points passed: adopt the DB policy if present (file watch
-    // off; the DB section owns the policy until the next reload). Section
-    // removed while DB-owned = hand the policy back to the file.
-    if let Some(f) = db_policy {
-        s.policy.adopt(f).await;
-        audit::policy_reload("__backend/policy", true);
-    } else if s.policy.is_db_owned() {
-        s.policy.restore_file(policy_file_specs(&cfg)).await;
-        audit::policy_reload("file (db section removed)", true);
-    }
+    // All failure points passed: adopt the new policy sources. The file
+    // watch follows the ACTIVE sources (a scope owned by a doc has no
+    // file to watch); a doc removed while DB-owned hands the scope back
+    // to its file (the rollback path).
+    let policy_label = match &policy_sources.global {
+        Some(GlobalSource::Doc(_)) => "__backend/policy".to_string(),
+        Some(GlobalSource::File(p)) => p.clone(),
+        None => "file".to_string(),
+    };
+    s.policy.adopt(policy_sources, merged_policy).await;
+    audit::policy_reload(&policy_label, true);
     // Loud trace of which config sections came from the DB this round.
-    let mut from_db: Vec<&str> = Vec::new();
+    let mut from_db: Vec<String> = Vec::new();
     if dbc.policy_toml.is_some() {
-        from_db.push("policy");
+        from_db.push("policy".to_string());
+    }
+    for (db, _) in &per_db_docs {
+        from_db.push(format!("policy@{db}"));
     }
     if !dbc.aliases.is_empty() {
-        from_db.push("aliases");
+        from_db.push("aliases".to_string());
     }
     if !dbc.service_keys.is_empty() {
-        from_db.push("service");
+        from_db.push("service".to_string());
     }
     if !from_db.is_empty() {
         eprintln!("[ub] reload: __backend sections applied: {}", from_db.join(", "));
@@ -11058,6 +11279,123 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Per-db in-database policy documents (#223): a named database's own
+    /// `__backend/policy` doc is that database's per-db policy (the
+    /// default db's doc keeps the global role). The doc wins over the
+    /// db's policy file, and the file takes over again when the doc is
+    /// gone (the rollback path).
+    #[test]
+    fn policy_sources_per_db_doc() {
+        let dir = std::env::temp_dir().join(format!("hakobackend_pol223_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let global = dir.join("global.toml");
+        let app1 = dir.join("app1.toml");
+        std::fs::write(&global, "[defaults]\nread = \"deny\"\nwrite = \"deny\"\n").unwrap();
+        std::fs::write(
+            &app1,
+            "[defaults]\nread = \"public\"\nwrite = \"deny\"\n[collections.things]\nread = \"public\"\n",
+        )
+        .unwrap();
+        let global_path = global.to_string_lossy().into_owned();
+        let app1_path = app1.to_string_lossy().into_owned();
+        let app1_doc = "[defaults]\nread = \"deny\"\nwrite = \"deny\"\n\n[collections.things]\nread = \"public\"\n\n[hql]\nexecute = \"deny\"\n".to_string();
+
+        // The doc wins over the db's policy file (the lattice, #229).
+        let sources = build_policy_sources(
+            Some(global_path.clone()),
+            None,
+            &[("app1".to_string(), app1_path.clone())],
+            &[("app1".to_string(), app1_doc.clone())],
+        );
+        assert!(
+            matches!(sources.per_db[0].1, PerDbSource::Doc(_)),
+            "the in-database doc must win over the per-db file"
+        );
+        let merged = PolicyHot::merge_sources(&sources).unwrap();
+        // The doc governs that db only: its own collection is public...
+        assert!(merged.allow(None, "app1.things", Method::Get, None));
+        // ...its own defaults deny (not the file's public read)...
+        assert!(!merged.allow(None, "app1.other", Method::Get, None));
+        // ...and its HQL rule closes HQL for that db only.
+        assert!(!merged.allow_hql(None, "app1"));
+        assert!(merged.allow_hql(None, "default"));
+        // The global policy still governs the default db.
+        assert!(!merged.allow(None, "things", Method::Get, None));
+
+        // The doc removed: the db's policy file takes over again.
+        let sources = build_policy_sources(
+            Some(global_path.clone()),
+            None,
+            &[("app1".to_string(), app1_path)],
+            &[],
+        );
+        assert!(
+            matches!(sources.per_db[0].1, PerDbSource::File(_)),
+            "without the doc the per-db file is in charge again"
+        );
+        let merged = PolicyHot::merge_sources(&sources).unwrap();
+        assert!(merged.allow(None, "app1.anything", Method::Get, None));
+        assert!(merged.allow_hql(None, "app1"));
+
+        // The default db's doc keeps the global role (it IS the global policy).
+        let global_doc = PolicyFile::load_str(
+            "[defaults]\nread = \"deny\"\nwrite = \"deny\"\n\n[collections.posts]\nread = \"public\"\n",
+        )
+        .unwrap();
+        let sources = build_policy_sources(Some(global_path), Some(global_doc), &[], &[]);
+        assert!(matches!(sources.global, Some(GlobalSource::Doc(_))));
+        let merged = PolicyHot::merge_sources(&sources).unwrap();
+        assert!(merged.allow(None, "posts", Method::Get, None));
+        assert!(!merged.allow(None, "other", Method::Get, None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A per-db policy document is fail-closed (#223): a malformed doc, a
+    /// global-only section or a collision with the global policy refuses
+    /// the merge loudly — skipping it would silently widen that database
+    /// to the global policy.
+    #[test]
+    fn policy_sources_refuse_bad_per_db_doc() {
+        // Malformed TOML.
+        let sources = PolicySources {
+            global: None,
+            per_db: vec![(
+                "app1".to_string(),
+                PerDbSource::Doc("nonsense =[".to_string()),
+            )],
+        };
+        let err = PolicyHot::merge_sources(&sources).unwrap_err();
+        assert!(
+            err.contains("__backend/policy@app1"),
+            "the refusal must name the doc: {err}"
+        );
+        // A global-only section in a per-db doc (#219's rule, for docs).
+        let sources = PolicySources {
+            global: None,
+            per_db: vec![(
+                "app1".to_string(),
+                PerDbSource::Doc("[identity]\nusers_collection = \"users\"\n".to_string()),
+            )],
+        };
+        let err = PolicyHot::merge_sources(&sources).unwrap_err();
+        assert!(
+            err.contains("[identity]") && err.contains("global-only"),
+            "must refuse loudly: {err}"
+        );
+        // The global policy's own per-db slot collides with the doc.
+        let global = PolicyFile::load_str("[db_hql.\"app1\"]\nexecute = \"deny\"\n").unwrap();
+        let sources = PolicySources {
+            global: Some(GlobalSource::Doc(global)),
+            per_db: vec![(
+                "app1".to_string(),
+                PerDbSource::Doc("[hql]\nexecute = \"deny\"\n".to_string()),
+            )],
+        };
+        let err = PolicyHot::merge_sources(&sources).unwrap_err();
+        assert!(err.contains("collision"), "must refuse loudly: {err}");
+    }
+
     /// Per-db HQL rules hot-reload with their own file (#220): editing
     /// the per-db file swaps that db's rule; a broken file keeps the
     /// previous policy (fail-closed, never a silent widening).
@@ -13086,18 +13424,21 @@ mod tests {
         // Non-admin rejected before anything touches the db.
         let res = admin_backend_put(
             State(st.clone()), Extension(peer()), hdr.clone(), axum::extract::Path("policy".into()),
+            Query(HashMap::new()),
             Json(serde_json::json!({ "toml": pol_toml })),
         ).await;
         assert_eq!(res.status(), StatusCode::FORBIDDEN);
         // Unknown section = 400 even for the admin.
         let res = admin_backend_put(
             State(st.clone()), Extension(admin()), hdr.clone(), axum::extract::Path("users".into()),
+            Query(HashMap::new()),
             Json(serde_json::json!({ "toml": pol_toml })),
         ).await;
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
         // Bad policy TOML → 400, nothing stored.
         let res = admin_backend_put(
             State(st.clone()), Extension(admin()), hdr.clone(), axum::extract::Path("policy".into()),
+            Query(HashMap::new()),
             Json(serde_json::json!({ "toml": "nonsense =[" })),
         ).await;
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
@@ -13105,6 +13446,7 @@ mod tests {
         // Empty service keys → 400 (would silently disable the file keys).
         let res = admin_backend_put(
             State(st.clone()), Extension(admin()), hdr.clone(), axum::extract::Path("service".into()),
+            Query(HashMap::new()),
             Json(serde_json::json!({ "keys": [] })),
         ).await;
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
@@ -13112,6 +13454,7 @@ mod tests {
         // Valid policy stored (id stripped from the doc data).
         let res = admin_backend_put(
             State(st.clone()), Extension(admin()), hdr.clone(), axum::extract::Path("policy".into()),
+            Query(HashMap::new()),
             Json(serde_json::json!({ "id": "policy", "toml": pol_toml })),
         ).await;
         assert_eq!(res.status(), StatusCode::OK);
@@ -13119,31 +13462,43 @@ mod tests {
         assert!(doc.data.get("toml").unwrap().is_string());
 
         // Round-trip read, then removal (rollback path), then 404s.
-        let res = admin_backend_get(State(st.clone()), Extension(admin()), hdr.clone(), axum::extract::Path("policy".into())).await;
+        let res = admin_backend_get(State(st.clone()), Extension(admin()), hdr.clone(), axum::extract::Path("policy".into()), Query(HashMap::new())).await;
         assert_eq!(res.status(), StatusCode::OK);
-        let res = admin_backend_delete(State(st.clone()), Extension(admin()), hdr.clone(), axum::extract::Path("policy".into())).await;
+        let res = admin_backend_delete(State(st.clone()), Extension(admin()), hdr.clone(), axum::extract::Path("policy".into()), Query(HashMap::new())).await;
         assert_eq!(res.status(), StatusCode::OK);
-        let res = admin_backend_delete(State(st.clone()), Extension(admin()), hdr.clone(), axum::extract::Path("policy".into())).await;
+        let res = admin_backend_delete(State(st.clone()), Extension(admin()), hdr.clone(), axum::extract::Path("policy".into()), Query(HashMap::new())).await;
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
-        let res = admin_backend_get(State(st.clone()), Extension(admin()), hdr, axum::extract::Path("policy".into())).await;
+        let res = admin_backend_get(State(st.clone()), Extension(admin()), hdr, axum::extract::Path("policy".into()), Query(HashMap::new())).await;
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
 
-        // Adopt: DB policy replaces the cache and the file watch stays off.
+        // Adopt: a DB-owned policy replaces the cache; the file watch
+        // follows the ACTIVE sources (a doc-owned scope has no file).
         let hot = PolicyHot::from_policy(PolicyFile::load_str("[defaults]\nread = \"deny\"\nwrite = \"deny\"\n").unwrap());
-        hot.adopt(PolicyFile::load_str("[collections.posts]\nread = \"auth\"\n").unwrap()).await;
+        let doc_policy = PolicyFile::load_str("[collections.posts]\nread = \"auth\"\n").unwrap();
+        hot.adopt(
+            PolicySources {
+                global: Some(GlobalSource::Doc(doc_policy.clone())),
+                per_db: Vec::new(),
+            },
+            doc_policy,
+        )
+        .await;
         assert!(hot.get().await.collections.contains_key("posts"));
-        assert!(hot.is_db_owned());
-        // Section removed: file takes over again (watch restored); no file
-        // configured at all = dev-open with a loud WARN.
+        // The section removed: the file takes over again (the watch is
+        // restored); no source at all = dev-open with a loud WARN.
         let dir = std::env::temp_dir().join(format!("hakobackend_bcfg_rs_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let pol = dir.join("p.toml");
         std::fs::write(&pol, "[collections.anchors]\nread = \"auth\"\n").unwrap();
-        hot.restore_file(vec![(None, pol.to_string_lossy().into_owned())]).await;
-        assert!(!hot.is_db_owned());
+        let file_sources = PolicySources {
+            global: Some(GlobalSource::File(pol.to_string_lossy().into_owned())),
+            per_db: Vec::new(),
+        };
+        let merged = PolicyHot::merge_sources(&file_sources).unwrap();
+        hot.adopt(file_sources, merged).await;
         assert!(hot.get().await.collections.contains_key("anchors"));
-        hot.restore_file(vec![]).await;
-        assert!(!hot.is_db_owned());
+        hot.adopt(PolicySources::default(), PolicyFile::default()).await;
+        assert!(hot.get().await.allow(None, "anything", Method::Get, None));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -352,6 +352,17 @@ diagnostic — no driver access: body `{collection, method, uid?, claims?, doc?,
 (`doc` = `{"id": ..., ...fields}`, `data` = new-data payload for the fields gate)
 answers `{collection, policy, method, allowed, rule_is_fields, strip_fields, fields_allowed}`
 (`fields_allowed` is `null` when neither `data` nor `doc` is given).
+In-database config sections (#68, same gate): `GET|PUT|DELETE
+/api/admin/backend/{section}` with `section` = `policy` | `aliases` |
+`service`. The `__backend` collection is reserved on the data plane (`__`
+prefix → 403), so these docs are managed here only; writes are validated
+at write time and applied by `POST /api/admin/reload` (the answer says
+`{"stored": …, "apply": "POST /api/admin/reload"}`). The default database
+holds the global scope; `?db=<name>` addresses a **named** database's own
+scope — for now only the `policy` section has one (`?db=` + `aliases` or
+`service` = 400, #223; the per-db scopes for them: #229). A per-db policy
+doc is validated like a per-db policy file: only `[collections.*]`,
+`[defaults]` and `[hql]`, a global-only section is 400.
 `/api/admin/config` (issue #34) is gated the same way and returns the
 *resolved* config (file + flags + env precedence), secrets redacted:
 
@@ -593,6 +604,25 @@ today's behavior exactly.
   (fail-closed), and with per-db
   files but no global file the default namespace is deny-default,
   never dev-open.
+- **In-database policy documents** (#223): the `__backend` collection
+  holds one `policy` doc per database. The **default** database's doc is
+  the **global** policy (it wins over the global policy file — the file
+  stays the bootstrap / rollback source, #68); a **named** database's own
+  `__backend/policy` doc is **that database's** per-db policy — the
+  in-database counterpart of the per-db `policy_file`, carrying the same
+  sections (`[collections.*]`, `[defaults]`, `[hql]`) and the same rules
+  (a global-only section is refused loudly; the global policy stays the
+  floor; a collision with the global policy's `[db_hql."app2"]` refuses
+  to load).
+  One source per scope: the document wins over the file of the same
+  scope, and the overridden file is **named in the boot / reload log**
+  (never dropped in silence — #219's lesson). Removing the document
+  (`DELETE /api/admin/backend/policy?db=app2`) + a reload hands the
+  scope back to its file: the rollback path.
+  A malformed per-db document refuses the boot / the reload with 400 —
+  it is never skipped (skipping it would silently widen that database to
+  the global policy). The `aliases` and `service` documents stay global
+  (per-db scopes for them: #229).
 - `db` and `?options=` are siblings (envelope stays query-shaping
   only). Alias merge is per-key: `db` = alias-wins (pinned db cannot
   be escaped via the request query), `options` = request-wins.
