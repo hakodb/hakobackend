@@ -258,7 +258,13 @@ commands take the List gate (point reads are Get-filtered per row like list
 reads), INSERT/UPDATE/DELETE take their write gates, and field-scoped write
 rules are refused (use REST for field-controlled writes). Multi-collection
 read scripts require unrestricted Get rules on every read collection.
-Scripts are capped (64 KiB, 100 statements; loud 400 past either). Rows are
+Scripts are capped (64 KiB, 100 statements, 10k result rows; loud 400 past
+any cap). Mutations against collections with a unique index are refused
+(400): engine-level writes bypass the adapter's uniqueness claims, so REST
+writes own that path — reads are unaffected. Schema violations from HQL
+writes are 400, matching REST. Every execution (success, gate denial, or
+error) emits an `hql.exec` audit event with caller, statement/row counts and
+outcome — never parameter values. Rows are
 `[{id, ...fields}]`; absent projected fields are omitted, never null-filled.
 Parse/plan failures are 400; runtime failures are scrubbed 500s. A
 transaction (`BEGIN` ... `COMMIT`/`ROLLBACK`) runs as one session inside the
