@@ -179,6 +179,17 @@ JSON body cap); there is no panel or service identity for scripts.
   Get-filtered per row afterwards), Create/Update/Delete for mutations —
   before any statement runs. Unknown future statement kinds fail at
   compile time (exhaustive classification), never silently ungated.
+- **The gate follows the statement's shape, not its keyword (#231).** A
+  `JOIN` reads **two** collections (the scanned outer side and the looked-up
+  inner side), so **both** take the List gate and a denied side refuses the
+  whole join (403) — a joined row is not a document, so it is never
+  Get-filtered per row and the multi-collection unrestricted-Get rule
+  applies (a self-join included). An `UPSERT` inserts **or** updates, so it
+  takes **both** the create and the update write gate (a create-only slot
+  refuses it — the conflict branch would write) and it is refused in
+  read-only mode (503) like every other mutation; its document id passes
+  the same charset gate as an INSERT's, and the unique-index refusal covers
+  it (engine-level writes bypass the adapter's uniqueness claims).
 - **Parameters cannot inject.** `$name`/`$1` bind as typed values during
   evaluation; they are never spliced into the script text and the grammar
   admits them only in value positions — never as collection or field

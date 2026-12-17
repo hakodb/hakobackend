@@ -84,7 +84,7 @@ Endpoints (same as the legacy backend):
 - `POST /api/indexes {collection, fields[], name?, unique?, kind?}` — create index
 - `GET /api/indexes?collection=` — list indexes
 - `DELETE /api/indexes?collection=&name=` — drop index
-- `POST /api/hql {script, params?}` — engine HQL (SELECT/point-read/graph/vector/mutations/transactions), classify-gated by policy slots; hako/cluster only
+- `POST /api/hql {script, params?}` — engine HQL (SELECT/point-read/aggregates/groups/join/graph/vector/mutations/transactions), classify-gated by policy slots; hako/cluster only
 - `GET /ws` — realtime websocket (subscribe/unsubscribe/ping/auth)
 - `GET /api/stream/{collection}?options=&group=` — realtime SSE
 - `POST /api/files/{coll}/{id}[/{field}]` — upload single (multipart `file` part);

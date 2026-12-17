@@ -1791,6 +1791,20 @@ impl Database for HakoDb {
                         &mut out,
                     );
                 }
+                Stmt::Join(j) => {
+                    // A join reads TWO collections: the outer side (the
+                    // scanned one) and the inner side (the looked-up one).
+                    // Both are classified, so the gateway gates both — a
+                    // join must never read a collection the caller may
+                    // not read (#231).
+                    //
+                    // The FULL path is the collection here: a join side is
+                    // a collection (the engine refuses `c/id` as a join
+                    // side), so the path is never a point read and the
+                    // whole nested path is the one the engine reads.
+                    push(HqlStmtKind::Join, joined(&j.outer), None, &mut out);
+                    push(HqlStmtKind::Join, joined(&j.inner), None, &mut out);
+                }
                 Stmt::Insert(ins) => {
                     let literal_id = match &ins.doc_id {
                         hakodb::hql::Expr::Literal(hakodb::document::value::Value::String(text)) => {
@@ -1802,6 +1816,15 @@ impl Database for HakoDb {
                 }
                 Stmt::Update(u) => push(HqlStmtKind::Update, joined(&u.collection), None, &mut out),
                 Stmt::Delete(d) => push(HqlStmtKind::Delete, joined(&d.collection), None, &mut out),
+                Stmt::Upsert(u) => {
+                    let literal_id = match &u.doc_id {
+                        hakodb::hql::Expr::Literal(hakodb::document::value::Value::String(text)) => {
+                            Some(text.clone())
+                        }
+                        _ => None,
+                    };
+                    push(HqlStmtKind::Upsert, joined(&u.collection), literal_id, &mut out);
+                }
                 Stmt::Traverse(tr) => {
                     push(HqlStmtKind::Traverse, anchor_coll(&tr.anchor), None, &mut out);
                     if let Some(via) = &tr.via {
@@ -1844,6 +1867,9 @@ impl Database for HakoDb {
                     Stmt::Insert(ins) => (ins.collection.segments.join("/"), true),
                     Stmt::Update(u) => (u.collection.segments.join("/"), true),
                     Stmt::Delete(d) => (d.collection.segments.join("/"), true),
+                    // An upsert writes too — it must not slip past the
+                    // unique guard (#231).
+                    Stmt::Upsert(u) => (u.collection.segments.join("/"), true),
                     _ => (String::new(), false),
                 };
                 if is_mutation && !self.unique_fields(&coll).is_empty() {
@@ -1857,9 +1883,14 @@ impl Database for HakoDb {
                 // ids were already gated at classify; resolve param-bound
                 // ids here against the JSON params (unbound/non-string
                 // params fall through to the engine's own errors).
-                if let Stmt::Insert(ins) = s {
+                let doc_id_expr = match s {
+                    Stmt::Insert(ins) => Some(&ins.doc_id),
+                    Stmt::Upsert(u) => Some(&u.doc_id),
+                    _ => None,
+                };
+                if let Some(expr) = doc_id_expr {
                     use hakodb::document::value::Value as HV;
-                    let resolved = match &ins.doc_id {
+                    let resolved = match expr {
                         hakodb::hql::Expr::Literal(HV::String(text)) => Some(text.clone()),
                         hakodb::hql::Expr::Param(name) => match &params {
                             serde_json::Value::Object(map) => {
@@ -3528,6 +3559,77 @@ mod tests {
         let db = HakoDb::open(dir.to_string_lossy().as_ref()).unwrap();
         let listed = db.list_indexes("items").await.unwrap();
         assert!(listed.iter().any(|i| i.sparse && i.fields == vec!["opt".to_string()]), "sparse flag survives reopen: {listed:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The 0.26.4 surface (#231): a JOIN reads TWO collections (both
+    /// classified, so the gateway gates both) and an UPSERT is a mutation
+    /// (the unique guard and the doc-id gate cover it).
+    #[tokio::test]
+    async fn hql_classify_join_and_upsert() {
+        use hakobackend_core::{Database as _, HqlStmtKind};
+        let dir = std::env::temp_dir().join(format!("hakobackend_hqljoin_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = HakoDb::open(dir.to_string_lossy().as_ref()).unwrap();
+        // A join reads the outer side AND the inner side: both are
+        // classified, so the gateway can gate both.
+        let infos = db
+            .hql_classify("JOIN users orders ON userId = _id WHERE age > 20")
+            .await
+            .unwrap();
+        assert_eq!(infos.len(), 2, "a join classifies both sides");
+        assert_eq!(infos[0].kind, HqlStmtKind::Join);
+        assert_eq!(infos[0].collection, "users");
+        assert_eq!(infos[1].kind, HqlStmtKind::Join);
+        assert_eq!(infos[1].collection, "orders");
+        // An upsert is a mutation with a literal id.
+        let up = db
+            .hql_classify("UPSERT INTO users ID 'u1' CONFLICT email VALUES {email: 'a@b', name: 'alice'}")
+            .await
+            .unwrap();
+        assert_eq!(up.len(), 1);
+        assert_eq!(up[0].kind, HqlStmtKind::Upsert);
+        assert_eq!(up[0].collection, "users");
+        assert_eq!(up[0].doc_id.as_deref(), Some("u1"));
+        // The unique guard covers the upsert too (it bypasses the
+        // adapter's unique claims like every other engine-level write).
+        db.create_index(
+            "users",
+            &hakobackend_core::IndexSpec {
+                name: None,
+                fields: vec!["email".to_string()],
+                unique: true,
+                sparse: false,
+                kind: hakobackend_core::IndexKind::Simple,
+            },
+        )
+        .await
+        .unwrap();
+        let err = db
+            .hql_execute(
+                "UPSERT INTO users ID 'u2' CONFLICT email VALUES {email: 'c@d', name: 'bob'}",
+                serde_json::Value::Null,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("bypass unique enforcement"),
+            "the unique guard must cover the upsert: {err}"
+        );
+        // The doc-id gate covers the upsert's id too (a collection
+        // without a unique index, so the unique guard is not the one
+        // that refuses it).
+        let err = db
+            .hql_execute(
+                "UPSERT INTO people ID 'bad/id' CONFLICT email VALUES {email: 'e@f', name: 'eve'}",
+                serde_json::Value::Null,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("invalid document id"),
+            "the doc-id gate must cover the upsert: {err}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
