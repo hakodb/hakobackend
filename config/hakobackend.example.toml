@@ -1,3 +1,5 @@
+# LEGACY phase-2 example. For the current config schema, use the root
+# hakobackend.example.toml instead (CLI flags > config file > defaults).
 # hakobackend-server example config (phase 2+; phase 1 uses env UB_HAKO_PATH / UB_LISTEN)
 [server]
 listen = "0.0.0.0:3000"
