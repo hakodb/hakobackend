@@ -163,3 +163,14 @@ JSON body cap); there is no panel or service identity for scripts.
   and are atomic only inside `BEGIN..COMMIT`. Unbounded SELECTs pay the
   engine scan before the row cap refuses them — the same scan cost a
   REST list pays, minus serialization.
+
+## 10. Reload safety
+
+- `/api/admin/reload` flushes the live engines before reopening them:
+  recent writes (documents and `__backend` config sections) are persisted
+  first, so a reload cannot drop them.
+- Reopening happens while the outgoing instance is still alive — the
+  storage engine forbids two concurrent writers on one data dir. The
+  flush keeps the reopened instance consistent with the outgoing one; a
+  full quiesce (drain in-flight requests, stop background writers) and a
+  single-writer lock are not enforced by the gateway yet.

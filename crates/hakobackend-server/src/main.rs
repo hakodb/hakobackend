@@ -3071,6 +3071,23 @@ async fn reload(State(s): State<AppState>, Extension(auth): Extension<Option<Aut
             std::env::set_var("UB_PUBLIC_URL", p);
         }
     }
+    // Flush the live engines BEFORE reopening (#212): the reload opens a
+    // second writer on the same data dir, and the engine forbids two
+    // concurrent writers ("two handles to one directory are allowed, but
+    // two concurrent writers are not"). Without the flush, the new
+    // instance starts from the last persisted state and the old
+    // instance's unflushed buffer is discarded with it — a reload used
+    // to lose recent writes (docs and `__backend` sections alike).
+    // Best-effort per database: a driver without flush support (SQL)
+    // has committed its writes already.
+    {
+        let hot = s.hot().await;
+        for (name, db) in hot.dbs.iter() {
+            if let Err(e) = db.engine_flush().await {
+                eprintln!("[ub] reload: flush of database `{name}` failed ({e}) — continuing");
+            }
+        }
+    }
     let dbs_map = match open_dbs(&cfg.driver, &cfg.data, &cfg.databases, cfg.sync_serve.clone(), cfg.sync_peer.clone(), cfg.ttl_sweep_secs, cfg.cluster_tailer.clone(), cfg.engine.as_ref(), cfg.cluster.as_ref()).await {
         Ok(m) => m,
         Err(e) => {
@@ -12521,6 +12538,81 @@ mod tests {
             call(editor(), "INSERT INTO users ID 'e1' VALUES {name: 'Ed'}", None).await.status(),
             StatusCode::OK
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Reload keeps unflushed writes (#212): the reload opens a second
+    /// writer on the same data dir, so the live engine is flushed first.
+    /// Without the flush, docs written just before the reload (and the
+    /// `__backend` sections) were discarded with the old instance.
+    #[tokio::test]
+    async fn reload_preserves_unflushed_writes() {
+        use axum::response::IntoResponse as _;
+        let dir = std::env::temp_dir().join(format!("hakobackend_reload212_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hako_path = dir.join("h.ub");
+        let pol = dir.join("policy.toml");
+        std::fs::write(&pol, "[defaults]\nread = \"public\"\nwrite = \"public\"\n").unwrap();
+        let raw: Arc<dyn Database> =
+            Arc::new(HakoDb::open(hako_path.to_string_lossy().as_ref()).unwrap());
+        let policy_hot = Arc::new(PolicyHot::new(Some(pol.to_string_lossy().into_owned())));
+        let chain_root: Arc<AuthChain> =
+            Arc::new(open_chain(&AuthSpec::Off, None, None).expect("off chain builds"));
+        let dbs: HashMap<String, Arc<dyn Database>> =
+            HashMap::from([("default".to_string(), raw.clone())]);
+        let mut st = finish_state(raw.clone(), dbs, policy_hot, chain_root, dir.clone()).await;
+        // The reload resolves the config from the CLI args — point them at
+        // this test's data dir so the reload reopens the same engine.
+        let cfg = dir.join("hakobackend.toml");
+        std::fs::write(
+            &cfg,
+            format!(
+                "driver = \"hako\"\ndata = \"{}\"\nrules = \"{}\"\n",
+                hako_path.to_string_lossy(),
+                pol.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let mut cli = (*st.cli).clone();
+        cli.config = Some(cfg.to_string_lossy().into_owned());
+        st.cli = Arc::new(cli);
+        st.admin_uids = Arc::new(vec!["local:root".into()]);
+        let admin = Some(AuthContext { uid: "local:root".into(), extra: Default::default() });
+        // A write and a config section, both unpersisted at this point.
+        raw.insert(
+            "keep",
+            Doc { id: "k1".into(), data: [("v".to_string(), serde_json::json!("payload"))].into_iter().collect() },
+        )
+        .await
+        .unwrap();
+        raw.set(
+            dbconf::COLL,
+            "policy",
+            Doc {
+                id: "policy".into(),
+                data: [("toml".to_string(), serde_json::json!("[defaults]\nread = \"public\"\n"))]
+                    .into_iter()
+                    .collect(),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        // Reload: flushes the live engine, reopens it, adopts the world.
+        let res = reload(State(st.clone()), Extension(admin), axum::http::HeaderMap::new())
+            .await
+            .into_response();
+        assert_eq!(res.status(), StatusCode::OK);
+        // The doc must still be there (it was 404 before the flush fix).
+        let db = st.hot().await.db.clone();
+        assert!(
+            db.get("keep", "k1").await.unwrap().is_some(),
+            "reload dropped an unflushed document"
+        );
+        // The `__backend` section must survive too (DB-owned policy route).
+        let sec = db.get(dbconf::COLL, "policy").await.unwrap();
+        assert!(sec.is_some(), "reload dropped the __backend section");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
