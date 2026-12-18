@@ -49,8 +49,10 @@ folds ~everything; sparse traffic barely triggers a fold.
 - **Ack-before-store.** A driver failure surfaces in logs, not in the
   response. A unique-index conflict inside a coalesced PATCH is
   discovered at flush: the client already got `success`.
-- **Abrupt stop loses ≤1 window.** Reload flushes explicitly; SIGTERM /
-  SIGKILL do not drain the flusher (graceful shutdown drains sockets only).
+- **Abrupt stop loses ≤1 window.** Reload flushes explicitly; SIGTERM
+  drains the coalescer into the engine before the shutdown flush
+  (#234), so a graceful stop loses nothing. SIGKILL still loses the
+  window (nothing runs at kill time).
 - **Log line per failed flush.** A dead driver + hot doc = one line per
   window per doc until the budget exhausts.
 

@@ -593,7 +593,11 @@ impl hakobackend_core::Database for ClusterDb {
         self.writer().reset_collection(collection).await
     }
     async fn engine_flush(&self) -> Result<(), AppError> {
-        self.writer().engine_flush().await
+        // Every member, not just the writer (#234): the replicas buffer
+        // their own writes, and the socket tailer only ships flushed
+        // bytes — a flush that skips the replicas loses the replica's
+        // buffer on the next boot and ships stale bytes to the peer.
+        self.flush().await
     }
     async fn engine_compact(&self, collection: Option<&str>) -> Result<(), AppError> {
         self.writer().engine_compact(collection).await

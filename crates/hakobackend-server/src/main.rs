@@ -1706,6 +1706,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
 
     // main() continues: TLS/bind/serve below share this router.
     let hsts_max_age = state.hsts_max_age;
+    // A handle for the shutdown's durability work (#234): the state moves
+    // into the router below, but the exit still needs the database map and
+    // the coalescer.
+    let shutdown_state = state.clone();
     let mut app = build_router(state, cfg.allowed_hosts.clone(), cfg.compress);
     if tls && hsts_max_age > 0 {
         // HSTS only meaningful via TLS (no effect on plain http).
@@ -1783,10 +1787,16 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     };
     // Graceful drain on Ctrl+C / SIGTERM: in-flight requests finish, then
     // sockets close. Subscriptions abort with their tasks (client resubscribes).
-    // SIGTERM matters: it is what systemd sends, and without this arm the
-    // process dies instantly — Hako's Drop (WAL snapshot rewrite + flush)
-    // never runs and Interval-mode buffered writes die with it (data loss
-    // on every `systemctl restart`; see insiden-hako-wal-20260928).
+    // SIGTERM matters: it is what systemd sends — without this arm the
+    // process dies instantly and every buffered write dies with it (data
+    // loss on every `systemctl restart`; see insiden-hako-wal-20260928).
+    //
+    // The drain is only half of it: the engine's write-behind buffer never
+    // reaches the WAL on its own, and the engine's `Drop` does NOT persist
+    // it (measured: the WAL stays empty after a graceful stop and the
+    // document is gone after the next boot — issue #234). The exit is a
+    // durability boundary: `shutdown_durability` flushes before the
+    // process ends.
     let shutdown = async {
         shutdown_signal().await;
     };
@@ -1887,10 +1897,27 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 }));
             }
         }
+        // The exit is a durability boundary even when a listener dies
+        // (#234): the process is about to end and systemd will restart
+        // it, so what the engine still holds in memory must reach the
+        // disk first. The error is reported after the flush.
+        let mut serve_err: Option<String> = None;
         for t in plain_tasks {
-            t.await
-                .map_err(|e| format!("[ub] listener panicked: {e}"))?
-                .map_err(|e| format!("[ub] serve error: {e}"))?;
+            match t.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    serve_err = Some(format!("[ub] serve error: {e}"));
+                    break;
+                }
+                Err(e) => {
+                    serve_err = Some(format!("[ub] listener panicked: {e}"));
+                    break;
+                }
+            }
+        }
+        if let Some(e) = serve_err {
+            shutdown_durability(&shutdown_state).await;
+            return Err(e.into());
         }
     }
     // Both listeners drain on the same signal; the unix task ends with its
@@ -1901,7 +1928,148 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(h) = plain_handle {
         let _ = h.await;
     }
+    // The exit is a durability boundary (#234): no new request can arrive
+    // (the listeners drained), so this is the last chance to persist what
+    // the engine still holds in memory.
+    shutdown_durability(&shutdown_state).await;
     Ok(())
+}
+
+/// The exit boundary's durability work (#234): the engine's write-behind
+/// buffer never reaches the WAL on its own, and the engine's `Drop` does
+/// not persist it — a document written just before a graceful stop is gone
+/// after the next boot (measured: the WAL stays 0 bytes across the stop).
+///
+/// Two steps, in order:
+/// 1. the coalescer's pending PATCHes (in memory only) are drained into
+///    the engine;
+/// 2. every open database is flushed (WAL + segments).
+///
+/// Bounded: the flush must not eat the stop budget (systemd's default
+/// `TimeoutStopSec` is 90 s). A stuck or failing flush is logged loudly —
+/// the operator must know the last writes may be lost — and the exit
+/// continues. A driver without flush support (SQL commits on its own) is
+/// a no-op.
+async fn shutdown_durability(s: &AppState) {
+    let dbs = s.dbs.read().await.clone();
+    let n = drain_coalescer(s, &dbs).await;
+    if n > 0 {
+        eprintln!("[ub] shutdown: drained {n} coalesced write(s) into the engine");
+    }
+    flush_databases(&dbs).await;
+}
+
+/// The outcome of one database's flush, as the lifecycle paths see it.
+#[derive(Debug, PartialEq)]
+enum FlushOutcome {
+    /// The write-behind buffer reached the disk.
+    Flushed,
+    /// The driver has no write-behind buffer (SQL commits on its own):
+    /// there is nothing to flush, and nothing to report.
+    NotSupported,
+    /// The flush failed: the last writes may be lost.
+    Failed(String),
+}
+
+/// Classify one flush result.
+///
+/// The trait's default `engine_flush` answers `Unsupported` — that is a
+/// driver without a write-behind buffer (the SQL drivers commit per
+/// statement), **not** a failure. Reporting it as a failure would put
+/// "the last writes may be lost" noise on every SQL deployment's
+/// shutdown (#234's acceptance rule: no error, no warning noise).
+fn classify_flush(result: Result<(), hakobackend_core::AppError>) -> FlushOutcome {
+    match result {
+        Ok(()) => FlushOutcome::Flushed,
+        Err(hakobackend_core::AppError::Unsupported(_)) => FlushOutcome::NotSupported,
+        Err(e) => FlushOutcome::Failed(e.to_string()),
+    }
+}
+
+/// Flush every open database to disk (the WAL + the segments).
+///
+/// Bounded per database and in total: a flush that hangs must not keep the
+/// process alive past the stop budget. Every outcome is logged — a silent
+/// flush failure is indistinguishable from a clean exit, and the difference
+/// is lost writes. A driver without a write-behind buffer is a no-op.
+async fn flush_databases(dbs: &std::collections::HashMap<String, Arc<dyn Database>>) {
+    /// Per-database budget: a single stuck database must not consume the
+    /// whole stop budget.
+    const PER_DB: std::time::Duration = std::time::Duration::from_secs(10);
+    /// Total budget for the whole fleet of databases.
+    const TOTAL: std::time::Duration = std::time::Duration::from_secs(30);
+    let deadline = tokio::time::Instant::now() + TOTAL;
+    for (name, db) in dbs.iter() {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            eprintln!(
+                "[ub] shutdown: the flush budget is spent — database `{name}` was NOT flushed (the last writes may be lost)"
+            );
+            continue;
+        }
+        let budget = left.min(PER_DB);
+        match tokio::time::timeout(budget, db.engine_flush()).await {
+            Ok(result) => match classify_flush(result) {
+                FlushOutcome::Flushed => eprintln!("[ub] shutdown: flushed `{name}`"),
+                FlushOutcome::NotSupported => {
+                    // No write-behind buffer (SQL commits on its own):
+                    // nothing to flush, nothing to report.
+                }
+                FlushOutcome::Failed(e) => eprintln!(
+                    "[ub] shutdown: the flush of `{name}` FAILED ({e}) — the last writes may be lost"
+                ),
+            },
+            Err(_) => eprintln!(
+                "[ub] shutdown: the flush of `{name}` timed out after {budget:?} — the last writes may be lost"
+            ),
+        }
+    }
+}
+
+/// Drain the coalescer's pending PATCHes into the engine.
+///
+/// Shared by the reload and the shutdown: the pending writes live in memory
+/// only, so both boundaries must drain them before the engine is flushed or
+/// replaced. Keys are dotted (`db.collection`); an unknown prefix falls back
+/// to the default database (the same rule as the live flusher).
+async fn drain_coalescer(
+    s: &AppState,
+    dbs: &std::collections::HashMap<String, Arc<dyn Database>>,
+) -> usize {
+    s.coalescer
+        .flush_all(|coll, id, body| {
+            let dbs = dbs.clone();
+            async move {
+                let (dbname, stored) = match coll.split_once('.') {
+                    Some((d, rest)) if dbs.contains_key(d) => (d.to_string(), rest.to_string()),
+                    _ => ("default".to_string(), coll.clone()),
+                };
+                let dbh = match dbs.get(&dbname) {
+                    Some(h) => h.clone(),
+                    None => return Err(format!("drain: unknown database for {coll}")),
+                };
+                let out = dbh
+                    .set(&stored, &id, Doc { id: id.clone(), data: body }, true)
+                    .await;
+                // Bus parity with the live flusher (full doc, below).
+                if let Ok(doc) = dbh.get(&stored, &id).await {
+                    if let Some(doc) = doc {
+                        realtime::emit(
+                            &coll,
+                            Change {
+                                collection: coll.clone(),
+                                id: id.clone(),
+                                kind: ChangeKind::Change,
+                                old: None,
+                                new: Some(doc),
+                            },
+                        );
+                    }
+                }
+                out.map(|_| ()).map_err(|e| e.to_string())
+            }
+        })
+        .await
 }
 
 /// Single rate-limit layer scope (limiter + proxy trust).
@@ -3594,30 +3762,45 @@ async fn reload(State(s): State<AppState>, Extension(auth): Extension<Option<Aut
             std::env::set_var("UB_PUBLIC_URL", p);
         }
     }
-    // Flush the live engines BEFORE reopening (#212): the reload opens a
-    // second writer on the same data dir, and the engine forbids two
-    // concurrent writers ("two handles to one directory are allowed, but
-    // two concurrent writers are not"). Without the flush, the new
-    // instance starts from the last persisted state and the old
-    // instance's unflushed buffer is discarded with it — a reload used
-    // to lose recent writes (docs and `__backend` sections alike).
-    // Best-effort per database: a driver without flush support (SQL)
-    // has committed its writes already.
-    {
-        let hot = s.hot().await;
-        for (name, db) in hot.dbs.iter() {
-            if let Err(e) = db.engine_flush().await {
-                eprintln!("[ub] reload: flush of database `{name}` failed ({e}) — continuing");
+    // The engine's writer is NOT swapped by a reload (#235). A reload used
+    // to open a SECOND instance on the same data dir: two writers on one
+    // dir (the storage engine forbids it), and the outgoing instance stays
+    // alive behind the background tasks — when it is finally dropped, its
+    // `Drop` rewrites the WAL from its own STALE state, so every write
+    // that came after the reload was lost (measured: the write after the
+    // reload was gone after the next boot).
+    //
+    // The running instances stay, and the reload applies the
+    // CONFIGURATION to them (the policy, the aliases, the service keys,
+    // the limits, the auth chain, the indexes). An engine-level
+    // configuration change (the driver, the data dir, the database map,
+    // the engine knobs) needs a restart — the reload reports it under
+    // `requires_restart` (the config snapshot's own classification).
+    //
+    // The flush stays: the apply step persists the state (the same
+    // discipline the shutdown path uses, #234).
+    let dbs_map = s.dbs.read().await.clone();
+    for (name, db) in dbs_map.iter() {
+        match classify_flush(db.engine_flush().await) {
+            FlushOutcome::Flushed => {}
+            FlushOutcome::NotSupported => {
+                // No write-behind buffer (SQL commits on its own).
+            }
+            FlushOutcome::Failed(e) => {
+                eprintln!("[ub] reload: flush of database `{name}` failed ({e}) — continuing")
             }
         }
     }
-    let dbs_map = match open_dbs(&cfg.driver, &cfg.data, &cfg.databases, cfg.sync_serve.clone(), cfg.sync_peer.clone(), cfg.ttl_sweep_secs, cfg.cluster_tailer.clone(), cfg.engine.as_ref(), cfg.cluster.as_ref()).await {
-        Ok(m) => m,
-        Err(e) => {
-            audit::reload(&admin, &ip, false, &e);
-            return err(StatusCode::BAD_REQUEST, e);
-        }
-    };
+    // The `[databases]` config is no longer opened here, but it is still
+    // validated: a malformed entry must fail the reload (400, the old
+    // world retained), not wait for the next boot.
+    if let Err(e) = crate::config::validate_databases(
+        &cfg.databases,
+        cfg.sync_serve.is_some() || !cfg.sync_peer.is_empty(),
+    ) {
+        audit::reload(&admin, &ip, false, &e);
+        return err(StatusCode::BAD_REQUEST, format!("[ub] {e}"));
+    }
     let db: Arc<dyn Database> = dbs_map["default"].clone();
     // __backend sections (issue #68): a DB section present and valid wins
     // over the file; malformed = reload fails 400 before anything swaps.
@@ -3718,8 +3901,10 @@ async fn reload(State(s): State<AppState>, Extension(auth): Extension<Option<Aut
             return err(StatusCode::BAD_REQUEST, e);
         }
     };
-    *s.db.write().await = db;
-    *s.dbs.write().await = Arc::new(dbs_map);
+    // The database handles do NOT change: the reload keeps the running
+    // engine (#235 — the writer is not swapped). The auth chain, the local
+    // provider, the embedder and the GitHub client are rebuilt (they follow
+    // the configuration).
     *s.auth.write().await = Arc::new(chain);
     *s.local.write().await = local;
     *s.embed.write().await = embed;
@@ -3768,45 +3953,15 @@ async fn reload(State(s): State<AppState>, Extension(auth): Extension<Option<Aut
     if !from_db.is_empty() {
         eprintln!("[ub] reload: __backend sections applied: {}", from_db.join(", "));
     }
-    // Drain coalesced PATCHes into the fresh driver before serving it.
-    // Keys are dotted (db.collection) since writes; split on the first
-    // dot against the FRESH map (unknown prefix = default + full key,
-    // same rule as provisioning — a stale map cannot strand entries
-    // anywhere else).
+    // Drain coalesced PATCHes into the engine before serving it. The
+    // pending writes live in memory only — the same drain the shutdown
+    // path runs (#234). Keys are dotted (db.collection) since writes;
+    // split on the first dot against the running map (unknown prefix =
+    // default + full key, same rule as provisioning — a stale map cannot
+    // strand entries anywhere else).
     {
-        let hot = s.hot().await;
-        s.coalescer
-            .flush_all(|coll, id, body| {
-                let hot = hot.clone();
-                async move {
-                    let (dbname, stored) = match coll.split_once('.') {
-                        Some((d, rest)) if hot.dbs.contains_key(d) => (d.to_string(), rest.to_string()),
-                        _ => ("default".to_string(), coll.clone()),
-                    };
-                    let dbh = match hot.db_for(&dbname) {
-                        Ok(h) => h,
-                        Err(_) => return Err(format!("drain: unknown database for {coll}")),
-                    };
-                    let out = dbh.set(&stored, &id, Doc { id: id.clone(), data: body }, true).await;
-                    // Bus parity with the live flusher (full doc, below).
-                    if let Ok(doc) = dbh.get(&stored, &id).await {
-                        if let Some(doc) = doc {
-                            realtime::emit(
-                                &coll,
-                                Change {
-                                    collection: coll.clone(),
-                                    id: id.clone(),
-                                    kind: ChangeKind::Change,
-                                    old: None,
-                                    new: Some(doc),
-                                },
-                            );
-                        }
-                    }
-                    out.map(|_| ()).map_err(|e| e.to_string())
-                }
-            })
-            .await;
+        let dbs = s.dbs.read().await.clone();
+        drain_coalescer(&s, &dbs).await;
     }
     // Rate-limit numbers + auto-provision hot-reload too (no restart).
     s.limits.global.set_quota(Quota::per_minute(cfg.limit_global.0, cfg.limit_global.1));
@@ -13800,10 +13955,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Reload keeps unflushed writes (#212): the reload opens a second
-    /// writer on the same data dir, so the live engine is flushed first.
-    /// Without the flush, docs written just before the reload (and the
-    /// `__backend` sections) were discarded with the old instance.
+    /// Reload keeps unflushed writes (#212) and keeps the writer (#235).
+    ///
+    /// The reload used to open a second writer on the same data dir, so the
+    /// live engine had to be flushed first — without the flush, the docs
+    /// written just before the reload were discarded with the old instance.
+    /// The reload does not reopen the engine any more (#235: the outgoing
+    /// instance's late `Drop` rewrote the WAL from its stale state and lost
+    /// every write that came after the reload), so the flush is now a
+    /// durability step, not a handover step — and the write survives.
     #[tokio::test]
     async fn reload_preserves_unflushed_writes() {
         use axum::response::IntoResponse as _;
@@ -13822,7 +13982,7 @@ mod tests {
             HashMap::from([("default".to_string(), raw.clone())]);
         let mut st = finish_state(raw.clone(), dbs, policy_hot, chain_root, dir.clone()).await;
         // The reload resolves the config from the CLI args — point them at
-        // this test's data dir so the reload reopens the same engine.
+        // this test's data dir so the reload reads the same sources.
         let cfg = dir.join("hakobackend.toml");
         std::fs::write(
             &cfg,
@@ -13858,7 +14018,7 @@ mod tests {
         )
         .await
         .unwrap();
-        // Reload: flushes the live engine, reopens it, adopts the world.
+        // Reload: flushes the live engine, adopts the world, keeps the writer.
         let res = reload(State(st.clone()), Extension(admin), axum::http::HeaderMap::new())
             .await
             .into_response();
@@ -13872,6 +14032,308 @@ mod tests {
         // The `__backend` section must survive too (DB-owned policy route).
         let sec = db.get(dbconf::COLL, "policy").await.unwrap();
         assert!(sec.is_some(), "reload dropped the __backend section");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The flush spy: a driver that only remembers whether it was flushed
+    /// (and whether the flush fails). The flush is the durability boundary
+    /// the shutdown path owns (#234), so the boundary's rules need a driver
+    /// whose flush outcome is observable.
+    struct FlushSpy {
+        flushed: std::sync::atomic::AtomicUsize,
+        fail: bool,
+    }
+
+    impl FlushSpy {
+        fn new(fail: bool) -> Arc<Self> {
+            Arc::new(Self {
+                flushed: std::sync::atomic::AtomicUsize::new(0),
+                fail,
+            })
+        }
+        fn flushes(&self) -> usize {
+            self.flushed.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Database for FlushSpy {
+        fn capabilities(&self) -> hakobackend_core::Capabilities {
+            hakobackend_core::Capabilities {
+                driver: "spy",
+                supports_watch: false,
+                supports_transactions: false,
+                supports_composite: false,
+                supports_fts: false,
+                supports_drop_index: false,
+                supports_unique: false,
+                supports_named_index: false,
+                supports_native_aggregation: false,
+                supports_vector: false,
+                supports_soft_delete: false,
+            }
+        }
+        async fn ensure_collection(&self, _path: &str) -> Result<(), hakobackend_core::AppError> {
+            Ok(())
+        }
+        async fn list_collections(&self) -> Result<Vec<String>, hakobackend_core::AppError> {
+            Ok(Vec::new())
+        }
+        async fn get(
+            &self,
+            _collection: &str,
+            _id: &str,
+        ) -> Result<Option<Doc>, hakobackend_core::AppError> {
+            Ok(None)
+        }
+        async fn list(
+            &self,
+            _collection: &str,
+            _q: &hakobackend_core::QueryOptions,
+        ) -> Result<Vec<Doc>, hakobackend_core::AppError> {
+            Ok(Vec::new())
+        }
+        async fn insert(&self, _collection: &str, _doc: Doc) -> Result<Doc, hakobackend_core::AppError> {
+            Err(hakobackend_core::AppError::Unsupported("spy".into()))
+        }
+        async fn set(
+            &self,
+            _collection: &str,
+            _id: &str,
+            _doc: Doc,
+            _merge: bool,
+        ) -> Result<Doc, hakobackend_core::AppError> {
+            Err(hakobackend_core::AppError::Unsupported("spy".into()))
+        }
+        async fn delete(
+            &self,
+            _collection: &str,
+            _id: &str,
+        ) -> Result<Option<Doc>, hakobackend_core::AppError> {
+            Ok(None)
+        }
+        async fn count(
+            &self,
+            _collection: &str,
+            _q: &hakobackend_core::QueryOptions,
+        ) -> Result<u64, hakobackend_core::AppError> {
+            Ok(0)
+        }
+        async fn subscribe(
+            &self,
+            _collection: &str,
+        ) -> Result<tokio::sync::broadcast::Receiver<Change>, hakobackend_core::AppError> {
+            let (_tx, rx) = tokio::sync::broadcast::channel(1);
+            Ok(rx)
+        }
+        async fn create_index(
+            &self,
+            _collection: &str,
+            _spec: &hakobackend_core::IndexSpec,
+        ) -> Result<hakobackend_core::IndexInfo, hakobackend_core::AppError> {
+            Err(hakobackend_core::AppError::Unsupported("spy".into()))
+        }
+        async fn list_indexes(
+            &self,
+            _collection: &str,
+        ) -> Result<Vec<hakobackend_core::IndexInfo>, hakobackend_core::AppError> {
+            Ok(Vec::new())
+        }
+        async fn drop_index(
+            &self,
+            _collection: &str,
+            _name: &str,
+        ) -> Result<(), hakobackend_core::AppError> {
+            Err(hakobackend_core::AppError::Unsupported("spy".into()))
+        }
+        async fn engine_flush(&self) -> Result<(), hakobackend_core::AppError> {
+            self.flushed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail {
+                Err(hakobackend_core::AppError::Internal("the spy refuses".into()))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    /// The exit boundary flushes every open database (#234): the engine's
+    /// write-behind buffer never reaches the WAL on its own, and the
+    /// engine's `Drop` does not persist it — without this flush a write is
+    /// lost on every graceful restart.
+    #[tokio::test]
+    async fn shutdown_flushes_every_open_database() {
+        let a = FlushSpy::new(false);
+        let b = FlushSpy::new(false);
+        let dbs: HashMap<String, Arc<dyn Database>> = HashMap::from([
+            ("default".to_string(), a.clone() as Arc<dyn Database>),
+            ("app1".to_string(), b.clone() as Arc<dyn Database>),
+        ]);
+        flush_databases(&dbs).await;
+        assert_eq!(a.flushes(), 1, "the default database was not flushed");
+        assert_eq!(b.flushes(), 1, "the named database was not flushed");
+    }
+
+    /// A failing flush must not take the other databases down with it, and
+    /// it must not hang the exit (#234): the shutdown continues, and the
+    /// failure is reported (the operator has to know the last writes may
+    /// be lost).
+    #[tokio::test]
+    async fn shutdown_flush_survives_a_failing_database() {
+        let bad = FlushSpy::new(true);
+        let good = FlushSpy::new(false);
+        let dbs: HashMap<String, Arc<dyn Database>> = HashMap::from([
+            ("default".to_string(), bad.clone() as Arc<dyn Database>),
+            ("app1".to_string(), good.clone() as Arc<dyn Database>),
+        ]);
+        flush_databases(&dbs).await;
+        assert_eq!(bad.flushes(), 1, "the failing database was not attempted");
+        assert_eq!(good.flushes(), 1, "the healthy database was skipped");
+    }
+
+    /// A driver without a write-behind buffer is a no-op (#234): the
+    /// trait's default `engine_flush` answers `Unsupported` (the SQL
+    /// drivers commit per statement). Reporting that as a failure would
+    /// put "the last writes may be lost" noise on every SQL deployment's
+    /// shutdown — the acceptance rule is no error, no warning noise.
+    #[test]
+    fn a_driver_without_flush_support_is_a_no_op() {
+        assert_eq!(classify_flush(Ok(())), FlushOutcome::Flushed);
+        assert_eq!(
+            classify_flush(Err(hakobackend_core::AppError::Unsupported(
+                "engine flush".into()
+            ))),
+            FlushOutcome::NotSupported
+        );
+        assert!(matches!(
+            classify_flush(Err(hakobackend_core::AppError::Internal("boom".into()))),
+            FlushOutcome::Failed(_)
+        ));
+    }
+
+    /// A reload must NOT swap the engine's writer (#235): the second
+    /// instance on the same data dir is a second writer, and its late
+    /// `Drop` rewrites the WAL from its stale state — every write that
+    /// came after the reload was lost.
+    #[tokio::test]
+    async fn the_reload_keeps_the_engine_instance() {
+        use axum::response::IntoResponse as _;
+        let dir = std::env::temp_dir().join(format!("hakobackend_keepengine_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hako_path = dir.join("h.ub");
+        let pol = dir.join("policy.toml");
+        std::fs::write(&pol, "[defaults]\nread = \"public\"\nwrite = \"public\"\n").unwrap();
+        let raw: Arc<dyn Database> =
+            Arc::new(HakoDb::open(hako_path.to_string_lossy().as_ref()).unwrap());
+        let policy_hot = Arc::new(PolicyHot::new(Some(pol.to_string_lossy().into_owned())));
+        let chain_root: Arc<AuthChain> =
+            Arc::new(open_chain(&AuthSpec::Off, None, None).expect("off chain builds"));
+        let dbs: HashMap<String, Arc<dyn Database>> =
+            HashMap::from([("default".to_string(), raw.clone())]);
+        let mut st = finish_state(raw.clone(), dbs, policy_hot, chain_root, dir.clone()).await;
+        let cfg = dir.join("hakobackend.toml");
+        std::fs::write(
+            &cfg,
+            format!(
+                "driver = \"hako\"\ndata = \"{}\"\nrules = \"{}\"\n",
+                hako_path.to_string_lossy(),
+                pol.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let mut cli = (*st.cli).clone();
+        cli.config = Some(cfg.to_string_lossy().into_owned());
+        st.cli = Arc::new(cli);
+        st.admin_uids = Arc::new(vec!["local:root".into()]);
+        let admin = Some(AuthContext { uid: "local:root".into(), extra: Default::default() });
+        // The handle before the reload.
+        let before = st.dbs.read().await.clone();
+        let res = reload(State(st.clone()), Extension(admin), axum::http::HeaderMap::new())
+            .await
+            .into_response();
+        assert_eq!(res.status(), StatusCode::OK);
+        let after = st.dbs.read().await.clone();
+        // The SAME instance: the writer was not swapped.
+        let before_default = before.get("default").expect("the default database");
+        let after_default = after.get("default").expect("the default database");
+        assert!(
+            Arc::ptr_eq(before_default, after_default),
+            "the reload replaced the engine instance — the writer was swapped (#235)"
+        );
+        // The default handle in `s.db` is the same one, too.
+        let hot = st.hot().await;
+        assert!(
+            Arc::ptr_eq(before_default, &hot.db),
+            "the reload replaced the default handle"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An engine-level configuration change needs a restart (#235): the
+    /// reload does not reopen the engine, so it must SAY so — the key
+    /// lands in `requires_restart`, never in `applied`.
+    #[tokio::test]
+    async fn an_engine_config_change_requires_a_restart() {
+        use axum::response::IntoResponse as _;
+        let dir = std::env::temp_dir().join(format!("hakobackend_enginekey_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hako_path = dir.join("h.ub");
+        let pol = dir.join("policy.toml");
+        std::fs::write(&pol, "[defaults]\nread = \"public\"\nwrite = \"public\"\n").unwrap();
+        let raw: Arc<dyn Database> =
+            Arc::new(HakoDb::open(hako_path.to_string_lossy().as_ref()).unwrap());
+        let policy_hot = Arc::new(PolicyHot::new(Some(pol.to_string_lossy().into_owned())));
+        let chain_root: Arc<AuthChain> =
+            Arc::new(open_chain(&AuthSpec::Off, None, None).expect("off chain builds"));
+        let dbs: HashMap<String, Arc<dyn Database>> =
+            HashMap::from([("default".to_string(), raw.clone())]);
+        let mut st = finish_state(raw.clone(), dbs, policy_hot, chain_root, dir.clone()).await;
+        // The running state was built from THIS config ...
+        let cfg = dir.join("hakobackend.toml");
+        std::fs::write(
+            &cfg,
+            format!(
+                "driver = \"hako\"\ndata = \"{}\"\nrules = \"{}\"\n",
+                hako_path.to_string_lossy(),
+                pol.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let mut cli = (*st.cli).clone();
+        cli.config = Some(cfg.to_string_lossy().into_owned());
+        st.cli = Arc::new(cli);
+        *st.last_config.lock().unwrap() =
+            crate::config::config_snapshot(&crate::config::resolve(&st.cli));
+        st.admin_uids = Arc::new(vec!["local:root".into()]);
+        // ... and the config on disk now points at a DIFFERENT data dir.
+        let other = dir.join("other.ub");
+        std::fs::write(
+            &cfg,
+            format!(
+                "driver = \"hako\"\ndata = \"{}\"\nrules = \"{}\"\n",
+                other.to_string_lossy(),
+                pol.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let admin = Some(AuthContext { uid: "local:root".into(), extra: Default::default() });
+        let res = reload(State(st.clone()), Extension(admin), axum::http::HeaderMap::new())
+            .await
+            .into_response();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let applied = v["applied"].as_array().cloned().unwrap_or_default();
+        let restart = v["requires_restart"].as_array().cloned().unwrap_or_default();
+        assert!(
+            !applied.iter().any(|k| k == "data"),
+            "the reload claimed to apply the data dir: {applied:?}"
+        );
+        assert!(
+            restart.iter().any(|k| k == "data"),
+            "the data dir change was not reported as requiring a restart: {restart:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
