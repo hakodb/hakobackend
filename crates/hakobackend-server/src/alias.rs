@@ -239,6 +239,24 @@ pub fn compile_all(
     Ok(out)
 }
 
+/// The declaration behind a compiled alias (#229 slice 2): the compiled
+/// table keeps the declaration's fields verbatim, so the merge can put
+/// the scopes' declarations back together and compile them as ONE table
+/// (the duplicate guard then sees every scope, not just one).
+pub fn decl_of(a: &Alias) -> crate::config::AliasDecl {
+    crate::config::AliasDecl {
+        pattern: a.pattern.clone(),
+        target_path: a.target_path.clone(),
+        target_query: a.target_query.clone(),
+        db: a.db.clone(),
+    }
+}
+
+/// The declarations of a compiled table (the inverse of `compile_all`).
+pub fn decls_of(aliases: &[Alias]) -> Vec<crate::config::AliasDecl> {
+    aliases.iter().map(decl_of).collect()
+}
+
 fn substitute(template: &str, caps: &HashMap<&str, &str>) -> String {
     // Mirror of check_template: `name=<json>` templates substitute only
     // inside "..." string literals (structure byte-faithful); bare

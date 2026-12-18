@@ -159,21 +159,34 @@ JSON body cap); there is no panel or service identity for scripts.
   current policy. A section that is accepted and then ignored would lose
   the operator's intent without a trace (and, for a permission, fail
   open).
-- **In-database policy documents (#223).** The `__backend/policy` doc of a
-  named database is that database's per-db policy (the default database's
-  doc is the global policy). The same rules apply to a document as to a
+- **In-database configuration documents — the ownership lattice (#223,
+  #229).** A named database may own its own `__backend` documents: the
+  `policy` doc is that database's per-db policy (the default database's doc
+  is the global policy), the `aliases` doc is its alias set, the `service`
+  doc its service key set. The same rules apply to a document as to a
   per-db file: only `[collections.*]`, `[defaults]` and `[hql]`, a
-  global-only section refuses the load loudly, and the global policy
-  stays the floor. A malformed document refuses the boot / the reload
-  (400, the old policy retained) — it is **never skipped**, because
-  skipping it would silently widen that database to the global policy.
-  One source per scope: the document wins over the file of the same
-  scope, and the overridden file is named in the log (never dropped in
+  global-only section refuses the load loudly, and the global policy stays
+  the floor. A malformed **per-db** document refuses the boot / the reload
+  (400, the old world retained) — it is **never skipped**, because
+  skipping it would silently widen that database to the global source.
+  One source per (scope, section): the document wins over the file of the
+  same scope, and the overridden file is named in the log (never dropped in
   silence). Removing the document + a reload hands the scope back to its
   file (the rollback path). The `__backend` collection stays
   admin-only (`__` is reserved on the data plane): "the database owns its
   configuration" means the admin stores it there — it never lets an app
   owner widen its own policy.
+- **A per-database service key is bounded to its database (#229).** The
+  request's target database decides which key sets are consulted (the
+  global set always, plus the target database's own set), a key present in
+  two scopes refuses the load (one secret, two scope bindings), and a
+  per-db document's scopes must be db-pinned to that database (a bare
+  scope would silently mean the default database) and **non-empty** (a key
+  with no scope is not a scoped service key at all, so it would not be
+  bound to its database). A per-db key mints a **db-scoped uid**
+  (`svc:loopback@app1`), so it is never an admin credential and never
+  reaches a global-scope admin route — the "ownership ≠ self-configuration"
+  invariant, enforced by the uid, not by a convention.
 - **Classify before execute.** The whole script is parsed up front and
   every statement is gated by slot — List for reads (point reads
   Get-filtered per row afterwards), Create/Update/Delete for mutations —

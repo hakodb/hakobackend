@@ -95,6 +95,22 @@ the default database, a dotted scope (`app1.users:read`) the named one
 unambiguous). A scope naming a database that is not configured can never
 match — the boot log names it (#222).
 
+**Per-database service keys** (#229 slice 2): a named database may own its
+own `__backend/service` doc (the key set + the scopes). The request's
+**target database** decides which sets are consulted — the global set
+always, plus the target database's own set; a key in another database's
+set is not even checked. A per-db doc's scopes must be **db-pinned** to
+that database (`app1.users:read`): a bare scope would silently mean the
+default database, and another database's scope would bind the wrong
+namespace — both are refused (at write time and at load). The scopes must
+also be **non-empty**: a key with no scope is not a scoped service key
+(the policy treats it as an ordinary identity), so it would not be bound
+to its database. A per-db key mints a **db-scoped uid**
+(`svc:loopback@app1`), so it is never an admin credential (`admin_uids`
+stays file-only) and it never reaches a global-scope admin route; the
+global scope keeps the plain `svc:loopback` uid (unchanged). A key
+present in two scopes refuses the load (one secret, two scope bindings).
+
 ## 6. DPoP (RFC 9449, `local` tokens)
 
 A stolen token is unusable without the private key. Mode via env `UB_LOCAL_DPOP`

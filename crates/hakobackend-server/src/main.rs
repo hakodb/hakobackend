@@ -216,6 +216,21 @@ impl CookieConf {
 /// scope slots copied from config. Empty hashes = feature off.
 #[derive(Clone, Default)]
 struct ServiceAuth {
+    /// The global key set: the config file's `[service]` keys, or the
+    /// default database's `__backend/service` doc (the doc wins over the
+    /// file, #68/#229).
+    hashes: Vec<[u8; 32]>,
+    /// The scopes the global key set carries.
+    scopes: Vec<String>,
+    /// The per-database key sets (#229 slice 2), keyed by database name.
+    /// A request consults the global set + the TARGET database's own set
+    /// (the target db decides which sets are consulted).
+    per_db: std::collections::HashMap<String, ServiceSet>,
+}
+
+/// One service-key set: the key hashes + the scope slots they carry.
+#[derive(Clone, Debug, Default)]
+struct ServiceSet {
     hashes: Vec<[u8; 32]>,
     scopes: Vec<String>,
 }
@@ -348,10 +363,29 @@ async fn shutdown_signal() {
 
 impl ServiceAuth {
     fn build(keys: &[String], allow: &[String]) -> Arc<Self> {
+        Self::build_with_db(keys, allow, &[])
+    }
+
+    /// The global key set + the per-database sets (#229 slice 2).
+    fn build_with_db(
+        keys: &[String],
+        allow: &[String],
+        per_db: &[(String, ServiceSet)],
+    ) -> Arc<Self> {
         Arc::new(Self {
             hashes: keys.iter().map(|k| hash_key(k)).collect(),
             scopes: allow.to_vec(),
+            per_db: per_db
+                .iter()
+                .map(|(db, set)| (db.clone(), set.clone()))
+                .collect(),
         })
+    }
+
+    /// The feature is off when no set carries a key (fail-closed: no key
+    /// matches, every service caller stays anonymous).
+    fn is_off(&self) -> bool {
+        self.hashes.is_empty() && self.per_db.values().all(|s| s.hashes.is_empty())
     }
 }
 
@@ -393,6 +427,22 @@ fn loopback_peer(req: &Request) -> bool {
 fn svc_context(scopes: &[String]) -> AuthContext {
     AuthContext {
         uid: "svc:loopback".into(),
+        extra: [(hakobackend_core::SVC_SCOPE.into(), serde_json::json!(scopes))]
+            .into_iter()
+            .collect(),
+    }
+}
+
+/// A **per-database** service key's identity (#229 slice 2): the uid names
+/// the database, so the key can never pass the admin allowlist
+/// (`admin_uids` stays file-only) and it never reaches a global-scope
+/// admin route. The scope bound still applies (the scopes are db-pinned).
+///
+/// The global scope keeps the plain `svc:loopback` uid (unchanged): the
+/// deployment's own key set stays the admin-capable one.
+fn svc_db_context(db: &str, scopes: &[String]) -> AuthContext {
+    AuthContext {
+        uid: format!("svc:loopback@{db}"),
         extra: [(hakobackend_core::SVC_SCOPE.into(), serde_json::json!(scopes))]
             .into_iter()
             .collect(),
@@ -454,6 +504,30 @@ fn resolve_db_name(q: &HashMap<String, String>) -> Result<String, Response> {
         return Err(err(StatusCode::BAD_REQUEST, "invalid db name"));
     }
     Ok(db.to_string())
+}
+
+/// The database a request TARGETS (#229 slice 2): the `?db=` parameter, or
+/// — for an alias request — the database the matched alias PINS (the
+/// alias wins over the request's own `db=`, the same rule the dispatch
+/// applies).
+///
+/// The service-key lookup consults the target db's key set, so it must see
+/// the same database the handler will: an alias-pinned request must not
+/// consult the default db's set.
+fn request_target_db(s: &AppState, req: &Request) -> String {
+    let q = req.uri().query();
+    let path = req.uri().path();
+    if !path.starts_with("/api/alias/") {
+        return alias::request_db(q);
+    }
+    let sub = path.strip_prefix("/api/alias").unwrap_or(path);
+    let table = s.aliases.read().unwrap().clone();
+    let req_db = alias::request_db(q);
+    let Some((_, target_q)) = table.rewrite(sub, &req_db) else {
+        return req_db;
+    };
+    let merged = alias::merge_query(&target_q, q);
+    alias::request_db(Some(&merged))
 }
 
 /// Policy namespace: default stays bare (existing policy files keep
@@ -876,6 +950,157 @@ fn build_policy_sources(
     sources
 }
 
+/// The `aliases` + `service` sources of the configuration lattice (#229
+/// slice 2): the global scope's source (the doc, else the file) + every
+/// per-database scope's doc.
+#[derive(Debug)]
+struct ConfigSections {
+    /// The merged alias table (every scope, compiled together).
+    aliases: Vec<alias::Alias>,
+    /// The global service key set + its scopes.
+    service_keys: Vec<String>,
+    service_allow: Vec<String>,
+    /// The per-database service key sets.
+    per_db_service: Vec<(String, ServiceSet)>,
+}
+
+/// Build the `aliases` + `service` sources of the lattice (#229 slice 2).
+///
+/// - **Global scope**: the default db's `__backend/<section>` doc when it
+///   carries something, else the config file's value (#68: the doc wins
+///   over the file; the file stays the bootstrap / rollback source).
+/// - **Per-db scope**: the database's own `__backend/<section>` doc (there
+///   is no file counterpart).
+///
+/// The alias scopes are compiled as **one** table (the duplicate guard sees
+/// every scope, not just one) and the per-db scopes are matched **before**
+/// the global one — the more specific scope wins. The service key sets are
+/// merged: a key in two scopes is a collision and refuses the load (one
+/// secret, two scope bindings).
+fn build_config_sections(
+    global: &dbconf::DbConfig,
+    file_aliases: &[alias::Alias],
+    file_service_keys: &[String],
+    file_service_allow: &[String],
+    per_db: &[(String, dbconf::PerDbSections)],
+) -> Result<ConfigSections, String> {
+    // --- aliases: one table, every scope ---
+    let global_decls: Vec<crate::config::AliasDecl> = if !global.aliases.is_empty() {
+        global.aliases.clone()
+    } else {
+        alias::decls_of(file_aliases)
+    };
+    let mut decls: Vec<crate::config::AliasDecl> = Vec::new();
+    for (db, sections) in per_db {
+        let Some(aliases) = &sections.aliases else { continue };
+        dbconf::validate_per_db_aliases(aliases, db)?;
+        for d in aliases {
+            let mut d = d.clone();
+            // The per-db scope's alias belongs to THAT database: the
+            // declaration may name it, but never another one (checked
+            // above). Absent = the owning database.
+            d.db = Some(db.clone());
+            decls.push(d);
+        }
+    }
+    // The global scope last: the more specific scope wins the match.
+    decls.extend(global_decls);
+    let aliases = dbconf::compile_aliases(&decls)?;
+
+    // --- service: the global key set + the per-db key sets ---
+    let mut service_keys = file_service_keys.to_vec();
+    let mut service_allow = file_service_allow.to_vec();
+    if !global.service_keys.is_empty() {
+        service_keys = global.service_keys.clone();
+    }
+    if !global.service_allow.is_empty() {
+        service_allow = global.service_allow.clone();
+    }
+    // The key -> scope map: a key in two scopes is a collision (the same
+    // secret with two scope bindings is never resolvable).
+    let mut owner: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for k in &service_keys {
+        owner.insert(k.trim().to_string(), "the global scope".to_string());
+    }
+    let mut per_db_service: Vec<(String, ServiceSet)> = Vec::new();
+    for (db, sections) in per_db {
+        let Some(svc) = &sections.service else { continue };
+        dbconf::validate_per_db_service(svc, db)?;
+        let keys = svc.keys.clone().unwrap_or_default();
+        let allow = svc.allow.clone().unwrap_or_default();
+        let label = format!("the `{db}` scope");
+        for k in &keys {
+            let k = k.trim().to_string();
+            if let Some(prev) = owner.get(&k) {
+                if prev != &label {
+                    return Err(format!(
+                        "service key collision: the key is in {prev} and in {label} (one secret, two scope bindings)"
+                    ));
+                }
+                continue;
+            }
+            owner.insert(k, label.clone());
+        }
+        per_db_service.push((
+            db.clone(),
+            ServiceSet {
+                hashes: keys.iter().map(|k| hash_key(k)).collect(),
+                scopes: allow,
+            },
+        ));
+    }
+    Ok(ConfigSections {
+        aliases,
+        service_keys,
+        service_allow,
+        per_db_service,
+    })
+}
+
+/// Name the `aliases` + `service` sources in charge (the lattice of #229):
+/// a source the database overrides is named **loudly**, never dropped in
+/// silence (#219's lesson). The file stays the bootstrap / rollback source
+/// (delete the doc + reload → the file takes over again).
+fn log_config_sources(global: &dbconf::DbConfig, per_db: &[(String, dbconf::PerDbSections)]) {
+    if !global.aliases.is_empty() {
+        println!("[ub] aliases source: __backend/aliases (global aliases DB-owned)");
+        eprintln!("[ub] WARN: the config file's [[aliases]] is ignored — the default database owns the global aliases through __backend/aliases (the file stays the bootstrap / rollback source)");
+    }
+    if !global.service_keys.is_empty() {
+        println!("[ub] service source: __backend/service (global service keys DB-owned)");
+        eprintln!("[ub] WARN: the config file's [service] keys are ignored — the default database owns the global service keys through __backend/service (the file stays the bootstrap / rollback source)");
+    }
+    if !global.service_allow.is_empty() {
+        eprintln!("[ub] WARN: the config file's [service] scopes are ignored — the default database owns the global service scopes through __backend/service (the file stays the bootstrap / rollback source)");
+    }
+    for (db, sections) in per_db {
+        if sections.aliases.is_some() {
+            println!("[ub] aliases source: __backend/aliases@{db} (per-db aliases DB-owned)");
+        }
+        if sections.service.is_some() {
+            println!("[ub] service source: __backend/service@{db} (per-db service keys DB-owned)");
+        }
+    }
+}
+
+/// The service-key context for a token, if it matches a consulted set
+/// (#229 slice 2): the **global** set + the **target database's** own set.
+/// A key in another database's set is not consulted at all — the target
+/// database decides which sets are consulted.
+///
+/// The global set mints the plain `svc:loopback` uid (unchanged); a
+/// per-database set mints the db-scoped uid (never an admin credential).
+fn svc_context_for(svc: &ServiceAuth, token: &str, db: &str) -> Option<AuthContext> {
+    if svc_key_match(&svc.hashes, token) {
+        return Some(svc_context(&svc.scopes));
+    }
+    let set = svc.per_db.get(db)?;
+    if svc_key_match(&set.hashes, token) {
+        return Some(svc_db_context(db, &set.scopes));
+    }
+    None
+}
+
 /// The per-db policy files from the resolved config (#172): one entry
 /// per `[databases]` entry carrying a `policy_file`.
 fn per_db_policy_files(cfg: &crate::config::UbConfig) -> Vec<(String, String)> {
@@ -1292,16 +1517,30 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     // file per section where present and valid; file stays bootstrap.
     let dbc = dbconf::load(&*db).await;
     let mut cfg = cfg;
-    if !dbc.aliases.is_empty() {
-        cfg.aliases = dbconf::compile_aliases(&dbc.aliases)
-            .unwrap_or_else(|e| panic!("[ub] __backend/aliases: {e}"));
+    // A malformed GLOBAL section: named loudly, the file's value stays in
+    // charge (the file is the bootstrap source). A malformed PER-DB
+    // section refuses the boot below — skipping it would silently drop
+    // that database's own configuration.
+    for m in &dbc.malformed {
+        eprintln!("[ub] WARN: {m}; using the file's value");
     }
-    if !dbc.service_keys.is_empty() {
-        cfg.service_keys = dbc.service_keys.clone();
-        if !dbc.service_allow.is_empty() {
-            cfg.service_allow = dbc.service_allow.clone();
-        }
-    }
+    // The per-database scopes (#229 slice 2): every named database may
+    // own its own `aliases` + `service` docs.
+    let per_db_sections = dbconf::load_per_db_sections(&dbs_map)
+        .await
+        .unwrap_or_else(|e| panic!("[ub] FATAL: {e}; refusing to boot fail-open"));
+    let sections = build_config_sections(
+        &dbc,
+        &cfg.aliases,
+        &cfg.service_keys,
+        &cfg.service_allow,
+        &per_db_sections,
+    )
+    .unwrap_or_else(|e| panic!("[ub] FATAL: {e}; refusing to boot fail-open"));
+    cfg.aliases = sections.aliases;
+    cfg.service_keys = sections.service_keys;
+    cfg.service_allow = sections.service_allow;
+    log_config_sources(&dbc, &per_db_sections);
 
     // The global policy source (#223): the default db's `__backend/policy`
     // doc when it is present and valid, else the global policy file.
@@ -1360,9 +1599,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let auth_handle = Arc::new(tokio::sync::RwLock::new(Arc::new(chain)));
     let local_handle: Arc<tokio::sync::RwLock<Option<Arc<LocalAuth>>>> =
         Arc::new(tokio::sync::RwLock::new(local));
-    let service_handle = Arc::new(tokio::sync::RwLock::new(ServiceAuth::build(
+    let service_handle = Arc::new(tokio::sync::RwLock::new(ServiceAuth::build_with_db(
         &cfg.service_keys,
         &cfg.service_allow,
+        &sections.per_db_service,
     )));
     // Snapshot seeds from the same handles the state moves below.
     let embed_client = embed::build_embed(cfg.embed.as_ref())
@@ -2186,12 +2426,18 @@ async fn auth_mw(State(s): State<AppState>, mut req: Request, next: Next) -> Res
     // Anything else falls through to the normal paths, unchanged.
     if let Some(t) = &token {
         let svc = s.hot().await.service.clone();
-        if !svc.hashes.is_empty() && loopback_peer(&req) && svc_key_match(&svc.hashes, t) {
-            req.extensions_mut().insert(Some(svc_context(&svc.scopes)));
-            if WSAMP.try_get().unwrap_or(false) {
-                wstats::add(&wstats::F[1], ws_t0.elapsed().as_nanos() as u64);
+        if !svc.is_off() && loopback_peer(&req) {
+            // The target database decides which sets are consulted (#229
+            // slice 2): the global set always, plus that database's own
+            // set. A key in another database's set is not even checked.
+            let db = request_target_db(&s, &req);
+            if let Some(ctx) = svc_context_for(&svc, t, &db) {
+                req.extensions_mut().insert(Some(ctx));
+                if WSAMP.try_get().unwrap_or(false) {
+                    wstats::add(&wstats::F[1], ws_t0.elapsed().as_nanos() as u64);
+                }
+                return next.run(req).await;
             }
-            return next.run(req).await;
         }
     }
     // ponytail: anonymous fast path — no credentials means no resolution,
@@ -3114,22 +3360,17 @@ async fn admin_config(
 /// other hot-reload surface).
 const BACKEND_SECTIONS: [&str; 3] = ["policy", "aliases", "service"];
 
-/// The database a `__backend` section request targets (#223): absent =
-/// the default database (the global scope — today's behaviour); `?db=<name>`
-/// = that database's own scope. Only the `policy` section has a per-db
-/// scope for now (slice 2 of #229 adds the others).
+/// The database a `__backend` section request targets (#223/#229): absent
+/// = the default database (the global scope — today's behaviour);
+/// `?db=<name>` = that database's own scope.
+///
+/// Every section has a per-database scope since #229 slice 2: the
+/// `policy` doc (#223), the `aliases` doc and the `service` doc.
 async fn backend_section_db(
     s: &AppState,
-    section: &str,
     q: &HashMap<String, String>,
 ) -> Result<(String, Arc<dyn Database>), Response> {
     let dbname = resolve_db_name(q)?;
-    if dbname != "default" && section != "policy" {
-        return Err(err(
-            StatusCode::BAD_REQUEST,
-            "only the `policy` section has a per-database scope (aliases and service stay global)",
-        ));
-    }
     let db = s.hot().await.db_for(&dbname)?;
     Ok((dbname, db))
 }
@@ -3148,6 +3389,87 @@ fn validate_per_db_policy(toml: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validate a `__backend` section document at write time (the same gate
+/// the load applies, so a bad document is refused where it is written —
+/// not discovered at reload, where it 400s and keeps the old world).
+///
+/// `dbname` + `per_db` carry the scope: the per-database scope has its
+/// own rules (#219 for the policy, #229 for the aliases + the service).
+fn validate_backend_section(
+    section: &str,
+    data: &std::collections::HashMap<String, serde_json::Value>,
+    dbname: &str,
+    per_db: bool,
+) -> Result<(), String> {
+    match section {
+        "policy" => {
+            let Some(t) = data.get("toml").and_then(serde_json::Value::as_str) else {
+                return Err("policy doc needs a non-empty `toml` string".into());
+            };
+            if t.trim().is_empty() {
+                return Err("policy doc needs a non-empty `toml` string".into());
+            }
+            PolicyFile::load_str(t)?;
+            // A per-db policy doc may not carry a global-only section
+            // (#219's rule): it would be dropped in silence at load.
+            if per_db {
+                validate_per_db_policy(t)?;
+            }
+            Ok(())
+        }
+        "aliases" => {
+            let Some(v) = data.get("decl") else {
+                return Err("aliases doc needs a `decl` array".into());
+            };
+            let a: Vec<crate::config::AliasDecl> =
+                serde_json::from_value(v.clone()).map_err(|e| format!("malformed `decl`: {e}"))?;
+            // A per-db aliases doc may not pin another database (#229).
+            if per_db {
+                dbconf::validate_per_db_aliases(&a, dbname)?;
+            }
+            dbconf::compile_aliases(&a).map(|_| ())
+        }
+        "service" => {
+            let Some(v) = data.get("keys") else {
+                return Err("service doc needs a `keys` array".into());
+            };
+            let keys: Vec<String> =
+                serde_json::from_value(v.clone()).map_err(|e| format!("malformed `keys`: {e}"))?;
+            if keys.is_empty() {
+                return Err("`keys` cannot be empty (omit the doc to keep file keys)".into());
+            }
+            for k in &keys {
+                if !crate::config::valid_svc_key(k) {
+                    return Err("key rejected (need hex, >= 32 chars)".into());
+                }
+            }
+            let allow: Vec<String> = match data.get("allow") {
+                None => Vec::new(),
+                Some(v) => {
+                    serde_json::from_value(v.clone()).map_err(|e| format!("malformed `allow`: {e}"))?
+                }
+            };
+            for s in &allow {
+                if !crate::config::parse_svc_scope(s) {
+                    return Err(format!("scope `{s}` malformed (want `collection:read|write`)"));
+                }
+            }
+            // A per-db service doc's scopes must be db-pinned to that
+            // database (#229): a bare scope would silently mean the
+            // default database.
+            if per_db {
+                let s = dbconf::ServiceSection {
+                    keys: Some(keys),
+                    allow: Some(allow),
+                };
+                dbconf::validate_per_db_service(&s, dbname)?;
+            }
+            Ok(())
+        }
+        other => Err(format!("unknown section `{other}`")),
+    }
+}
+
 async fn admin_backend_get(
     State(s): State<AppState>,
     Extension(auth): Extension<Option<AuthContext>>,
@@ -3164,7 +3486,7 @@ async fn admin_backend_get(
         audit::backend_cfg(&admin, &ip, "read", &section, false, "forbidden");
         return forbidden();
     }
-    let (dbname, db) = match backend_section_db(&s, &section, &q).await {
+    let (dbname, db) = match backend_section_db(&s, &q).await {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -3197,7 +3519,7 @@ async fn admin_backend_put(
         audit::backend_cfg(&admin, &ip, "write", &section, false, "forbidden");
         return forbidden();
     }
-    let (dbname, db) = match backend_section_db(&s, &section, &q).await {
+    let (dbname, db) = match backend_section_db(&s, &q).await {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -3211,35 +3533,7 @@ async fn admin_backend_put(
         .collect();
     data.remove("id");
     let per_db = dbname != "default";
-    let outcome: Result<(), String> = match section.as_str() {
-        "policy" => match data.get("toml").and_then(serde_json::Value::as_str) {
-            Some(t) if !t.trim().is_empty() => {
-                PolicyFile::load_str(t).map(|f| { let _ = &f; () }).map_err(|e| e).and_then(|()| {
-                    // A per-db policy doc may not carry a global-only section
-                    // (#219's rule): it would be dropped in silence at load.
-                    if per_db {
-                        validate_per_db_policy(t)
-                    } else {
-                        Ok(())
-                    }
-                })
-            }
-            _ => Err("policy doc needs a non-empty `toml` string".into()),
-        },
-        "aliases" => match data.get("decl") {
-            Some(v) => serde_json::from_value::<Vec<crate::config::AliasDecl>>(v.clone())
-                .map_err(|e| format!("malformed `decl`: {e}"))
-                .and_then(|a| dbconf::compile_aliases(&a).map(|_| ())),
-            None => Err("aliases doc needs a `decl` array".into()),
-        },
-        "service" => match data.get("keys") {
-            Some(v) => serde_json::from_value::<Vec<String>>(v.clone())
-                .map_err(|e| format!("malformed `keys`: {e}"))
-                .and_then(|k| if k.is_empty() { Err("`keys` cannot be empty (omit the doc to keep file keys)".into()) } else { Ok(()) }),
-            None => Err("service doc needs a `keys` array".into()),
-        },
-        _ => unreachable!(),
-    };
+    let outcome = validate_backend_section(&section, &data, &dbname, per_db);
     if let Err(e) = outcome {
         audit::backend_cfg(&admin, &ip, &format!("write:{dbname}"), &section, false, "rejected");
         return err(StatusCode::BAD_REQUEST, e);
@@ -3273,7 +3567,7 @@ async fn admin_backend_delete(
         audit::backend_cfg(&admin, &ip, "delete", &section, false, "forbidden");
         return forbidden();
     }
-    let (dbname, db) = match backend_section_db(&s, &section, &q).await {
+    let (dbname, db) = match backend_section_db(&s, &q).await {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -3329,6 +3623,13 @@ async fn reload(State(s): State<AppState>, Extension(auth): Extension<Option<Aut
     // over the file; malformed = reload fails 400 before anything swaps.
     let dbc = dbconf::load(&*db).await;
     let mut cfg = cfg;
+    // A malformed GLOBAL section refuses the reload (the old world is
+    // retained): the file's value would otherwise take over in silence.
+    if !dbc.malformed.is_empty() {
+        let msg = dbc.malformed.join("; ");
+        audit::reload(&admin, &ip, false, &msg);
+        return err(StatusCode::BAD_REQUEST, format!("[ub] {msg}"));
+    }
     let db_policy = match &dbc.policy_toml {
         Some(t) => match PolicyFile::load_str(t) {
             Ok(f) => Some(f),
@@ -3365,21 +3666,36 @@ async fn reload(State(s): State<AppState>, Extension(auth): Extension<Option<Aut
             return err(StatusCode::BAD_REQUEST, format!("[ub] {e}"));
         }
     };
-    if !dbc.aliases.is_empty() {
-        match dbconf::compile_aliases(&dbc.aliases) {
-            Ok(a) => cfg.aliases = a,
-            Err(e) => {
-                audit::reload(&admin, &ip, false, &format!("__backend/aliases: {e}"));
-                return err(StatusCode::BAD_REQUEST, format!("[ub] __backend/aliases: {e}"));
-            }
+    // The per-db scopes (#229 slice 2): the aliases + the service keys
+    // every named database owns. A malformed one fails the reload with
+    // 400 — skipping it would silently drop that database's own scope.
+    let per_db_sections = match dbconf::load_per_db_sections(&dbs_map).await {
+        Ok(v) => v,
+        Err(e) => {
+            audit::reload(&admin, &ip, false, &e);
+            return err(StatusCode::BAD_REQUEST, format!("[ub] {e}"));
         }
-    }
-    if !dbc.service_keys.is_empty() {
-        cfg.service_keys = dbc.service_keys.clone();
-        if !dbc.service_allow.is_empty() {
-            cfg.service_allow = dbc.service_allow.clone();
+    };
+    // The merged alias table + the service key sets (the lattice of #229):
+    // a collision or a malformed source fails the reload with 400 before
+    // anything swaps — the old world is fully retained.
+    let sections = match build_config_sections(
+        &dbc,
+        &cfg.aliases,
+        &cfg.service_keys,
+        &cfg.service_allow,
+        &per_db_sections,
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            audit::reload(&admin, &ip, false, &e);
+            return err(StatusCode::BAD_REQUEST, format!("[ub] {e}"));
         }
-    }
+    };
+    cfg.aliases = sections.aliases;
+    cfg.service_keys = sections.service_keys;
+    cfg.service_allow = sections.service_allow;
+    log_config_sources(&dbc, &per_db_sections);
     // The identity comes from the global source (the default db's doc or
     // the global policy file) — a per-db source may not carry one.
     let identity = merged_policy.identity.clone();
@@ -3441,6 +3757,14 @@ async fn reload(State(s): State<AppState>, Extension(auth): Extension<Option<Aut
     if !dbc.service_keys.is_empty() {
         from_db.push("service".to_string());
     }
+    for (db, sections) in &per_db_sections {
+        if sections.aliases.is_some() {
+            from_db.push(format!("aliases@{db}"));
+        }
+        if sections.service.is_some() {
+            from_db.push(format!("service@{db}"));
+        }
+    }
     if !from_db.is_empty() {
         eprintln!("[ub] reload: __backend sections applied: {}", from_db.join(", "));
     }
@@ -3487,8 +3811,20 @@ async fn reload(State(s): State<AppState>, Extension(auth): Extension<Option<Aut
     // Rate-limit numbers + auto-provision hot-reload too (no restart).
     s.limits.global.set_quota(Quota::per_minute(cfg.limit_global.0, cfg.limit_global.1));
     s.limits.auth.set_quota(Quota::per_minute(cfg.limit_auth.0, cfg.limit_auth.1));
-    // Service keys rotate the same way (add new, reload, drop old).
-    *s.service.write().await = ServiceAuth::build(&cfg.service_keys, &cfg.service_allow);
+    // Service keys rotate the same way (add new, reload, drop old). The
+    // per-database sets ride along (#229 slice 2).
+    *s.service.write().await = ServiceAuth::build_with_db(
+        &cfg.service_keys,
+        &cfg.service_allow,
+        &sections.per_db_service,
+    );
+    // The hot snapshot was refetched DURING this reload (the coalescer
+    // drain above), so the published copy still carries the PRE-swap
+    // service auth: a rotated key would keep working for up to SNAP_TTL
+    // (1s) and a freshly adopted per-db key would not work yet. Expire
+    // the snapshot once more so the next request refetches the swapped
+    // state (#229 slice 2 — found by the live probe).
+    s.hot_cache.invalidate().await;
     // Alias table swaps atomically (Arc): in-flight requests keep the old
     // table, new ones get the new — same discipline as the hot snapshot.
     *s.aliases.write().unwrap() = Arc::new(alias::AliasTable::new(cfg.aliases.clone()));
@@ -13632,4 +13968,361 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The configuration lattice (#229 slice 2): the global scope's doc
+    /// wins over the file, the per-db scopes merge into the same table
+    /// (the more specific scope first), and a collision refuses the load.
+    #[test]
+    fn config_lattice_merges_scopes() {
+        let gkey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let pkey = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let decl = |pattern: &str, db: Option<&str>| crate::config::AliasDecl {
+            pattern: pattern.into(),
+            target_path: "/api/collections/x".into(),
+            target_query: String::new(),
+            db: db.map(|s| s.to_string()),
+        };
+        let file_aliases = vec![alias::compile("/api/alias/file/:id", "/api/collections/x", "", None).unwrap()];
+        let file_keys = vec![gkey.to_string()];
+        let empty = dbconf::DbConfig::default();
+
+        // 1. No doc: the file's values stay in charge.
+        let out = build_config_sections(&empty, &file_aliases, &file_keys, &[], &[]).unwrap();
+        assert_eq!(out.aliases.len(), 1);
+        assert_eq!(out.aliases[0].pattern, "/api/alias/file/:id");
+        assert_eq!(out.service_keys, file_keys);
+        assert!(out.per_db_service.is_empty());
+
+        // 2. The doc wins over the file (the global scope).
+        let global = dbconf::DbConfig {
+            aliases: vec![decl("/api/alias/doc/:id", None)],
+            service_keys: vec![gkey.to_string()],
+            ..Default::default()
+        };
+        let out = build_config_sections(&global, &file_aliases, &file_keys, &[], &[]).unwrap();
+        assert_eq!(out.aliases.len(), 1);
+        assert_eq!(out.aliases[0].pattern, "/api/alias/doc/:id");
+
+        // 3. The per-db scope merges: its alias is pinned to its own db
+        //    and comes FIRST (the more specific scope wins the match).
+        let per_db = vec![(
+            "app1".to_string(),
+            dbconf::PerDbSections {
+                aliases: Some(vec![decl("/api/alias/x/:id", None)]),
+                service: Some(dbconf::ServiceSection {
+                    keys: Some(vec![pkey.to_string()]),
+                    allow: Some(vec!["app1.users:read".into()]),
+                }),
+            },
+        )];
+        let out = build_config_sections(&global, &file_aliases, &file_keys, &[], &per_db).unwrap();
+        assert_eq!(out.aliases.len(), 2);
+        assert_eq!(out.aliases[0].db.as_deref(), Some("app1"));
+        assert_eq!(out.aliases[0].pattern, "/api/alias/x/:id");
+        assert_eq!(out.aliases[1].db.as_deref(), None, "the global scope stays db-less");
+        assert_eq!(out.per_db_service.len(), 1);
+        assert_eq!(out.per_db_service[0].0, "app1");
+        assert_eq!(out.per_db_service[0].1.scopes, vec!["app1.users:read".to_string()]);
+
+        // 4. A duplicate pattern in one scope refuses the load.
+        let dup = vec![(
+            "app1".to_string(),
+            dbconf::PerDbSections {
+                aliases: Some(vec![
+                    decl("/api/alias/d/:id", None),
+                    decl("/api/alias/d/:id", None),
+                ]),
+                ..Default::default()
+            },
+        )];
+        let err = build_config_sections(&empty, &file_aliases, &file_keys, &[], &dup).unwrap_err();
+        assert!(err.contains("duplicate"), "{err}");
+
+        // 5. A key in two scopes refuses the load (one secret, two scope
+        //    bindings — the scope it carries would be ambiguous).
+        let collide = vec![(
+            "app1".to_string(),
+            dbconf::PerDbSections {
+                service: Some(dbconf::ServiceSection {
+                    keys: Some(vec![gkey.to_string()]),
+                    allow: Some(vec!["app1.users:read".into()]),
+                }),
+                ..Default::default()
+            },
+        )];
+        let err =
+            build_config_sections(&global, &file_aliases, &file_keys, &[], &collide).unwrap_err();
+        assert!(err.contains("collision"), "{err}");
+
+        // 6. A per-db alias pinning another db refuses the load.
+        let wrong = vec![(
+            "app1".to_string(),
+            dbconf::PerDbSections {
+                aliases: Some(vec![decl("/api/alias/x/:id", Some("app2"))]),
+                ..Default::default()
+            },
+        )];
+        let err = build_config_sections(&empty, &file_aliases, &file_keys, &[], &wrong).unwrap_err();
+        assert!(err.contains("app2"), "{err}");
+    }
+
+    /// A per-database service key is bounded to its database (#229 slice
+    /// 2): it authenticates only for that database's requests, it mints a
+    /// db-scoped uid (never an admin credential), and its scope binds the
+    /// db-pinned namespace only.
+    #[test]
+    fn per_db_service_key_is_bounded_to_its_database() {
+        let gkey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let pkey = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let svc = ServiceAuth::build_with_db(
+            &[gkey.to_string()],
+            &["users:read".to_string()],
+            &[(
+                "app1".to_string(),
+                ServiceSet {
+                    hashes: vec![hash_key(pkey)],
+                    scopes: vec!["app1.users:read".to_string()],
+                },
+            )],
+        );
+        let admins = vec!["svc:loopback".to_string()];
+
+        // The global key: the plain svc uid (admin-capable, unchanged).
+        let c = svc_context_for(&svc, gkey, "app1").unwrap();
+        assert_eq!(c.uid, "svc:loopback");
+        assert!(is_admin(Some(&c), &admins));
+
+        // The per-db key on its own db: the db-scoped uid, never admin.
+        let c = svc_context_for(&svc, pkey, "app1").unwrap();
+        assert_eq!(c.uid, "svc:loopback@app1");
+        assert!(!is_admin(Some(&c), &admins));
+        // The operator may still name it explicitly (an explicit choice).
+        assert!(is_admin(Some(&c), &["svc:loopback@app1".to_string()]));
+
+        // The per-db key on another db: the set is not consulted at all.
+        assert!(svc_context_for(&svc, pkey, "app2").is_none());
+        assert!(svc_context_for(&svc, pkey, "default").is_none());
+
+        // The scope bound: only the pinned namespace passes.
+        let policy = PolicyFile::load_str("[defaults]\nread = \"deny\"\nwrite = \"deny\"\n").unwrap();
+        assert!(policy.allow(Some(&c), "app1.users", Method::List, None));
+        assert!(!policy.allow(Some(&c), "app2.users", Method::List, None));
+        assert!(!policy.allow(Some(&c), "users", Method::List, None));
+        assert!(!policy.allow(Some(&c), "app1.users", Method::Create, None));
+    }
+
+    /// A reload swaps the service key sets; the hot snapshot the next
+    /// request reads must carry the NEW sets (#229 slice 2).
+    ///
+    /// The reload refetches the hot snapshot mid-flight (the coalescer
+    /// drain), so the published copy still holds the PRE-swap service
+    /// auth: without a second expiry, a rotated key kept working for up
+    /// to SNAP_TTL (1s) and a freshly adopted per-db key did not work
+    /// yet (found by the live probe).
+    #[tokio::test]
+    async fn reload_publishes_the_swapped_service_key_sets() {
+        use axum::response::IntoResponse as _;
+        let dir = std::env::temp_dir().join(format!("hakobackend_svcreload_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let gkey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let pkey = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let pol = dir.join("policy.toml");
+        std::fs::write(&pol, "[defaults]\nread = \"deny\"\nwrite = \"deny\"\n").unwrap();
+        let default_path = dir.join("d.ub");
+        let app1_path = dir.join("a.ub");
+        let cfg = dir.join("hakobackend.toml");
+        std::fs::write(
+            &cfg,
+            format!(
+                "driver = \"hako\"\ndata = \"{}\"\nrules = \"{}\"\n\n[service]\nkeys = [\"{}\"]\nallow = [\"users:read\"]\n\n[databases]\napp1 = \"{}\"\n",
+                default_path.to_string_lossy(),
+                pol.to_string_lossy(),
+                gkey,
+                app1_path.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let default_db: Arc<dyn Database> =
+            Arc::new(HakoDb::open(default_path.to_string_lossy().as_ref()).unwrap());
+        let app1_db: Arc<dyn Database> =
+            Arc::new(HakoDb::open(app1_path.to_string_lossy().as_ref()).unwrap());
+        let policy_hot = Arc::new(PolicyHot::new(Some(pol.to_string_lossy().into_owned())));
+        let chain_root: Arc<AuthChain> =
+            Arc::new(open_chain(&AuthSpec::Off, None, None).expect("off chain builds"));
+        let dbs: HashMap<String, Arc<dyn Database>> = HashMap::from([
+            ("default".to_string(), default_db.clone()),
+            ("app1".to_string(), app1_db.clone()),
+        ]);
+        let mut st = finish_state(default_db.clone(), dbs, policy_hot, chain_root, dir.clone()).await;
+        let mut cli = (*st.cli).clone();
+        cli.config = Some(cfg.to_string_lossy().into_owned());
+        st.cli = Arc::new(cli);
+        st.admin_uids = Arc::new(vec!["local:root".into()]);
+        // The app1 database owns its own service key set.
+        app1_db
+            .set(
+                dbconf::COLL,
+                "service",
+                Doc {
+                    id: "service".into(),
+                    data: [
+                        ("keys".to_string(), serde_json::json!([pkey])),
+                        ("allow".to_string(), serde_json::json!(["app1.users:read"])),
+                    ]
+                    .into_iter()
+                    .collect(),
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        // Publish the pre-reload snapshot (the stale copy the reload's own
+        // fetch would leave behind).
+        let stale = st.hot().await.service.clone();
+        assert!(svc_context_for(&stale, pkey, "app1").is_none(), "the key is not live yet");
+        let admin = Some(AuthContext { uid: "local:root".into(), extra: Default::default() });
+        let res = reload(State(st.clone()), Extension(admin), axum::http::HeaderMap::new())
+            .await
+            .into_response();
+        assert_eq!(res.status(), StatusCode::OK);
+        // The next request's snapshot carries the NEW sets — no 1s wait.
+        let svc = st.hot().await.service.clone();
+        let c = svc_context_for(&svc, pkey, "app1").expect("the per-db key works right after the reload");
+        assert_eq!(c.uid, "svc:loopback@app1");
+        assert!(svc_context_for(&svc, pkey, "default").is_none(), "still bounded to app1");
+        assert!(svc_context_for(&svc, gkey, "default").is_some(), "the global key keeps working");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The `__backend` admin API owns a per-database scope for every
+    /// section (#229 slice 2): the write-time gate refuses what the load
+    /// would refuse (an alias pinning another db, a scope that is not
+    /// db-pinned).
+    #[tokio::test]
+    async fn backend_cfg_per_db_sections_gate() {
+        let dir = std::env::temp_dir().join(format!("hakobackend_cfgdb_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pol = dir.join("policy.toml");
+        std::fs::write(&pol, "[defaults]\nread = \"public\"\nwrite = \"public\"\n").unwrap();
+        let default_db: Arc<dyn Database> =
+            Arc::new(HakoDb::open(dir.join("d.ub").to_string_lossy().as_ref()).unwrap());
+        let app1_db: Arc<dyn Database> =
+            Arc::new(HakoDb::open(dir.join("a.ub").to_string_lossy().as_ref()).unwrap());
+        let policy_hot = Arc::new(PolicyHot::new(Some(pol.to_string_lossy().into_owned())));
+        let chain_root: Arc<AuthChain> =
+            Arc::new(open_chain(&AuthSpec::Off, None, None).expect("off chain builds"));
+        let dbs: HashMap<String, Arc<dyn Database>> = HashMap::from([
+            ("default".to_string(), default_db.clone()),
+            ("app1".to_string(), app1_db.clone()),
+        ]);
+        let mut st = finish_state(default_db.clone(), dbs, policy_hot, chain_root, dir.clone()).await;
+        st.admin_uids = Arc::new(vec!["local:root".into()]);
+        let admin = || Some(AuthContext { uid: "local:root".into(), extra: Default::default() });
+        let hdr = HeaderMap::new();
+        let q = |db: Option<&str>| {
+            let mut m = HashMap::new();
+            if let Some(d) = db {
+                m.insert("db".into(), d.into());
+            }
+            m
+        };
+        let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        // The per-db scope is writable now (every section has one).
+        let res = admin_backend_put(
+            State(st.clone()),
+            Extension(admin()),
+            hdr.clone(),
+            axum::extract::Path("aliases".into()),
+            Query(q(Some("app1"))),
+            Json(serde_json::json!({ "decl": [ { "pattern": "/api/alias/a/:id", "target_path": "/api/collections/a", "target_query": "" } ] })),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        // The doc landed in the app1 db, NOT in the default one.
+        assert!(app1_db.get(dbconf::COLL, "aliases").await.unwrap().is_some());
+        assert!(default_db.get(dbconf::COLL, "aliases").await.unwrap().is_none());
+
+        // An alias pinning another db is refused (the load would refuse it).
+        let res = admin_backend_put(
+            State(st.clone()),
+            Extension(admin()),
+            hdr.clone(),
+            axum::extract::Path("aliases".into()),
+            Query(q(Some("app1"))),
+            Json(serde_json::json!({ "decl": [ { "pattern": "/api/alias/a/:id", "target_path": "/api/collections/a", "target_query": "", "db": "app2" } ] })),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        // A service doc with a bare scope is refused in a per-db scope
+        // (it would silently mean the default db).
+        let res = admin_backend_put(
+            State(st.clone()),
+            Extension(admin()),
+            hdr.clone(),
+            axum::extract::Path("service".into()),
+            Query(q(Some("app1"))),
+            Json(serde_json::json!({ "keys": [key], "allow": ["users:read"] })),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        // ... and with a db-pinned scope it is accepted.
+        let res = admin_backend_put(
+            State(st.clone()),
+            Extension(admin()),
+            hdr.clone(),
+            axum::extract::Path("service".into()),
+            Query(q(Some("app1"))),
+            Json(serde_json::json!({ "keys": [key], "allow": ["app1.users:read"] })),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        // The GLOBAL scope may still carry a bare scope (unchanged).
+        let res = admin_backend_put(
+            State(st.clone()),
+            Extension(admin()),
+            hdr.clone(),
+            axum::extract::Path("service".into()),
+            Query(q(None)),
+            Json(serde_json::json!({ "keys": [key], "allow": ["users:read"] })),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // An unknown database = 404 (the scope does not exist).
+        let res = admin_backend_put(
+            State(st.clone()),
+            Extension(admin()),
+            hdr.clone(),
+            axum::extract::Path("aliases".into()),
+            Query(q(Some("nope"))),
+            Json(serde_json::json!({ "decl": [] })),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+        // Read + remove the per-db section (the rollback path).
+        let res = admin_backend_get(
+            State(st.clone()),
+            Extension(admin()),
+            hdr.clone(),
+            axum::extract::Path("aliases".into()),
+            Query(q(Some("app1"))),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let res = admin_backend_delete(
+            State(st.clone()),
+            Extension(admin()),
+            hdr.clone(),
+            axum::extract::Path("aliases".into()),
+            Query(q(Some("app1"))),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(app1_db.get(dbconf::COLL, "aliases").await.unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
