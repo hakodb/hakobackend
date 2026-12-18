@@ -1442,16 +1442,16 @@ limit_auth_burst = 5
 /// defaults to the honest answer instead of being claimed as applied.
 /// `rules` is absent on purpose: the policy file is watched by mtime and
 /// applies without a reload, so it is reported under `watched` instead.
+///
+/// The engine-identity keys (`driver`, `data`, `databases`, the sync
+/// settings, the TTL interval, the cluster tailer, the engine + cluster
+/// knobs) are **absent on purpose** (#235): the reload does not reopen the
+/// engine, so it cannot apply them. Reopening the engine means a second
+/// writer on the same data dir — and the outgoing instance's late `Drop`
+/// rewrites the WAL from its stale state, losing every write that came
+/// after the reload. An engine-level change needs a restart, and the
+/// reload says so.
 pub const RELOADABLE: &[&str] = &[
-    "driver",
-    "data",
-    "databases",
-    "sync_serve",
-    "sync_peer",
-    "ttl_sweep_secs",
-    "cluster_tailer",
-    "engine",
-    "cluster",
     "embed",
     "auth",
     "audit_level",
@@ -1756,11 +1756,12 @@ mod tests {
         assert_eq!(eng.lazy_collections.as_deref(), Some(["arch-*".to_string()].as_slice()));
         assert_eq!(eng.value_blob_threshold_bytes, Some(1_048_576));
         assert_eq!(eng.group_commit_interval_ms, Some(7));
-        // Snapshot carries the table under `engine` and reload treats it
-        // as applied (drivers reopen on reload).
+        // Snapshot carries the table under `engine`; the reload does NOT
+        // apply it (#235 — the drivers are not reopened on reload), so it
+        // is reported as requiring a restart.
         let snap = config_snapshot(&cfg);
         assert_eq!(snap["engine"]["durability_mode"], serde_json::json!("always"));
-        assert!(RELOADABLE.contains(&"engine"));
+        assert!(!RELOADABLE.contains(&"engine"));
         let _ = std::fs::remove_file(&f);
     }
 
@@ -1782,7 +1783,9 @@ mod tests {
         assert_eq!(knobs.sock_dir.as_deref(), Some("/tmp/cluster.socks"));
         let snap = config_snapshot(&cfg);
         assert_eq!(snap["cluster"]["durability_mode"], serde_json::json!("always"));
-        assert!(RELOADABLE.contains(&"cluster"));
+        // The engine knobs are NOT reloadable (#235): the reload does not
+        // reopen the engine, so a change needs a restart.
+        assert!(!RELOADABLE.contains(&"cluster"));
         let _ = std::fs::remove_file(&f);
     }
 
@@ -2342,20 +2345,21 @@ mod tests {
         old.driver = "hako".into();
         old.admin_uids = vec!["local:a".into()];
         let mut new = old.clone();
-        new.driver = "hakocluster".into(); // reloadable
+        new.driver = "hakocluster".into(); // restart-only (#235: no reopen)
         new.admin_uids = vec!["local:b".into()]; // restart-only
         new.rules = Some("./policy.toml".into()); // watched, not reloadable
+        new.read_only = !old.read_only; // reloadable
         let (applied, restart) =
             reload_diff(&config_snapshot(&old), &config_snapshot(&new));
-        assert_eq!(applied, vec!["driver"]);
-        assert_eq!(restart, vec!["admin_uids", "rules"]);
+        assert_eq!(applied, vec!["read_only"]);
+        assert_eq!(restart, vec!["admin_uids", "driver", "rules"]);
 
         // A restart-only change stays reported until a real restart: the
         // remembered snapshot keeps the old value for those keys.
         let remembered = applied_snapshot(&config_snapshot(&old), &config_snapshot(&new));
         let (applied, restart) = reload_diff(&remembered, &config_snapshot(&new));
         assert!(applied.is_empty());
-        assert_eq!(restart, vec!["admin_uids", "rules"]);
+        assert_eq!(restart, vec!["admin_uids", "driver", "rules"]);
 
         // Nothing changed -> both buckets empty.
         let (applied, restart) =

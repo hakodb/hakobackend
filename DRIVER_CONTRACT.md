@@ -44,6 +44,7 @@ path = "postgres://user:pass@host/db"
 | `get` missing document | `Ok(None)`, not an error |
 | `list` filter/order/limit | **identical** semantics (§5) on every driver |
 | `subscribe` | return a receiver; where the engine has no push, return an empty channel and set `watch=false` so core polls |
+| `engine_flush` | Persist the driver's write-behind buffer (the WAL + the segments) — the durability boundary the reload and the graceful shutdown rely on (the engine's `Drop` does **not** persist the buffer, so an unflushed write dies with the process). It must be idempotent and safe to call repeatedly; a driver that commits per statement answers `Ok(())` as a no-op. A failure is reported as an error, never swallowed. A clustered driver flushes **every** member, not just the writer |
 | `run_transaction` | **atomic**: all ops apply or none do; reads inside observe the batch's own writes; `Put.must_exist` on a missing doc aborts with `NotFound` |
 | unique index creation | Existing documents are backfilled before enforcement starts; historical duplicates reject creation loudly instead of leaving their values unclaimed |
 | `hql_classify` / `hql_execute` | Optional HQL surface: classify every statement first so HTTP can policy-gate reads and mutations before execution. Default is a clear unsupported response (501 at HTTP); hako/cluster drivers override natively. Parse/plan failures map to 400; runtime failures must not leak engine internals |

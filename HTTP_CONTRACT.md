@@ -349,6 +349,10 @@ Engine admin (#100, same gate, `?db=` supported): `GET /api/admin/engine/stats`,
 `POST /api/admin/backup {dest}` (dest must sit **outside** the data dir —
 backup copies the whole root tree), `POST /api/admin/compact {collection?}`,
 `POST /api/admin/vacuum {collection}`, `POST /api/admin/flush`.
+`POST /api/admin/flush` persists the driver's write-behind buffer (the WAL +
+the segments) — the durability boundary the reload and the shutdown also
+use. For the cluster driver it fans out to **every** member (the replicas
+buffer their own writes, and the socket tailer only ships flushed bytes).
 Drivers without engine-admin support answer 501 on every one.
 Audit read (#159, same gate): `GET /api/admin/audit?ev=&actor=&limit=` —
 newest-first window (max 1000, default 100) over the bounded in-memory
@@ -422,11 +426,33 @@ path did not change (the policy file is re-read by mtime; the config and
 auth files on reload). Failure semantics are unchanged: fail-closed, old
 config retained, `400` with an error string.
 
-Reload reopens the driver, so the live engines are **flushed first**:
-writes accepted before the reload are persisted before the new instance
-opens and survive it (documents and `__backend` config sections alike).
-A driver that cannot flush (SQL engines commit on their own) is skipped;
-a flush failure is logged and the reload continues.
+**The reload does not reopen the driver.** The running engine keeps the
+write: a second instance on the same data dir is a second writer (the
+storage engine forbids it), and the outgoing instance stays alive behind
+the background tasks — when it is finally dropped, its `Drop` rewrites the
+WAL from its own **stale** state, so every write that came after the
+reload was lost (#235). So the engine-identity keys (`driver`, `data`,
+`databases`, `sync_serve`, `sync_peer`, `ttl_sweep_secs`,
+`cluster_tailer`, `engine`, `cluster`) are reported under
+`requires_restart`: **an engine-level change needs a restart**, and the
+reload says so instead of pretending it applied it. Everything else (the
+policy, the aliases, the service keys, the limits, the auth chain, the
+indexes, the realtime caps, the scalar knobs) rides the reload as before.
+
+The reload still **flushes** the live engines: the apply step is a
+durability boundary, so writes accepted before the reload are persisted
+(documents and `__backend` config sections alike). A driver that cannot
+flush (SQL engines commit on their own) is a no-op; a flush failure is
+logged and the reload continues.
+
+The **exit** is a durability boundary too (#234): the engine's
+write-behind buffer never reaches the WAL on its own, and the engine's
+`Drop` does not persist it — a document written just before a graceful
+stop was gone after the next boot. So the shutdown drains the coalescer's
+pending writes and flushes every open database before the process ends
+(bounded: a stuck flush is logged and the exit continues — the operator
+has to know the last writes may be lost). A driver without a write-behind
+buffer (SQL engines commit on their own) is a no-op, with no noise.
 
 `/api/auth/*` see AUTH_CONTRACT (local BFF, GitHub OAuth, DPoP).
 

@@ -231,14 +231,25 @@ JSON body cap); there is no panel or service identity for scripts.
 
 ## 10. Reload safety
 
-- `/api/admin/reload` flushes the live engines before reopening them:
-  recent writes (documents and `__backend` config sections) are persisted
-  first, so a reload cannot drop them.
-- Reopening happens while the outgoing instance is still alive — the
-  storage engine forbids two concurrent writers on one data dir. The
-  flush keeps the reopened instance consistent with the outgoing one; a
-  full quiesce (drain in-flight requests, stop background writers) and a
-  single-writer lock are not enforced by the gateway yet.
+- The gateway owns the engine's lifecycle: **one writer per data dir**, and the
+  writer is flushed at every lifecycle boundary.
+- `/api/admin/reload` does **not** reopen the driver. Reopening meant a second
+  writer on the same data dir (the storage engine forbids two concurrent
+  writers) and the outgoing instance stayed alive behind the background tasks —
+  when it was finally dropped, its `Drop` rewrote the WAL from its own **stale**
+  state and every write that came after the reload was lost (#235). The reload
+  applies the *configuration* to the running engine; an engine-level change
+  (the driver, the data dir, the database map, the engine knobs) is reported
+  under `requires_restart` and needs a restart.
+- The reload still flushes the live engines: the apply step is a durability
+  boundary, so recent writes (documents and `__backend` config sections) are
+  persisted first.
+- The **exit** is a durability boundary too (#234): the engine's write-behind
+  buffer never reaches the WAL on its own, and the engine's `Drop` does not
+  persist it. The shutdown drains the coalescer's pending writes and flushes
+  every open database before the process ends — bounded, so a stuck flush
+  cannot hold the process past the stop budget, and loud, so a failed flush is
+  never mistaken for a clean exit.
 - A reload re-reads every in-database policy document (the global scope
   + each database's own scope) and re-merges it with the policy files.
   Any failure — a malformed document, a global-only section in a per-db
