@@ -30,6 +30,21 @@ access_ttl_secs = 600
 #                                     "target_query": "" } ] }
 #   __backend/service = { "keys": ["<hex>"], "allow": ["coll:read"] }
 #
+# Per-database scopes (#223 for policy, #229 for aliases + service): a NAMED
+# database may own the same documents in its own database — that database's
+# per-db policy, its alias set and its service key set. One source per (scope,
+# section): the document wins over the file of the same scope, the overridden
+# file is named in the log, and the file stays the bootstrap / rollback source
+# (delete the document + reload -> the file takes over again).
+#
+#   PUT /api/admin/backend/{policy|aliases|service}?db=<name>   (the db's scope)
+#
+# A per-db aliases doc may not pin another database; a per-db service doc's
+# scopes must be db-pinned to that database (`app1.users:read` — a bare scope
+# would silently mean the default database) and must not be empty (a key with
+# no scope would not be bound to its database), and a per-db service key is
+# never an admin credential.
+#
 # Bootstrap: seed the docs while a policy file still grants write on
 # __backend, or via the admin endpoint (the `__` prefix is reserved on the
 # data plane):

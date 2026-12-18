@@ -378,10 +378,14 @@ prefix → 403), so these docs are managed here only; writes are validated
 at write time and applied by `POST /api/admin/reload` (the answer says
 `{"stored": …, "apply": "POST /api/admin/reload"}`). The default database
 holds the global scope; `?db=<name>` addresses a **named** database's own
-scope — for now only the `policy` section has one (`?db=` + `aliases` or
-`service` = 400, #223; the per-db scopes for them: #229). A per-db policy
-doc is validated like a per-db policy file: only `[collections.*]`,
-`[defaults]` and `[hql]`, a global-only section is 400.
+scope — every section has one (#223 for `policy`, #229 slice 2 for
+`aliases` + `service`; an unknown name = 404). A per-db policy doc is
+validated like a per-db policy file: only `[collections.*]`, `[defaults]`
+and `[hql]`, a global-only section is 400. A per-db aliases doc may not
+pin another database; a per-db service doc's scopes must be db-pinned to
+that database. The full lattice (which source wins per scope and
+section, the loud naming of an overridden file, the rollback path) is in
+§16.
 `/api/admin/config` (issue #34) is gated the same way and returns the
 *resolved* config (file + flags + env precedence), secrets redacted:
 
@@ -623,25 +627,65 @@ today's behavior exactly.
   (fail-closed), and with per-db
   files but no global file the default namespace is deny-default,
   never dev-open.
-- **In-database policy documents** (#223): the `__backend` collection
-  holds one `policy` doc per database. The **default** database's doc is
-  the **global** policy (it wins over the global policy file — the file
-  stays the bootstrap / rollback source, #68); a **named** database's own
-  `__backend/policy` doc is **that database's** per-db policy — the
-  in-database counterpart of the per-db `policy_file`, carrying the same
-  sections (`[collections.*]`, `[defaults]`, `[hql]`) and the same rules
-  (a global-only section is refused loudly; the global policy stays the
-  floor; a collision with the global policy's `[db_hql."app2"]` refuses
-  to load).
-  One source per scope: the document wins over the file of the same
-  scope, and the overridden file is **named in the boot / reload log**
-  (never dropped in silence — #219's lesson). Removing the document
-  (`DELETE /api/admin/backend/policy?db=app2`) + a reload hands the
-  scope back to its file: the rollback path.
-  A malformed per-db document refuses the boot / the reload with 400 —
-  it is never skipped (skipping it would silently widen that database to
-  the global policy). The `aliases` and `service` documents stay global
-  (per-db scopes for them: #229).
+- **In-database configuration documents — the ownership lattice** (#223,
+  #229): the `__backend` collection holds one document per **section** per
+  **scope**. The scope is the deployment (the **default** database) or one
+  named database; the section is `policy`, `aliases` or `service`.
+
+  | scope \ section | `policy` | `aliases` | `service` |
+  |---|---|---|---|
+  | **global** (the default db) | the default db's `__backend/policy` doc, else the global policy file | the default db's `__backend/aliases` doc, else the file's `[[aliases]]` | the default db's `__backend/service` doc, else the file's `[service]` |
+  | **db `<name>`** | that db's `__backend/policy` doc, else its `policy_file` | that db's `__backend/aliases` doc (no file counterpart) | that db's `__backend/service` doc (no file counterpart) |
+
+  One source per (scope, section): the **document wins over the file**, and
+  the overridden file is **named in the boot / reload log** (never dropped
+  in silence — #219's lesson). The file stays the **bootstrap / rollback**
+  source: removing the document + a reload hands the scope back to its
+  file.
+  - **`policy`**: the default db's doc is the **global** policy (it wins
+    over the global policy file — #68); a named database's own doc is
+    **that database's** per-db policy — the in-database counterpart of the
+    per-db `policy_file`, carrying the same sections (`[collections.*]`,
+    `[defaults]`, `[hql]`) and the same rules (a global-only section is
+    refused loudly; the global policy stays the floor; a collision with the
+    global policy's `[db_hql."app2"]` refuses to load).
+  - **`aliases`**: the global set and every per-db set are compiled into
+    **one** table, so a duplicate `(pattern, db)` refuses the load
+    loudly. The **more specific scope wins** the match (a per-db alias
+    shadows a global alias with the same pattern *for that database
+    only*). A per-db declaration must not pin another database (`db`
+    absent or equal to the owning database); its effective database is
+    the **owner**, so a per-db scope never serves another database. The
+    global scope keeps the file's semantics (`db` absent → any database).
+  - **`service`**: the global key set plus the per-db key sets are merged;
+    the request's **target database** decides which sets are consulted (the
+    global set always, plus the target database's own set — a key in
+    another database's set is not even checked). A key present in two
+    scopes refuses the load (one secret, two scope bindings). A per-db
+    service doc's scopes must be **db-pinned** to that database
+    (`app1.users:read`): a bare scope (`users:read`) would silently mean
+    the default database, and another database's scope would bind the
+    wrong namespace — both are refused. The scopes must also be
+    **non-empty**: a key with no scope is not a scoped service key at all
+    (the policy would treat it as an ordinary identity), so it would not
+    be bound to its database. A per-db service key is **never an admin
+    credential**: it mints a db-scoped uid (`svc:loopback@app1`), so it
+    never passes the admin allowlist (`admin_uids` stays file-only) and it
+    never reaches a global-scope admin route. The global scope keeps the
+    plain `svc:loopback` uid (unchanged) and the file's per-field
+    fallback (#68: an absent or empty field leaves the file's value in
+    place).
+
+  The admin API owns every scope: `GET|PUT|DELETE
+  /api/admin/backend/{policy,aliases,service}?db=<name>` — admin-only,
+  validated at write time (the same gate the load applies, so a bad
+  document is refused where it is written). Absent `?db=` = the global
+  scope; `?db=<name>` = that database's scope; an unknown name = 404.
+  A malformed **per-db** document refuses the boot / the reload with 400 —
+  it is never skipped (skipping it would silently drop that database's own
+  scope). A malformed **global** document is named loudly and the file's
+  value stays in charge at boot; a **reload** refuses it with 400 (the old
+  world is retained).
 - `db` and `?options=` are siblings (envelope stays query-shaping
   only). Alias merge is per-key: `db` = alias-wins (pinned db cannot
   be escaped via the request query), `options` = request-wins.
