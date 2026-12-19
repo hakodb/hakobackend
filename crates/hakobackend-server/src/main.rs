@@ -13327,6 +13327,63 @@ mod tests {
         assert_eq!(r.status(), StatusCode::FORBIDDEN);
     }
 
+    /// Quoted EqLit literal gate end to end (#245): a space-bearing
+    /// initial status guards creates; wrong status denies, doc untouched.
+    #[tokio::test]
+    async fn fields_quoted_literal_gate() {
+        let (st, db) = rbw_state(
+            "[collections.orders]\nread = \"public\"\ncreate = \"fields:buyer_id=auth.uid,status=\\\"Menunggu Verifikasi\\\"\"\nupdate = \"fields:buyer_id=auth.uid,status=\\\"Menunggu Verifikasi\\\"\"\n",
+            "quoted245",
+        )
+        .await;
+        let alice = || {
+            Some(AuthContext {
+                uid: "local:alice".into(),
+                extra: Default::default(),
+            })
+        };
+        // PUT-create with the quoted initial status: allowed.
+        ok_put(
+            write_doc(
+                st.clone(),
+                alice(),
+                "orders/o1".into(),
+                serde_json::json!({"buyer_id": "local:alice", "status": "Menunggu Verifikasi"}),
+                false,
+                false,
+                "default",
+            )
+            .await,
+        );
+        // Wrong status: denied, nothing stored.
+        let r = write_doc(
+            st.clone(),
+            alice(),
+            "orders/o2".into(),
+            serde_json::json!({"buyer_id": "local:alice", "status": "Lunas"}),
+            false,
+            false,
+            "default",
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        assert!(db.get("orders", "o2").await.unwrap().is_none());
+        // PATCH breaking the quoted literal: denied, stored doc untouched.
+        let r = write_doc(
+            st.clone(),
+            alice(),
+            "orders/o1".into(),
+            serde_json::json!({"status": "Terdiskon Lunas"}),
+            true,
+            false,
+            "default",
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        let d1 = db.get("orders", "o1").await.unwrap().unwrap();
+        assert_eq!(d1.data.get("status"), Some(&serde_json::json!("Menunggu Verifikasi")));
+    }
+
     /// Row-level read + composed update (#243): `fields:` read sees the
     /// stored doc (owner subset list, staff sees all, single GET judged
     /// per row); the OR update rule strips status/amount from owners
