@@ -319,7 +319,10 @@ pub async fn subscribe(
     } else {
         format!("{dbname}.{}", spec.collection)
     };
-    if !policy.allow(auth.as_ref(), &pol, Method::List, None) || policy.rule_is_fields(&pol, Method::List) {
+    // Row-level read (#243): a data-dependent List verdict defers — the
+    // snapshot stays server-side and every delivered event is judged
+    // per doc (Get slot) in deliver_in, so owners see only their rows.
+    if !policy.allow_pre(auth.as_ref(), &pol, Method::List, None) {
         return Err(AppError::PermissionDenied);
     }
     // (bus, stored) pairs downstream; policy always sees logical (= bus).

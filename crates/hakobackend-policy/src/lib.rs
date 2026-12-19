@@ -4,8 +4,11 @@
 //! the file mtime). Parse failures / rule typos = fail-closed (deny) + error message,
 //! never fail-open.
 //!
-//! Three rules only: `public` (anyone, no auth), `auth` (any authenticated
-//! caller), `deny` (nobody). Owner/role rules were removed with the tenant
+//! Base rules: `public` (anyone, no auth), `auth` (any authenticated
+//! caller), `deny` (nobody), `claim:` (token-attribute match),
+//! `claim:uid=self` (doc-id ownership), `fields:` (field conditionals on
+//! the stored doc for reads, final write data for writes) — composable
+//! with `&` / `|` (#243). Owner/role rules were removed with the tenant
 //! system: per-user data control is the deployer's job (separate
 //! collections, or an external tenant layer). Admin access is a UID
 //! allowlist in server config, not a role.
@@ -26,9 +29,13 @@ use std::collections::HashMap;
 use hakobackend_core::{AuthContext, Doc, Method};
 
 /// One rule. From a TOML string: `public|auth|deny`,
-/// `claim:<field>=<v1>,<v2>[ !strip...]`, `claim:uid=self[ !strip...]`.
-/// `owner` / `role:*` were removed (single-user backend): they fail LOUD
-/// at parse time so stale policies break visibly, never silently open.
+/// `claim:<field>=<v1>,<v2>[ !strip...]`, `claim:uid=self[ !strip...]`,
+/// `fields:<cond>,...[ !strip...]`, composed with whitespace-delimited
+/// `&` (AND, binds tighter) and `|` (OR) — e.g.
+/// `claim:role=staff | fields:buyer_id=auth.uid !status !amount`.
+/// `!strip` tokens attach to the atom they follow. `owner` / `role:*`
+/// were removed (single-user backend): they fail LOUD at parse time so
+/// stale policies break visibly, never silently open.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Rule {
     Public,
@@ -43,16 +50,22 @@ pub enum Rule {
     /// already in hand). Create with empty/absent id never matches
     /// (fail-closed).
     UidSelf { strip: Vec<String> },
-    /// Field conditionals on the NEW data (incoming for create/PUT-full,
-    /// merged for PATCH/batch): all must hold (AND), else deny. Never
-    /// reads the old doc — change-detection stays with strip (or a read).
+    /// Field conditionals: all must hold (AND), else deny. On writes the
+    /// data is the final write body (incoming for create/PUT-full, merged
+    /// for PATCH/batch — never reads the old doc); on reads/deletes the
+    /// data is the stored doc (row-level scoping, #243).
     Fields { conds: Vec<FieldCond>, strip: Vec<String> },
+    /// Conjunction of sub-rules (all must admit).
+    And(Vec<Rule>),
+    /// Disjunction of sub-rules (any may admit).
+    Or(Vec<Rule>),
 }
 
 /// One field condition. Literals parse int → float → bool → string.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FieldCond {
-    /// `field=auth.attr`: new-data field equals caller attr (JSON equality).
+    /// `field=auth.attr`: data field equals caller attr (JSON equality;
+    /// `auth.uid` resolves to the token uid).
     EqAuth { field: String, attr: String },
     /// `field=literal`: new-data field equals a literal.
     EqLit { field: String, value: serde_json::Value },
@@ -61,21 +74,17 @@ pub enum FieldCond {
 }
 
 impl Rule {
-    /// Parse a `claim:...` body. `None` = malformed (fail-closed Deny
-    /// in `From`, loud error in `Deserialize`).
-    fn parse_claim(body: &str) -> Option<Rule> {        let mut parts = body.split_whitespace();
-        let head = parts.next().filter(|h| !h.is_empty())?;
-        let mut strip = Vec::new();
-        for p in parts {
-            strip.push(p.strip_prefix('!')?.to_string());
-        }
-        if strip.iter().any(|s| s.is_empty()) {
+    /// Parse one `claim:...` atom (single whitespace token; strips are
+    /// parsed by the expression layer and passed in). `None` = malformed
+    /// (fail-closed Deny in `From`, loud error in `Deserialize`).
+    fn parse_claim_head(body: &str, strip: Vec<String>) -> Option<Rule> {
+        if body.is_empty() || strip.iter().any(|s| s.is_empty()) {
             return None;
         }
-        if head == "uid=self" {
+        if body == "uid=self" {
             return Some(Rule::UidSelf { strip });
         }
-        let (field, csv) = head.split_once('=')?;
+        let (field, csv) = body.split_once('=')?;
         if field.is_empty() || field == "uid" {
             return None;
         }
@@ -89,22 +98,16 @@ impl Rule {
         Some(Rule::Claim { field: field.to_string(), values, strip })
     }
 
-    /// Parse a `fields:...` body: comma-separated conditions (AND), with
-    /// optional space-separated `!strip` tail. `None` = malformed.
-    /// Items: `f=auth.a` (caller-attr equality), `f=int:min..max` (range),
+    /// Parse one `fields:...` atom (single whitespace token): comma-
+    /// separated conditions (AND). `None` = malformed. Items:
+    /// `f=auth.a` (caller-attr equality), `f=int:min..max` (range),
     /// `f=literal` (int→float→bool→string equality).
-    fn parse_fields(body: &str) -> Option<Rule> {
-        let mut parts = body.split_whitespace();
-        let head = parts.next().filter(|h| !h.is_empty())?;
-        let mut strip = Vec::new();
-        for p in parts {
-            strip.push(p.strip_prefix('!')?.to_string());
-        }
-        if strip.iter().any(|s| s.is_empty()) {
+    fn parse_fields_head(body: &str, strip: Vec<String>) -> Option<Rule> {
+        if body.is_empty() || strip.iter().any(|s| s.is_empty()) {
             return None;
         }
         let mut conds = Vec::new();
-        for item in head.split(',') {
+        for item in body.split(',') {
             let (field, rhs) = item.split_once('=')?;
             if field.is_empty() {
                 return None;
@@ -132,6 +135,149 @@ impl Rule {
     }
 }
 
+/// Strict rule-expression parser (#243): atoms `public|auth|deny`,
+/// `claim:...`, `fields:...` composed with whitespace-delimited `&`
+/// (AND, binds tighter) and `|` (OR); `!strip` tokens attach to the
+/// atom they follow. A lone unknown atom stays Deny (legacy typo =
+/// fail-closed, silent); malformed claim/fields atoms and any broken
+/// composition (dangling/duplicate operators, strips on
+/// public/auth/deny, unknown atoms inside a composition) are `Err` —
+/// loud at load via `Deserialize`, Deny via `From`.
+fn parse_rule_strict(s: &str) -> Result<Rule, String> {
+    let toks: Vec<&str> = s.split_whitespace().collect();
+    if toks.is_empty() {
+        return Ok(Rule::Deny);
+    }
+    let has_op = toks.iter().any(|t| *t == "&" || *t == "|");
+    if !has_op {
+        // Legacy shape: one atom plus optional `!strip` tail tokens.
+        let (head, tail) = toks.split_at(1);
+        let head = head[0];
+        if is_removed_atom(head) {
+            return Err(removed_rule_msg(head));
+        }
+        let mut strip: Vec<String> = Vec::new();
+        for t in tail {
+            match t.strip_prefix('!') {
+                Some(name) if !name.is_empty() => strip.push(name.to_string()),
+                _ => return Err(format!("malformed policy rule '{s}'")),
+            }
+        }
+        return match head {
+            "public" | "auth" | "deny" if strip.is_empty() => Ok(match head {
+                "public" => Rule::Public,
+                "auth" => Rule::Auth,
+                _ => Rule::Deny,
+            }),
+            _ if head.starts_with("claim:") => Rule::parse_claim_head(&head[6..], strip)
+                .ok_or_else(|| format!("malformed claim rule '{s}'")),
+            _ if head.starts_with("fields:") => Rule::parse_fields_head(&head[7..], strip)
+                .ok_or_else(|| format!("malformed fields rule '{s}'")),
+            // Typo / unknown single atom (incl. strips on public/auth):
+            // legacy fail-closed Deny.
+            _ => Ok(Rule::Deny),
+        };
+    }
+    // Composition: recursive descent over whitespace tokens.
+    struct P<'a> {
+        toks: Vec<&'a str>,
+        i: usize,
+        src: &'a str,
+    }
+    impl<'a> P<'a> {
+        fn peek(&self) -> Option<&'a str> {
+            self.toks.get(self.i).copied()
+        }
+        fn bump(&mut self) -> Option<&'a str> {
+            let t = self.peek();
+            if t.is_some() {
+                self.i += 1;
+            }
+            t
+        }
+        fn malformed(&self) -> String {
+            format!("malformed policy rule '{}'", self.src)
+        }
+        fn parse_or(&mut self) -> Result<Rule, String> {
+            let mut items = vec![self.parse_and()?];
+            while self.peek() == Some("|") {
+                self.i += 1;
+                items.push(self.parse_and()?);
+            }
+            Ok(if items.len() == 1 {
+                items.pop().expect("one item")
+            } else {
+                Rule::Or(items)
+            })
+        }
+        fn parse_and(&mut self) -> Result<Rule, String> {
+            let mut items = vec![self.parse_factor()?];
+            while self.peek() == Some("&") {
+                self.i += 1;
+                items.push(self.parse_factor()?);
+            }
+            Ok(if items.len() == 1 {
+                items.pop().expect("one item")
+            } else {
+                Rule::And(items)
+            })
+        }
+        fn parse_factor(&mut self) -> Result<Rule, String> {
+            let tok = self.bump().ok_or_else(|| self.malformed())?;
+            if tok == "&" || tok == "|" || tok.starts_with('!') {
+                return Err(self.malformed());
+            }
+            if is_removed_atom(tok) {
+                return Err(removed_rule_msg(tok));
+            }
+            let mut strip: Vec<String> = Vec::new();
+            while let Some(t) = self.peek() {
+                match t.strip_prefix('!') {
+                    Some(name) if !name.is_empty() => {
+                        strip.push(name.to_string());
+                        self.i += 1;
+                    }
+                    Some(_) => return Err(self.malformed()),
+                    None => break,
+                }
+            }
+            match tok {
+                "public" | "auth" | "deny" => {
+                    if !strip.is_empty() {
+                        return Err(self.malformed());
+                    }
+                    Ok(match tok {
+                        "public" => Rule::Public,
+                        "auth" => Rule::Auth,
+                        _ => Rule::Deny,
+                    })
+                }
+                _ if tok.starts_with("claim:") => Rule::parse_claim_head(&tok[6..], strip)
+                    .ok_or_else(|| format!("malformed claim rule '{}'", self.src)),
+                _ if tok.starts_with("fields:") => Rule::parse_fields_head(&tok[7..], strip)
+                    .ok_or_else(|| format!("malformed fields rule '{}'", self.src)),
+                _ => Err(self.malformed()),
+            }
+        }
+    }
+    let mut p = P { toks, i: 0, src: s };
+    let rule = p.parse_or()?;
+    if p.i != p.toks.len() {
+        return Err(p.malformed());
+    }
+    Ok(rule)
+}
+
+fn is_removed_atom(tok: &str) -> bool {
+    tok == "owner" || tok.starts_with("role:")
+}
+
+fn removed_rule_msg(tok: &str) -> String {
+    format!(
+        "rule '{tok}' removed: single-user backend has public|auth|deny|claim:|fields: (& | composition) only"
+    )
+}
+
 /// Literal parser for field conditions: int → float → bool → string.
 fn parse_lit(raw: &str) -> serde_json::Value {
     if let Ok(i) = raw.parse::<i64>() {
@@ -152,16 +298,8 @@ fn parse_lit(raw: &str) -> serde_json::Value {
 
 impl From<String> for Rule {
     fn from(s: String) -> Self {
-        match s.as_str() {
-            "public" => Rule::Public,
-            "auth" => Rule::Auth,
-            // ponytail: unknown incl. malformed claim/fields = deny (fail-closed).
-            _ => s
-                .strip_prefix("claim:")
-                .and_then(Rule::parse_claim)
-                .or_else(|| s.strip_prefix("fields:").and_then(Rule::parse_fields))
-                .unwrap_or(Rule::Deny),
-        }
+        // ponytail: unknown incl. malformed claim/fields/composition = deny (fail-closed).
+        parse_rule_strict(&s).unwrap_or(Rule::Deny)
     }
 }
 
@@ -178,27 +316,11 @@ impl<'de> Deserialize<'de> for Rule {
         // Removed rules fail LOUD (not silent deny): a stale policy with
         // owner/role must break visibly at load, never lock out silently.
         if s == "owner" || s.starts_with("role:") {
-            return Err(serde::de::Error::custom(
-                "rule '".to_string() + &s + "' removed: single-user backend has public|auth|deny|claim:… only",
-            ));
+            return Err(serde::de::Error::custom(removed_rule_msg(&s)));
         }
-        // Malformed claim/fields rules fail loud too (typos in values are silent
-        // Deny via From — same fail-closed class as before).
-        if let Some(body) = s.strip_prefix("claim:") {
-            if Rule::parse_claim(body).is_none() {
-                return Err(serde::de::Error::custom(
-                    "malformed claim rule '".to_string() + &s + "'",
-                ));
-            }
-        }
-        if let Some(body) = s.strip_prefix("fields:") {
-            if Rule::parse_fields(body).is_none() {
-                return Err(serde::de::Error::custom(
-                    "malformed fields rule '".to_string() + &s + "'",
-                ));
-            }
-        }
-        Ok(Rule::from(s))
+        // Malformed claim/fields atoms and broken compositions fail loud
+        // too (a lone unknown atom stays silent Deny — legacy typo class).
+        parse_rule_strict(&s).map_err(serde::de::Error::custom)
     }
 }
 
@@ -471,15 +593,19 @@ impl PolicyFile {
         None
     }
 
-    /// `resource` is the target doc when one is in hand (existing for
-    /// update/delete/get, incoming for create); `UidSelf` matches its id.
-    pub fn allow(
+    /// Tri-state verdict for a slot. `data` is the field-data view for
+    /// `fields:` branches (`None` = no data in hand: decidable branches
+    /// resolve, data-dependent ones report Unknown). Scoped service keys
+    /// are decided by scope alone (never Unknown).
+    fn verdict_for(
         &self,
         auth: Option<&AuthContext>,
         collection: &str,
         method: Method,
         resource: Option<&Doc>,
-    ) -> bool {
+        data: Option<&HashMap<String, serde_json::Value>>,
+        uid_deferred: bool,
+    ) -> Verdict {
         // Loopback service key (server-minted `svc:` uid + config scope):
         // explicit allow, policy file untouched. No match = fall through
         // to the normal rules (deny/deny stays denying).
@@ -487,14 +613,66 @@ impl PolicyFile {
             if is_scoped_svc(a) {
                 // Scope-bounded key: scopes are a BOUND, not just a
                 // grant — no fallthrough to ordinary auth rules (#139 M2).
-                return svc_scope_hit(&a.extra, collection, method);
+                return if svc_scope_hit(&a.extra, collection, method) {
+                    Verdict::True
+                } else {
+                    Verdict::False
+                };
             }
             // Unscoped key: governed by ordinary rules (legacy).
         }
         let empty = CollectionPolicy::default();
         let policy = self.find(collection).unwrap_or(&empty);
         let rule = policy.slot(method, self.defaults_for(collection));
-        eval(rule, auth, resource)
+        eval_full(rule, auth, resource, data, uid_deferred)
+    }
+
+    /// `resource` is the target doc when one is in hand (existing for
+    /// update/delete/get, incoming for create); `UidSelf` matches its id.
+    /// For Get/List/Delete a present resource also feeds `fields:`
+    /// branches (row-level read/delete, #243); for Create/Update the
+    /// fields branches defer to `allow_fields` on the final write data.
+    /// Unknown (needs data) passes — callers with data in hand must
+    /// re-check via `allow`/`allow_fields`; no-data gates that cannot
+    /// re-check must use `allows_without_data` instead.
+    pub fn allow(
+        &self,
+        auth: Option<&AuthContext>,
+        collection: &str,
+        method: Method,
+        resource: Option<&Doc>,
+    ) -> bool {
+        let data = match method {
+            Method::Get | Method::List | Method::Delete => resource.map(|d| &d.data),
+            Method::Create | Method::Update => None,
+        };
+        self.verdict_for(auth, collection, method, resource, data, false) != Verdict::False
+    }
+
+    /// Shell/no-data pre-check: like `allow` but `fields:` branches never
+    /// see data (deferred to the per-doc re-check). Use for id-only shell
+    /// docs and collection-level gates that later filter per row.
+    pub fn allow_pre(
+        &self,
+        auth: Option<&AuthContext>,
+        collection: &str,
+        method: Method,
+        resource: Option<&Doc>,
+    ) -> bool {
+        self.verdict_for(auth, collection, method, resource, None, false) != Verdict::False
+    }
+
+    /// True when the slot admits this caller for every document without
+    /// seeing document data (definite-true no-data verdict). Fast paths
+    /// that skip per-doc filtering must require this.
+    pub fn allows_without_data(
+        &self,
+        auth: Option<&AuthContext>,
+        collection: &str,
+        method: Method,
+        resource: Option<&Doc>,
+    ) -> bool {
+        self.verdict_for(auth, collection, method, resource, None, false) == Verdict::True
     }
 
     /// HQL execute permission (#211, #220): may this caller run scripts on
@@ -548,29 +726,61 @@ impl PolicyFile {
         &self.defaults
     }
 
-    /// True when the governing rule needs document data (`fields:`) —
-    /// no-data gates (schema/index/list/subscribe) must deny these
-    /// explicitly instead of relying on `allow()` deferral (#140).
+    /// True when the governing rule contains a `fields:` branch anywhere
+    /// (incl. inside a composition) — no-data gates (schema/index/
+    /// enumeration) must deny these explicitly instead of relying on
+    /// `allow()` deferral (#140, #243).
     pub fn rule_is_fields(&self, collection: &str, method: Method) -> bool {
         let empty = CollectionPolicy::default();
         let policy = self.find(collection).unwrap_or(&empty);
-        matches!(policy.slot(method, self.defaults_for(collection)), Rule::Fields { .. })
+        rule_contains_fields(policy.slot(method, self.defaults_for(collection)))
     }
 
+    /// Every `!strip` name anywhere in the governing rule (union, in
+    /// rule order). Conservative: used for read-before-write decisions,
+    /// HQL strip guards and admin display. Write paths that know the
+    /// caller should use `strip_fields_for` so an OR branch that admits
+    /// the caller outright does not strip fields they may write (#243).
     pub fn strip_fields(&self, collection: &str, method: Method) -> Vec<String> {
         let empty = CollectionPolicy::default();
         let policy = self.find(collection).unwrap_or(&empty);
-        match policy.slot(method, self.defaults_for(collection)) {
-            Rule::Claim { strip, .. } | Rule::UidSelf { strip } | Rule::Fields { strip, .. } => {
-                strip.clone()
-            }
-            _ => Vec::new(),
-        }
+        let mut out = Vec::new();
+        collect_strips(policy.slot(method, self.defaults_for(collection)), &mut out);
+        out
     }
 
-    /// Field gate on NEW data (incoming for create/PUT-full, merged for
-    /// PATCH/batch): true unless the governing rule is `Fields` and a
-    /// condition fails. Ownership/public/auth/claim rules ignore the data.
+    /// Caller-aware strips for a write (#243): the governing rule is
+    /// analyzed against the caller (and `resource` id for `uid=self`).
+    /// Inside an OR, when any admitted branch decides without data
+    /// (claim/auth/public true), the strips are the *intersection* of
+    /// the admitted branches' strips — a branch that admits outright
+    /// writes everything. When only data-dependent branches may admit,
+    /// their strips unite (the writer might enter through any of them).
+    /// AND unions its branches' strips. Scoped service keys bypass the
+    /// policy file: no strips.
+    pub fn strip_fields_for(
+        &self,
+        auth: Option<&AuthContext>,
+        collection: &str,
+        method: Method,
+        resource: Option<&Doc>,
+    ) -> Vec<String> {
+        if let Some(a) = auth {
+            if is_scoped_svc(a) {
+                return Vec::new();
+            }
+        }
+        let empty = CollectionPolicy::default();
+        let policy = self.find(collection).unwrap_or(&empty);
+        let rule = policy.slot(method, self.defaults_for(collection));
+        analyze_strips(rule, auth, resource).1
+    }
+
+    /// Field gate on explicit DATA (final write body for create/update —
+    /// incoming/merged; stored doc for reads/deletes): the whole rule is
+    /// evaluated with `fields:` branches decided against `data`.
+    /// `claim:uid=self` branches defer (already decided by `allow` on the
+    /// doc id), everything else must hold.
     pub fn allow_fields(
         &self,
         auth: Option<&AuthContext>,
@@ -578,12 +788,7 @@ impl PolicyFile {
         method: Method,
         data: &HashMap<String, serde_json::Value>,
     ) -> bool {
-        let empty = CollectionPolicy::default();
-        let policy = self.find(collection).unwrap_or(&empty);
-        match policy.slot(method, self.defaults_for(collection)) {
-            Rule::Fields { conds, .. } => eval_conds(conds, auth, data),
-            _ => true,
-        }
+        self.verdict_for(auth, collection, method, None, Some(data), true) != Verdict::False
     }
 
     /// True when a rule governing `method` on `collection` reads the
@@ -603,12 +808,17 @@ impl PolicyFile {
 /// One HQL conjunct (#211, #220): caller-only rule kinds decide on the
 /// caller alone. Doc-bound kinds (fields:, claim:uid=self) and strip
 /// tails are rejected loud at load; here they fail closed (defense in
-/// depth for directly constructed policies).
+/// depth for directly constructed policies). Compositions of
+/// caller-only atoms are allowed and recurse.
 fn hql_rule_allows(rule: &Rule, auth: Option<&AuthContext>) -> bool {
     match rule {
         Rule::Fields { .. } | Rule::UidSelf { .. } => false,
         Rule::Claim { strip, .. } if !strip.is_empty() => false,
-        rule => eval(rule, auth, None),
+        Rule::And(items) => {
+            !items.is_empty() && items.iter().all(|r| hql_rule_allows(r, auth))
+        }
+        Rule::Or(items) => items.iter().any(|r| hql_rule_allows(r, auth)),
+        rule => eval_full(rule, auth, None, None, false) == Verdict::True,
     }
 }
 
@@ -619,62 +829,331 @@ fn check_hql_rule(rule: &Rule, where_: &str) -> Result<(), String> {
     match rule {
         Rule::Public | Rule::Auth | Rule::Deny => Ok(()),
         Rule::Claim { strip, .. } if strip.is_empty() => Ok(()),
+        Rule::And(items) | Rule::Or(items) if !items.is_empty() => {
+            for item in items {
+                check_hql_rule(item, where_)?;
+            }
+            Ok(())
+        }
         other => Err(format!(
-            "invalid {where_} execute rule {other:?}: only public|auth|deny|claim:<field>=<values> without !strip"
+            "invalid {where_} execute rule {other:?}: only public|auth|deny|claim:<field>=<values> without !strip (& | of those)"
         )),
     }
 }
 
-fn eval(rule: &Rule, auth: Option<&AuthContext>, resource: Option<&Doc>) -> bool {
+/// Tri-state rule verdict (#243): True/False are decided; Unknown means
+/// a `fields:` branch needs document data that is not in hand (callers
+/// with data re-check; gates that cannot must deny explicitly). AND:
+/// any False → False, else any Unknown → Unknown. OR: any True → True,
+/// else any Unknown → Unknown, else False.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    True,
+    False,
+    Unknown,
+}
+
+fn verdict_and(items: &[Verdict]) -> Verdict {
+    let mut unknown = false;
+    for v in items {
+        match v {
+            Verdict::False => return Verdict::False,
+            Verdict::Unknown => unknown = true,
+            Verdict::True => {}
+        }
+    }
+    if unknown {
+        Verdict::Unknown
+    } else {
+        Verdict::True
+    }
+}
+
+fn verdict_or(items: &[Verdict]) -> Verdict {
+    let mut unknown = false;
+    for v in items {
+        match v {
+            Verdict::True => return Verdict::True,
+            Verdict::Unknown => unknown = true,
+            Verdict::False => {}
+        }
+    }
+    if unknown {
+        Verdict::Unknown
+    } else {
+        Verdict::False
+    }
+}
+
+/// Caller attribute for `auth.<attr>`: `uid` resolves to the token uid
+/// (full namespaced form; empty uid falls back to a minted `uid` extra)
+/// — #242, special-cased here so `fields:<f>=auth.uid` ownership rules
+/// bind without mirroring the uid into user-doc fields. Other attrs
+/// come from `auth.extra` (minted token claims).
+enum AuthVal<'a> {
+    Uid(&'a str),
+    Extra(&'a serde_json::Value),
+}
+
+fn auth_val<'a>(auth: Option<&'a AuthContext>, attr: &str) -> Option<AuthVal<'a>> {
+    let a = auth?;
+    if attr == "uid" && !a.uid.is_empty() {
+        return Some(AuthVal::Uid(&a.uid));
+    }
+    a.extra.get(attr).map(AuthVal::Extra)
+}
+
+impl AuthVal<'_> {
+    fn matches_json(&self, v: &serde_json::Value) -> bool {
+        match self {
+            AuthVal::Uid(u) => v.as_str() == Some(*u),
+            AuthVal::Extra(w) => **w == *v,
+        }
+    }
+}
+
+fn eval_full(
+    rule: &Rule,
+    auth: Option<&AuthContext>,
+    resource: Option<&Doc>,
+    data: Option<&HashMap<String, serde_json::Value>>,
+    uid_deferred: bool,
+) -> Verdict {
     match rule {
-        Rule::Public => true,
-        Rule::Deny => false,
-        Rule::Auth => auth.is_some(),
-        Rule::Claim { field, values, .. } => match auth.and_then(|a| a.extra.get(field)) {
+        Rule::And(items) => {
+            let vs: Vec<Verdict> = items
+                .iter()
+                .map(|r| eval_full(r, auth, resource, data, uid_deferred))
+                .collect();
+            if vs.is_empty() {
+                Verdict::False
+            } else {
+                verdict_and(&vs)
+            }
+        }
+        Rule::Or(items) => {
+            let vs: Vec<Verdict> = items
+                .iter()
+                .map(|r| eval_full(r, auth, resource, data, uid_deferred))
+                .collect();
+            if vs.is_empty() {
+                Verdict::False
+            } else {
+                verdict_or(&vs)
+            }
+        }
+        rule => eval_leaf(rule, auth, resource, data, uid_deferred),
+    }
+}
+
+fn eval_leaf(
+    rule: &Rule,
+    auth: Option<&AuthContext>,
+    resource: Option<&Doc>,
+    data: Option<&HashMap<String, serde_json::Value>>,
+    uid_deferred: bool,
+) -> Verdict {
+    let b = |x: bool| if x { Verdict::True } else { Verdict::False };
+    match rule {
+        Rule::Public => Verdict::True,
+        Rule::Deny => Verdict::False,
+        Rule::Auth => b(auth.is_some()),
+        Rule::Claim { field, values, .. } => b(match auth.and_then(|a| a.extra.get(field)) {
             Some(serde_json::Value::String(s)) => values.iter().any(|v| v == s),
             Some(serde_json::Value::Array(a)) => {
                 a.iter().filter_map(|v| v.as_str()).any(|s| values.iter().any(|v| v == s))
             }
             _ => false,
-        },
+        }),
         // ponytail: id-match only — full namespaced uid, plus the raw
         // suffix for providers whose docs use raw ids (local registers).
         // Mixed providers sharing one collection MUST use namespaced doc
         // ids, else suffixes can collide across providers (deployer's
         // modeling duty; separate collections avoid it entirely).
-        Rule::UidSelf { .. } => match (auth, resource) {
-            (Some(a), Some(doc)) if !doc.id.is_empty() => {
-                doc.id == a.uid
-                    || a.uid.split_once(':').is_some_and(|(_, raw)| !raw.is_empty() && doc.id == raw)
+        Rule::UidSelf { .. } => {
+            if uid_deferred {
+                // allow_fields pass: the id check already ran in allow().
+                Verdict::Unknown
+            } else {
+                b(match (auth, resource) {
+                    (Some(a), Some(doc)) if !doc.id.is_empty() => {
+                        doc.id == a.uid
+                            || a.uid.split_once(':').is_some_and(|(_, raw)| !raw.is_empty() && doc.id == raw)
+                    }
+                    _ => false,
+                })
             }
-            _ => false,
+        }
+        Rule::Fields { conds, .. } => {
+            let vs: Vec<Verdict> = conds.iter().map(|c| eval_cond(c, auth, data)).collect();
+            if vs.is_empty() {
+                Verdict::False
+            } else {
+                verdict_and(&vs)
+            }
+        }
+        Rule::And(_) | Rule::Or(_) => unreachable!("composites handled by eval_full"),
+    }
+}
+
+fn eval_cond(
+    cond: &FieldCond,
+    auth: Option<&AuthContext>,
+    data: Option<&HashMap<String, serde_json::Value>>,
+) -> Verdict {
+    let b = |x: bool| if x { Verdict::True } else { Verdict::False };
+    match cond {
+        FieldCond::EqAuth { field, attr } => match data {
+            Some(m) => b(match (m.get(field), auth_val(auth, attr)) {
+                (Some(v), Some(w)) => w.matches_json(v),
+                _ => false,
+            }),
+            // No data: decidable only when the caller attribute itself is
+            // missing (definitive False); a resolvable attr defers.
+            None => match auth_val(auth, attr) {
+                Some(_) => Verdict::Unknown,
+                None => Verdict::False,
+            },
         },
-        Rule::Fields { .. } => {
-            // Deferred: field conditionals evaluate on final write data via
-            // allow_fields() (incoming/merged — always in hand there).
-            // allow() alone passes; no-data gates (schema/index/list) must
-            // deny Fields-governed slots explicitly via rule_is_fields (#140).
-            true
+        FieldCond::EqLit { field, value } => match data {
+            Some(m) => b(m.get(field).is_some_and(|v| v == value)),
+            None => Verdict::Unknown,
+        },
+        FieldCond::IntRange { field, min, max } => match data {
+            Some(m) => b(m
+                .get(field)
+                .and_then(|v| v.as_i64())
+                .is_some_and(|n| n >= *min && n <= *max)),
+            None => Verdict::Unknown,
+        },
+    }
+}
+
+fn rule_contains_fields(rule: &Rule) -> bool {
+    match rule {
+        Rule::Fields { .. } => true,
+        Rule::And(items) | Rule::Or(items) => items.iter().any(rule_contains_fields),
+        _ => false,
+    }
+}
+
+fn leaf_strips(rule: &Rule) -> Vec<String> {
+    match rule {
+        Rule::Claim { strip, .. } | Rule::UidSelf { strip } | Rule::Fields { strip, .. } => {
+            strip.clone()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn collect_strips(rule: &Rule, out: &mut Vec<String>) {
+    match rule {
+        Rule::And(items) | Rule::Or(items) => {
+            for item in items {
+                collect_strips(item, out);
+            }
+        }
+        leaf => {
+            for s in leaf_strips(leaf) {
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
         }
     }
 }
 
-/// Shared field-condition evaluation over new-data fields (no reads).
-fn eval_conds(
-    conds: &[FieldCond],
-    auth: Option<&AuthContext>,
-    data: &HashMap<String, serde_json::Value>,
-) -> bool {
-    conds.iter().all(|c| match c {
-        FieldCond::EqAuth { field, attr } => match (data.get(field), auth.and_then(|a| a.extra.get(attr))) {
-            (Some(v), Some(w)) => v == w,
-            _ => false,
-        },
-        FieldCond::EqLit { field, value } => data.get(field).is_some_and(|v| v == value),
-        FieldCond::IntRange { field, min, max } => {
-            data.get(field).and_then(|v| v.as_i64()).is_some_and(|n| n >= *min && n <= *max)
+fn union_strips(lists: &[Vec<String>]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for list in lists {
+        for s in list {
+            if !out.contains(s) {
+                out.push(s.clone());
+            }
         }
-    })
+    }
+    out
+}
+
+fn intersect_strips(lists: &[Vec<String>]) -> Vec<String> {
+    let Some((first, rest)) = lists.split_first() else {
+        return Vec::new();
+    };
+    first
+        .iter()
+        .filter(|s| rest.iter().all(|l| l.contains(s)))
+        .cloned()
+        .collect()
+}
+
+/// Strip analysis for `strip_fields_for` (no-data verdicts; `uid=self`
+/// sees `resource`): denied subtrees contribute nothing. See the
+/// `strip_fields_for` docs for the OR intersection/union rule.
+fn analyze_strips(
+    rule: &Rule,
+    auth: Option<&AuthContext>,
+    resource: Option<&Doc>,
+) -> (Verdict, Vec<String>) {
+    match rule {
+        Rule::And(items) => {
+            let mut verdicts = Vec::with_capacity(items.len());
+            let mut lists = Vec::with_capacity(items.len());
+            for item in items {
+                let (v, s) = analyze_strips(item, auth, resource);
+                verdicts.push(v);
+                lists.push(s);
+            }
+            let v = if verdicts.is_empty() {
+                Verdict::False
+            } else {
+                verdict_and(&verdicts)
+            };
+            let s = if v == Verdict::False {
+                Vec::new()
+            } else {
+                union_strips(&lists)
+            };
+            (v, s)
+        }
+        Rule::Or(items) => {
+            let mut verdicts = Vec::with_capacity(items.len());
+            let mut lists = Vec::with_capacity(items.len());
+            for item in items {
+                let (v, s) = analyze_strips(item, auth, resource);
+                verdicts.push(v);
+                lists.push(s);
+            }
+            let v = if verdicts.is_empty() {
+                Verdict::False
+            } else {
+                verdict_or(&verdicts)
+            };
+            if v == Verdict::False {
+                return (v, Vec::new());
+            }
+            let admitted: Vec<Vec<String>> = verdicts
+                .iter()
+                .zip(lists.iter())
+                .filter(|(cv, _)| **cv != Verdict::False)
+                .map(|(_, s)| s.clone())
+                .collect();
+            let s = if verdicts.iter().any(|cv| *cv == Verdict::True) {
+                intersect_strips(&admitted)
+            } else {
+                union_strips(&admitted)
+            };
+            (v, s)
+        }
+        leaf => {
+            let v = eval_full(leaf, auth, resource, None, false);
+            let s = if v == Verdict::False {
+                Vec::new()
+            } else {
+                leaf_strips(leaf)
+            };
+            (v, s)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1108,5 +1587,180 @@ mod tests {
         assert_eq!(p.identity.users_collection, "members");
         assert!(p.allow(Some(&auth("u1")), "arsip", Method::Get, None));
         assert!(!p.allow(None, "arsip", Method::Get, None));
+    }
+
+    fn buyer_doc(id: &str, buyer: &str) -> Doc {
+        Doc {
+            id: id.into(),
+            data: [("buyer_id".to_string(), json!(buyer))].into_iter().collect(),
+        }
+    }
+
+    /// Row-level read (#243): `fields:` on the read slot sees the STORED
+    /// doc — owners see their own rows, staff (claim branch) sees all,
+    /// everyone else nothing. Shell/no-data verdicts defer for owners
+    /// and deny outright for anonymous (auth.uid unresolvable).
+    #[test]
+    fn row_level_read_fields_uid() {
+        let p = policy(
+            "[collections.orders]\nread = \"fields:buyer_id=auth.uid | claim:role=staff\"\n",
+        );
+        let alice = auth("local:alice");
+        let bob = auth("local:bob");
+        let staff = authed_extra("local:s", &[("role", json!("staff"))]);
+        let oa = buyer_doc("o1", "local:alice");
+        let ob = buyer_doc("o2", "local:bob");
+        assert!(p.allow(Some(&alice), "orders", Method::Get, Some(&oa)));
+        assert!(!p.allow(Some(&alice), "orders", Method::Get, Some(&ob)));
+        assert!(p.allow(Some(&staff), "orders", Method::Get, Some(&oa)));
+        assert!(p.allow(Some(&staff), "orders", Method::Get, Some(&ob)));
+        assert!(!p.allow(None, "orders", Method::Get, Some(&oa)));
+        // Per-row List slot agrees on stored data.
+        assert!(p.allow(Some(&alice), "orders", Method::List, Some(&oa)));
+        assert!(!p.allow(Some(&alice), "orders", Method::List, Some(&ob)));
+        // Shell pre-check (no data): owner deferred-pass, anon denied;
+        // only staff is definite-true without data (fast paths).
+        let shell = Doc { id: "o1".into(), data: Default::default() };
+        assert!(p.allow_pre(Some(&alice), "orders", Method::Get, Some(&shell)));
+        assert!(!p.allow_pre(None, "orders", Method::Get, Some(&shell)));
+        assert!(!p.allows_without_data(Some(&alice), "orders", Method::Get, Some(&shell)));
+        assert!(p.allows_without_data(Some(&staff), "orders", Method::Get, Some(&shell)));
+        // List gate with no doc: may-see-some-rows passes for owners.
+        assert!(p.allow_pre(Some(&alice), "orders", Method::List, None));
+        assert!(!p.allow_pre(None, "orders", Method::List, None));
+        assert!(p.rule_is_fields("orders", Method::Get));
+    }
+
+    /// `auth.uid` binds in `fields:` on writes (#242 special-case route):
+    /// the token uid itself, no user-doc mirroring required.
+    #[test]
+    fn fields_auth_uid_binds_writes() {
+        let p = policy("[collections.orders]\ncreate = \"fields:buyer_id=auth.uid\"\n");
+        let alice = auth("local:alice");
+        let mine = map(&[("buyer_id", json!("local:alice"))]);
+        let theirs = map(&[("buyer_id", json!("local:bob"))]);
+        assert!(p.allow_fields(Some(&alice), "orders", Method::Create, &mine));
+        assert!(!p.allow_fields(Some(&alice), "orders", Method::Create, &theirs));
+        assert!(!p.allow_fields(None, "orders", Method::Create, &mine));
+        assert!(p.allow_fields(Some(&alice), "orders", Method::Create, &mine));
+        // Empty-uid context falls back to a minted `uid` extra.
+        let legacy = AuthContext {
+            uid: String::new(),
+            extra: [("uid".to_string(), json!("local:alice"))].into_iter().collect(),
+        };
+        assert!(p.allow_fields(Some(&legacy), "orders", Method::Create, &mine));
+    }
+
+    /// AND composition (#243): claim AND fields must BOTH hold — the
+    /// no-data verdict for a non-staff caller is definite False (not a
+    /// deferral), staff defers to the final-data check.
+    #[test]
+    fn composition_and_requires_both() {
+        let p = policy(
+            "[collections.orders]\nupdate = \"claim:role=staff & fields:status=draft\"\n",
+        );
+        let staff = authed_extra("local:s", &[("role", json!("staff"))]);
+        let alice = auth("local:alice");
+        assert!(p.allow(Some(&staff), "orders", Method::Update, None));
+        assert!(!p.allow(Some(&alice), "orders", Method::Update, None));
+        let draft = map(&[("status", json!("draft"))]);
+        let shipped = map(&[("status", json!("shipped"))]);
+        assert!(p.allow_fields(Some(&staff), "orders", Method::Update, &draft));
+        assert!(!p.allow_fields(Some(&staff), "orders", Method::Update, &shipped));
+        assert!(!p.allow_fields(Some(&alice), "orders", Method::Update, &draft));
+    }
+
+    /// OR composition with per-branch strips (#243): staff writes
+    /// everything (no strips), the owner branch cannot touch
+    /// status/amount. Global union stays conservative for gates.
+    #[test]
+    fn composition_or_branch_strips() {
+        let p = policy(
+            "[collections.orders]\nread = \"public\"\nupdate = \"claim:role=staff | fields:buyer_id=auth.uid !status !amount\"\n",
+        );
+        let staff = authed_extra("local:s", &[("role", json!("staff"))]);
+        let alice = auth("local:alice");
+        let both = authed_extra("local:alice", &[("role", json!("staff"))]);
+        let existing = buyer_doc("o1", "local:alice");
+        assert!(p.strip_fields_for(Some(&staff), "orders", Method::Update, Some(&existing)).is_empty());
+        assert_eq!(
+            p.strip_fields_for(Some(&alice), "orders", Method::Update, Some(&existing)),
+            vec!["status".to_string(), "amount".to_string()]
+        );
+        // A caller admitted by the outright branch too: intersection is empty.
+        assert!(p.strip_fields_for(Some(&both), "orders", Method::Update, Some(&existing)).is_empty());
+        assert_eq!(
+            p.strip_fields("orders", Method::Update),
+            vec!["status".to_string(), "amount".to_string()]
+        );
+        // Owner final-data gate: own buyer_id passes, someone else's fails.
+        let mine = map(&[("buyer_id", json!("local:alice")), ("status", json!("paid"))]);
+        let theirs = map(&[("buyer_id", json!("local:bob")), ("status", json!("paid"))]);
+        assert!(p.allow_fields(Some(&alice), "orders", Method::Update, &mine));
+        assert!(!p.allow_fields(Some(&alice), "orders", Method::Update, &theirs));
+        assert!(p.allow_fields(Some(&staff), "orders", Method::Update, &theirs));
+    }
+
+    /// `&` binds tighter than `|`: `public | deny & deny` admits anon
+    /// (equal-precedence left-assoc would deny).
+    #[test]
+    fn composition_precedence_and_binds_tighter() {
+        let p = policy("[collections.x]\nread = \"public | deny & deny\"\n");
+        assert!(p.allow(None, "x", Method::Get, None));
+        let p = policy("[collections.x]\nread = \"deny | public & deny\"\n");
+        assert!(!p.allow(None, "x", Method::Get, None));
+        assert!(matches!(
+            Rule::from("auth & public | deny".to_string()),
+            Rule::Or(ref items) if items.len() == 2 && matches!(items[0], Rule::And(ref a) if a.len() == 2)
+        ));
+    }
+
+    /// Malformed compositions fail loud at load, fail-closed when built
+    /// programmatically. A lone unknown atom stays silent Deny (legacy).
+    #[test]
+    fn composition_malformed_loud_or_closed() {
+        for bad in [
+            "public |",
+            "| public",
+            "public & & auth",
+            "!x | public",
+            "public !x | auth",
+            "public auth",
+            "claim:role=a | bonds",
+            "fields:a=1 |",
+            "public | owner",
+            "public | role:x",
+            "claim:role=a ! | public",
+        ] {
+            let toml = format!("[collections.p]\nread = \"{bad}\"\n");
+            assert!(PolicyFile::load_str(&toml).is_err(), "{bad} must reject");
+            assert_eq!(Rule::from(bad.to_string()), Rule::Deny, "{bad} must fail closed");
+        }
+        assert_eq!(Rule::from("rolee:maintainer".to_string()), Rule::Deny);
+    }
+
+    /// Row-level delete: fields branches see the stored target doc.
+    #[test]
+    fn row_level_delete_fields() {
+        let p = policy("[collections.orders]\ndelete = \"fields:buyer_id=auth.uid\"\n");
+        let alice = auth("local:alice");
+        assert!(p.allow(Some(&alice), "orders", Method::Delete, Some(&buyer_doc("o1", "local:alice"))));
+        assert!(!p.allow(Some(&alice), "orders", Method::Delete, Some(&buyer_doc("o2", "local:bob"))));
+        assert!(!p.allow(None, "orders", Method::Delete, Some(&buyer_doc("o1", "local:alice"))));
+    }
+
+    /// HQL execute compositions: caller-only atoms compose; a doc-bound
+    /// atom anywhere in the composition still rejects loud at load.
+    #[test]
+    fn hql_execute_composition_of_caller_only() {
+        let p = PolicyFile::load_str("[hql]\nexecute = \"claim:role=editor & claim:team=core\"\n").unwrap();
+        let mut both = auth("local:u1");
+        both.extra.insert("role".into(), json!("editor"));
+        both.extra.insert("team".into(), json!("core"));
+        assert!(p.allow_hql(Some(&both), "default"));
+        let mut one = auth("local:u2");
+        one.extra.insert("role".into(), json!("editor"));
+        assert!(!p.allow_hql(Some(&one), "default"));
+        assert!(PolicyFile::load_str("[hql]\nexecute = \"claim:role=editor | fields:x=1\"\n").is_err());
     }
 }

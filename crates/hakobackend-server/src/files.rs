@@ -378,11 +378,32 @@ async fn commit_file(
     let conf = s.files.clone();
     let dir = conf.dir.clone().unwrap_or_default();
     let need = if existing.is_some() { Method::Update } else { Method::Create };
-    // pre-bytes shell check: fail-closed before touching disk.
+    // pre-bytes shell check: fail-closed before touching disk (id-only
+    // verdict; fields branches defer to the stored-doc checks below).
     let shell = Doc { id: id.to_string(), data: Default::default() };
-    if !policy.allow(auth.as_ref(), pol, need, Some(&shell)) {
+    if !policy.allow_pre(auth.as_ref(), pol, need, Some(&shell)) {
         let _ = tokio::fs::remove_file(&part.bytes_path_tmp).await;
         return Err(forbidden());
+    }
+    let pending = meta_value(part.name.clone(), part.mime.clone(), part.size, part.sha.clone(), "pending", uploader(auth), None);
+    // Stored-doc verdicts (#243): an existing doc must pass the Update
+    // slot against its own data, and the prospective final data
+    // (existing + pending meta; file-only on creates) must pass the
+    // fields conditions — an owner-branch upload to an existing doc
+    // lands, a non-owner's never touches the store.
+    if let Some(ex) = &existing {
+        if !policy.allow(auth.as_ref(), pol, need, Some(ex)) {
+            let _ = tokio::fs::remove_file(&part.bytes_path_tmp).await;
+            return Err(forbidden());
+        }
+    }
+    {
+        let mut prospective = existing.as_ref().map(|d| d.data.clone()).unwrap_or_default();
+        prospective.insert(field.to_string(), pending.clone());
+        if !policy.allow_fields(auth.as_ref(), pol, need, &prospective) {
+            let _ = tokio::fs::remove_file(&part.bytes_path_tmp).await;
+            return Err(forbidden());
+        }
     }
     let created = existing
         .as_ref()
@@ -394,7 +415,6 @@ async fn commit_file(
                     .and_then(|v| v.get("createdAt").cloned())
             })
         });
-    let pending = meta_value(part.name.clone(), part.mime.clone(), part.size, part.sha.clone(), "pending", uploader(auth), None);
     let doc_id = if existing.is_some() {
         // Merge-write the pending marker (user fields untouched).
         let mut data = existing.map(|d| d.data).unwrap_or_default();
@@ -601,7 +621,7 @@ pub async fn download(
         Some(d) => hot.policy.allow(auth.as_ref(), &pol, Method::Get, Some(d)),
         None => {
             let shell = Doc { id: id.clone(), data: Default::default() };
-            hot.policy.allow(auth.as_ref(), &pol, Method::Get, Some(&shell))
+            hot.policy.allow_pre(auth.as_ref(), &pol, Method::Get, Some(&shell))
         }
     };
     let mut allowed = policy_allowed;
@@ -851,7 +871,7 @@ pub async fn remove(
         Some(d) => hot.policy.allow(auth.as_ref(), &pol, Method::Delete, Some(d)),
         None => {
             let shell = Doc { id: id.clone(), data: Default::default() };
-            hot.policy.allow(auth.as_ref(), &pol, Method::Delete, Some(&shell))
+            hot.policy.allow_pre(auth.as_ref(), &pol, Method::Delete, Some(&shell))
         }
     };
     if !allowed {
