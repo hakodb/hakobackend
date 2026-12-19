@@ -3401,13 +3401,17 @@ async fn admin_flush(
 /// Claim strips for CREATE data (no existing doc to preserve): drop the
 /// writer's stripped fields from the stamped body. Update paths scope
 /// strips to the incoming delta instead (#49) — see `write_doc`/`run_ops`.
+/// Caller-aware (#243): an OR branch that admits the caller outright
+/// (e.g. staff) does not strip; `resource` feeds `uid=self` branches.
 fn strip_write(
     policy: &Arc<PolicyFile>,
+    auth: Option<&AuthContext>,
     collection: &str,
     method: Method,
+    resource: Option<&Doc>,
     mut data: HashMap<String, serde_json::Value>,
 ) -> HashMap<String, serde_json::Value> {
-    for f in policy.strip_fields(collection, method) {
+    for f in policy.strip_fields_for(auth, collection, method, resource) {
         data.remove(&f);
     }
     data
@@ -4061,8 +4065,7 @@ async fn list_collections(
                 .into_iter()
                 .filter(|name| {
                     denied_internal(name).is_none()
-                        && hot.policy.allow(auth.as_ref(), &dotted(&dbname, name), Method::List, None)
-                        && !hot.policy.rule_is_fields(&dotted(&dbname, name), Method::List)
+                        && hot.policy.allows_without_data(auth.as_ref(), &dotted(&dbname, name), Method::List, None)
                 })
                 .collect();
             Json(visible).into_response()
@@ -4671,12 +4674,20 @@ async fn field_path_get(
         );
         let pol = dotted(dbname, &collpath);
         let shell = Doc { id: id.clone(), data: Default::default() };
-        if !hot.policy.allow(auth.as_ref(), &pol, Method::Get, Some(&shell)) {
+        if !hot.policy.allow_pre(auth.as_ref(), &pol, Method::Get, Some(&shell)) {
             return Some(forbidden());
         }
         let stored_coll = stored(&collpath);
         let fetched = dbh.get(&stored_coll, &id).await.ok()?;
         if let Some(mut doc) = fetched {
+            // Coalescer overlay first (same keying as the Document branch):
+            // authorization judges the doc the caller would actually see.
+            let ckey = dotted(dbname, &stored_coll);
+            if !s.coalescer.is_empty() && s.coalescer.has(&ckey, &id) {
+                if let Some(data) = s.coalescer.overlay(&ckey, &id, Some(doc.data.clone())) {
+                    doc.data = data;
+                }
+            }
             // Whole-doc gates on the complete data (same as the list
             // per-doc filter), then disclose the projected subset.
             if !hot.policy.allow(auth.as_ref(), &pol, Method::Get, Some(&doc)) {
@@ -4684,13 +4695,6 @@ async fn field_path_get(
             }
             if !hot.policy.allow_fields(auth.as_ref(), &pol, Method::Get, &doc.data) {
                 return Some(forbidden());
-            }
-            // Coalescer overlay (same keying as the Document branch).
-            let ckey = dotted(dbname, &stored_coll);
-            if !s.coalescer.is_empty() && s.coalescer.has(&ckey, &id) {
-                if let Some(data) = s.coalescer.overlay(&ckey, &id, Some(doc.data.clone())) {
-                    doc.data = data;
-                }
             }
             if let Some(v) = descend_json(&doc.data, &fields) {
                 // ETag on the whole-doc version (see fn docs).
@@ -4753,13 +4757,18 @@ async fn get_or_list(
                 wstats::add(&wstats::G[0], ws_t.elapsed().as_nanos() as u64);
                 ws_t = std::time::Instant::now();
             }
-            // ponytail: shell doc for the allow check. Read slots only ever
-            // inspect the id (UidSelf); Fields passes on reads and the rest
-            // ignore the resource — so no decode is needed to authorize.
+            // ponytail: shell doc for the pre-check. The id-only verdict
+            // (allow_pre) defers fields branches; the definite verdict
+            // (allows_without_data) decides whether the zero-decode fast
+            // path may stream bytes or the owned path must decode and
+            // judge row-level read rules on the stored doc (#243).
             let shell = Doc { id: id.clone(), data: Default::default() };
-            if !hot.policy.allow(auth.as_ref(), &pol, Method::Get, Some(&shell)) {
+            if !hot.policy.allow_pre(auth.as_ref(), &pol, Method::Get, Some(&shell)) {
                 return forbidden();
             }
+            let definite = hot
+                .policy
+                .allows_without_data(auth.as_ref(), &pol, Method::Get, Some(&shell));
             // Field-path fallback (issue #21 B): on 4+-segment paths whose
             // exact doc is missing, retry as doc + dotted field descent
             // (nested projection under subcollection docs). Legacy doc
@@ -4783,16 +4792,22 @@ async fn get_or_list(
             }
             // ETag pre-check (version probe only, no fetch): equality means
             // unchanged, so polling clients get a 304 without any decode.
-            if let Ok(Some(v)) = dbh.doc_version(&stored, &id).await {
-                if etag_match(&headers, v) {
-                    return not_modified(v);
+            // Data-dependent read rules skip it: a 304 would confirm the
+            // doc without judging its fields (#243).
+            if definite {
+                if let Ok(Some(v)) = dbh.doc_version(&stored, &id).await {
+                    if etag_match(&headers, v) {
+                        return not_modified(v);
+                    }
                 }
             }
             // Coalescer overlay: pending PATCHes merge over storage, so
             // read-your-write holds inside the window. Pending docs take
             // the owned path (merge needs the real body); everything else
-            // streams pre-serialized bytes with zero DOM.
-            let resp: Response = if !s.coalescer.is_empty() && s.coalescer.has(&ckey, &id) {
+            // streams pre-serialized bytes with zero DOM — unless the read
+            // rule needs the stored fields to decide (row-level read,
+            // #243), which also takes the owned path.
+            let resp: Response = if !definite || (!s.coalescer.is_empty() && s.coalescer.has(&ckey, &id)) {
                 get_owned(
                     s.clone(),
                     hot.policy.clone(),
@@ -4854,9 +4869,10 @@ async fn get_or_list(
             }
             let stored = stored(&collection);
             let pol = dotted(&dbname, &collection);
-            if !hot.policy.allow(auth.as_ref(), &pol, Method::List, None)
-                || hot.policy.rule_is_fields(&pol, Method::List)
-            {
+            // Row-level read (#243): a data-dependent List verdict defers
+            // (caller may see some rows) — the per-doc filter below then
+            // judges List+Get on each stored doc. Definite-False denies.
+            if !hot.policy.allow_pre(auth.as_ref(), &pol, Method::List, None) {
                 return forbidden();
             }
             match parse_options(&q) {
@@ -4882,9 +4898,14 @@ async fn get_or_list(
                         // see complete context), then disclose the projected
                         // subset. Server-side for all drivers alike; engine
                         // pushdown stays a follow-up (policy-aware planning).
+                        // Row-level read (#243): both the List slot and the
+                        // Get slot judge each stored doc.
                         let visible: Vec<_> = docs
                             .into_iter()
-                            .filter(|d| hot.policy.allow(auth.as_ref(), &pol, Method::Get, Some(d)))
+                            .filter(|d| {
+                                hot.policy.allow(auth.as_ref(), &pol, Method::List, Some(d))
+                                    && hot.policy.allow(auth.as_ref(), &pol, Method::Get, Some(d))
+                            })
                             .map(|mut d| {
                                 if !opts.fields.is_empty() {
                                     d.data = project_fields(&d.data, &opts.fields);
@@ -5120,8 +5141,7 @@ async fn schema_list(
                 .into_keys()
                 .filter(|name| {
                     denied_internal(name).is_none()
-                        && hot.policy.allow(auth.as_ref(), &dotted(&dbname, name), Method::List, None)
-                        && !hot.policy.rule_is_fields(&dotted(&dbname, name), Method::List)
+                        && hot.policy.allows_without_data(auth.as_ref(), &dotted(&dbname, name), Method::List, None)
                 })
                 .collect();
             Json(visible).into_response()
@@ -5287,12 +5307,15 @@ async fn create(
             let stored = stored(&collection);
             let _ = dbh.ensure_collection(&stored).await;
             // Atomics collapse (legacy parity) + createdAt/updatedAt stamping.
+            let shell = Doc { id: incoming.id.clone(), data: Default::default() };
             let incoming = Doc {
                 id: incoming.id,
                 data: strip_write(
                     &hot.policy,
+                    auth.as_ref(),
                     &pol,
                     Method::Create,
+                    Some(&shell),
                     hakobackend_core::atomics::stamp_new(
                         hakobackend_core::atomics::resolve_for_create(incoming.data),
                     ),
@@ -5473,7 +5496,9 @@ async fn write_doc(
             // Claim strips scope to the incoming delta (#49): the writer
             // can neither set nor delete stripped fields, but stored
             // values survive merge/replace (carry-over below for PUT).
-            let strips = hot.policy.strip_fields(&pol, Method::Update);
+            // Caller-aware strips (#243): a staff branch of an OR update
+            // rule writes status/amount; the owner branch still cannot.
+            let strips = hot.policy.strip_fields_for(auth.as_ref(), &pol, Method::Update, existing.as_ref());
             let existing_data = existing.as_ref().map(|d| d.data.clone());
             let mut body = incoming_doc(&id, body).data;
             for f in &strips {
@@ -5813,6 +5838,9 @@ async fn run_ops(
     // Field gates need the final data, so this loop is fallible (403
     // aborts the batch before anything is written).
     let mut tx_ops: Vec<TxOp> = Vec::with_capacity(gated.len());
+    // Tx-overlay final state per touched doc, for re-judging tx reads
+    // against the doc they will actually return (#243).
+    let mut final_state: HashMap<(String, String), Option<Doc>> = HashMap::new();
     for g in &gated {
         let t = g.body.op_type.to_ascii_lowercase();
             let merge = match t.as_str() {
@@ -5821,8 +5849,9 @@ async fn run_ops(
                 _ => g.existed,
             };
             let mut raw = g.body.data.as_ref().map(|v| incoming_doc(&g.id, v.clone()).data).unwrap_or_default();
-            // Claim strips scope to the incoming delta (#49), like write_doc.
-            let strips = policy.strip_fields(&g.pol, g.method);
+            // Claim strips scope to the incoming delta (#49), like write_doc;
+            // caller-aware under compositions (#243).
+            let strips = policy.strip_fields_for(auth, &g.pol, g.method, g.existing.as_ref());
             for f in &strips {
                 raw.remove(f);
             }
@@ -5877,6 +5906,29 @@ async fn run_ops(
                     format!("Permission denied: fields on {}/{}", g.pol, g.id),
                     "permission-denied",
                 ));
+            }
+            // Tx reads judge the overlay doc (earlier writes in this tx win
+            // over the stored doc phase 1 gated on); writes update the map.
+            let key = (g.stored.clone(), g.id.clone());
+            if t == "get" {
+                let effective: Option<&Doc> = match final_state.get(&key) {
+                    Some(Some(d)) => Some(d),
+                    Some(None) => None,
+                    None => g.existing.as_ref(),
+                };
+                if let Some(d) = effective {
+                    if !policy.allow(auth, &g.pol, Method::Get, Some(d)) {
+                        return Err((
+                            StatusCode::FORBIDDEN,
+                            format!("Permission denied: {:?} on {}/{}", Method::Get, g.pol, g.id),
+                            "permission-denied",
+                        ));
+                    }
+                }
+            } else if t == "delete" {
+                final_state.insert(key, None);
+            } else {
+                final_state.insert(key, Some(Doc { id: g.id.clone(), data: data.clone() }));
             }
             let kind = match t.as_str() {
                 "get" => TxOpKind::Read,
@@ -6088,22 +6140,29 @@ async fn relocate(
         if valid_names(&src, Some(id)).is_some() {
             return err(StatusCode::BAD_REQUEST, "invalid doc id");
         }
-        // ponytail: shell doc for the allow check (same as single-doc
-        // reads: slots only inspect the id, no decode needed).
+        // ponytail: shell doc for the pre-check (same as single-doc
+        // reads: id-only verdict first, stored-doc verdicts on the real
+        // doc below).
         let shell = Doc { id: id.clone(), data: Default::default() };
-        if !hot.policy.allow(auth.as_ref(), &pol_src, Method::Get, Some(&shell)) {
+        if !hot.policy.allow_pre(auth.as_ref(), &pol_src, Method::Get, Some(&shell)) {
             return forbidden();
         }
-        if !hot.policy.allow(auth.as_ref(), &pol_src, Method::Delete, Some(&shell)) {
+        if !hot.policy.allow_pre(auth.as_ref(), &pol_src, Method::Delete, Some(&shell)) {
             return forbidden();
         }
-        if !hot.policy.allow(auth.as_ref(), &pol_dst, Method::Create, Some(&shell)) {
+        if !hot.policy.allow_pre(auth.as_ref(), &pol_dst, Method::Create, Some(&shell)) {
             return forbidden();
         }
-        // Real-doc dst gates (review H3): the moved content must pass the
-        // dst Create field conditions, not just the shell id check.
+        // Real-doc gates (review H3): moved content must pass the src
+        // Get/Delete row rules and the dst Create field conditions, not
+        // just the shell id checks.
         match dbh.get(&stored_src, id).await {
             Ok(Some(real)) => {
+                if !hot.policy.allow(auth.as_ref(), &pol_src, Method::Get, Some(&real))
+                    || !hot.policy.allow(auth.as_ref(), &pol_src, Method::Delete, Some(&real))
+                {
+                    return forbidden();
+                }
                 if !hot.policy.allow_fields(auth.as_ref(), &pol_dst, Method::Create, &real.data) {
                     return forbidden();
                 }
@@ -6116,11 +6175,12 @@ async fn relocate(
         Ok((moved, missing)) => {
             // Strip dst claim-bound fields from moved docs post-move:
             // the engine transplant must not smuggle stripped fields in.
-            let strips = hot.policy.strip_fields(&pol_dst, Method::Create);
-            if !strips.is_empty() {
+            // Caller-aware per doc (#243).
+            if !hot.policy.strip_fields(&pol_dst, Method::Create).is_empty() {
                 for mid in &moved {
                     match dbh.get(&stored_dst, mid).await {
                         Ok(Some(mut d)) => {
+                            let strips = hot.policy.strip_fields_for(auth.as_ref(), &pol_dst, Method::Create, Some(&d));
                             let before = d.data.len();
                             for f in &strips {
                                 d.data.remove(f);
@@ -6198,7 +6258,7 @@ async fn residency_op(
     };
     let (stored_col, pol) = (stored(&name), dotted(&dbname, &name));
     let shell = Doc { id: String::new(), data: Default::default() };
-    if !hot.policy.allow(auth.as_ref(), &pol, Method::Get, Some(&shell)) {
+    if !hot.policy.allow_pre(auth.as_ref(), &pol, Method::Get, Some(&shell)) {
         return forbidden();
     }
     let r = if unload {
@@ -6250,11 +6310,12 @@ fn driver_err(e: hakobackend_core::AppError) -> Response {
 }
 
 /// Get-boundary fast path (#141): true when the Get slot admits every
-/// doc for this caller without per-doc data (Public / Auth-with-auth /
-/// matching Claim). Doc-dependent rules (UidSelf, Fields) never take
+/// doc for this caller without per-doc data (definite-true verdict:
+/// Public / Auth-with-auth / matching Claim, incl. outright branches of
+/// a composition). Doc-dependent rules (UidSelf, Fields) never take
 /// the fast path — hits/aggregates must be filtered per doc instead.
 fn get_allows_all(policy: &PolicyFile, auth: &Option<AuthContext>, pol: &str) -> bool {
-    policy.allow(auth.as_ref(), pol, Method::Get, None) && !policy.rule_is_fields(pol, Method::Get)
+    policy.allows_without_data(auth.as_ref(), pol, Method::Get, None)
 }
 
 // --- Collection group (legacy server.ts:325-362 parity) ---
@@ -6316,7 +6377,11 @@ async fn collection_group(
                 .and_then(|v| v.as_str())
                 .unwrap_or(&logical);
             // Same-db bare path (docs came from this handle) → dotted.
-            if hot.policy.allow(auth.as_ref(), &dotted(&dbname, doc_coll), Method::Get, Some(&doc)) {
+            // Row-level read (#243): List and Get slots both judge the doc.
+            let dpol = dotted(&dbname, doc_coll);
+            if hot.policy.allow(auth.as_ref(), &dpol, Method::List, Some(&doc))
+                && hot.policy.allow(auth.as_ref(), &dpol, Method::Get, Some(&doc))
+            {
                 out.push(doc);
             }
         }
@@ -6399,7 +6464,9 @@ async fn join_handler(
         Err(r) => return r,
     };
     let pol = dotted(&dbname, &collection);
-    if !hot.policy.allow(auth.as_ref(), &pol, Method::List, None) || hot.policy.rule_is_fields(&pol, Method::List) {
+    // Row-level read (#243): data-dependent List defers to the per-row
+    // filter below instead of denying the whole join.
+    if !hot.policy.allow_pre(auth.as_ref(), &pol, Method::List, None) {
         return forbidden();
     }
     let inner_pol = dotted(&dbname, &spec.collection);
@@ -6407,10 +6474,13 @@ async fn join_handler(
     match dbh.join(&stored, &body.options, spec).await {
         Ok(mut rows) => {
             let outer_fast = get_allows_all(&hot.policy, &auth, &pol);
+            let outer_list_fast =
+                hot.policy.allows_without_data(auth.as_ref(), &pol, Method::List, None);
             let inner_fast = get_allows_all(&hot.policy, &auth, &inner_pol);
-            if !outer_fast || !inner_fast {
+            if !outer_fast || !outer_list_fast || !inner_fast {
                 rows.retain(|r| {
-                    (outer_fast || hot.policy.allow(auth.as_ref(), &pol, Method::Get, Some(&r.outer)))
+                    (outer_list_fast || hot.policy.allow(auth.as_ref(), &pol, Method::List, Some(&r.outer)))
+                        && (outer_fast || hot.policy.allow(auth.as_ref(), &pol, Method::Get, Some(&r.outer)))
                         && (inner_fast || hot.policy.allow(auth.as_ref(), &inner_pol, Method::Get, Some(&r.inner)))
                 });
             }
@@ -6467,9 +6537,11 @@ async fn aggregate(
     let mut opts = body.options.clone();
     opts.limit = None;
     opts.offset = None;
-    if !get_allows_all(&hot.policy, &auth, &pol) {
-        // Get-restricted aggregate (#141): List admits the caller but Get
-        // is doc-dependent — aggregates must cover only Get-visible docs.
+    if !get_allows_all(&hot.policy, &auth, &pol)
+        || !hot.policy.allows_without_data(auth.as_ref(), &pol, Method::List, None)
+    {
+        // Row-restricted aggregate (#141, #243): List/Get may be
+        // doc-dependent — aggregates must cover only visible docs.
         // Scan the matched set (reduce cap applies), filter, reduce locally
         // with the same conventions as the driver lanes.
         match dbh.count(&stored, &opts).await {
@@ -6488,7 +6560,10 @@ async fn aggregate(
         };
         let visible: Vec<hakobackend_core::Doc> = docs
             .into_iter()
-            .filter(|d| hot.policy.allow(auth.as_ref(), &pol, Method::Get, Some(d)))
+            .filter(|d| {
+                hot.policy.allow(auth.as_ref(), &pol, Method::List, Some(d))
+                    && hot.policy.allow(auth.as_ref(), &pol, Method::Get, Some(d))
+            })
             .collect();
         if let Some(group_field) = body.group_by.as_deref().filter(|f| !f.is_empty()) {
             if body.aggregations.is_empty() {
@@ -6754,10 +6829,24 @@ async fn patch_where_handler(
     };
     // Strip claim-bound fields from the patch itself (same discipline
     // as single-doc writes), then gate every matched doc on the merged
-    // result — bulk patch must not bypass fields: rules.
+    // result — bulk patch must not bypass fields: rules. One patch
+    // serves every matched doc, so strip the union of the per-doc
+    // caller-aware strips (#243).
     let mut patch = body.patch.clone();
     if let Some(obj) = patch.as_object_mut() {
-        for f in hot.policy.strip_fields(&pol, Method::Update) {
+        let mut strip_all: Vec<String> = Vec::new();
+        if matched.is_empty() {
+            strip_all = hot.policy.strip_fields(&pol, Method::Update);
+        } else {
+            for d in &matched {
+                for f in hot.policy.strip_fields_for(auth.as_ref(), &pol, Method::Update, Some(d)) {
+                    if !strip_all.contains(&f) {
+                        strip_all.push(f);
+                    }
+                }
+            }
+        }
+        for f in strip_all {
             obj.remove(&f);
         }
     }
@@ -7068,8 +7157,13 @@ async fn vector_search(
     let result = dispatch_vector_search(&dbh, &stored, &body.field, query, k, metric, body.filters, body.max_distance).await;
     match result {
         Ok(mut hits) => {
-            if !get_allows_all(&hot.policy, &auth, &pol) {
-                hits.retain(|h| hot.policy.allow(auth.as_ref(), &pol, Method::Get, Some(&h.doc)));
+            let get_fast = get_allows_all(&hot.policy, &auth, &pol);
+            let list_fast = hot.policy.allows_without_data(auth.as_ref(), &pol, Method::List, None);
+            if !get_fast || !list_fast {
+                hits.retain(|h| {
+                    (list_fast || hot.policy.allow(auth.as_ref(), &pol, Method::List, Some(&h.doc)))
+                        && (get_fast || hot.policy.allow(auth.as_ref(), &pol, Method::Get, Some(&h.doc)))
+                });
             }
             Json(serde_json::json!(hits)).into_response()
         }
@@ -7175,8 +7269,13 @@ async fn vector_search_text(
     let stored = stored(&collection);
     match dispatch_vector_search(&dbh, &stored, &body.field, query, k, metric, body.filters, body.max_distance).await {
         Ok(mut hits) => {
-            if !get_allows_all(&hot.policy, &auth, &pol) {
-                hits.retain(|h| hot.policy.allow(auth.as_ref(), &pol, Method::Get, Some(&h.doc)));
+            let get_fast = get_allows_all(&hot.policy, &auth, &pol);
+            let list_fast = hot.policy.allows_without_data(auth.as_ref(), &pol, Method::List, None);
+            if !get_fast || !list_fast {
+                hits.retain(|h| {
+                    (list_fast || hot.policy.allow(auth.as_ref(), &pol, Method::List, Some(&h.doc)))
+                        && (get_fast || hot.policy.allow(auth.as_ref(), &pol, Method::Get, Some(&h.doc)))
+                });
             }
             Json(serde_json::json!(hits)).into_response()
         }
@@ -7243,9 +7342,14 @@ async fn vector_search_batch(
     let queries: Vec<Vec<f32>> = body.queries.iter().map(|v| v.iter().map(|f| *f as f32).collect()).collect();
     match dbh.vector_search_batch(&stored, &body.field, &queries, k, metric).await {
         Ok(mut hits) => {
-            if !get_allows_all(&hot.policy, &auth, &pol) {
+            let get_fast = get_allows_all(&hot.policy, &auth, &pol);
+            let list_fast = hot.policy.allows_without_data(auth.as_ref(), &pol, Method::List, None);
+            if !get_fast || !list_fast {
                 for list in &mut hits {
-                    list.retain(|h| hot.policy.allow(auth.as_ref(), &pol, Method::Get, Some(&h.doc)));
+                    list.retain(|h| {
+                        (list_fast || hot.policy.allow(auth.as_ref(), &pol, Method::List, Some(&h.doc)))
+                            && (get_fast || hot.policy.allow(auth.as_ref(), &pol, Method::Get, Some(&h.doc)))
+                    });
                 }
             }
             Json(serde_json::json!(hits)).into_response()
@@ -7366,8 +7470,7 @@ async fn hql_handler(
                 if !info.collection.is_empty() {
                     // Traverse/Match also touch their `via` edge collection
                     // (classified as a second read info for the same kind).
-                    if !hot.policy.allow(auth.as_ref(), &pol, Method::List, None)
-                        || hot.policy.rule_is_fields(&pol, Method::List)
+                    if !hot.policy.allow_pre(auth.as_ref(), &pol, Method::List, None)
                     {
                         audit::hql_exec(&audit_uid, &caller_ip, stmts.len(), 0, false);
                         return forbidden();
@@ -7387,8 +7490,7 @@ async fn hql_handler(
             // would let a join read a collection the caller may not read.
             HqlStmtKind::Join => {
                 if !info.collection.is_empty() {
-                    if !hot.policy.allow(auth.as_ref(), &pol, Method::List, None)
-                        || hot.policy.rule_is_fields(&pol, Method::List)
+                    if !hot.policy.allow_pre(auth.as_ref(), &pol, Method::List, None)
                     {
                         audit::hql_exec(&audit_uid, &caller_ip, stmts.len(), 0, false);
                         return forbidden();
@@ -7466,7 +7568,10 @@ async fn hql_handler(
         Some(read_colls[0].clone())
     } else {
         for c in &read_colls {
-            if !get_allows_all(&hot.policy, &auth, &dotted(&dbname, c)) {
+            let cpol = dotted(&dbname, c);
+            if !get_allows_all(&hot.policy, &auth, &cpol)
+                || !hot.policy.allows_without_data(auth.as_ref(), &cpol, Method::List, None)
+            {
                 return err(
                     StatusCode::FORBIDDEN,
                     "multi-collection HQL scripts require unrestricted Get rules on read collections",
@@ -7490,11 +7595,13 @@ async fn hql_handler(
         None => rows,
         Some(coll) => {
             let pol = dotted(&dbname, coll);
-            // Fast path (#208): when Get admits every doc for this caller
-            // (public/auth/claim), skip the per-row Doc clone — same
-            // shortcut the join/explain handlers take. Doc-dependent
+            // Fast path (#208): when List+Get admit every doc for this
+            // caller (public/auth/claim), skip the per-row Doc clone —
+            // same shortcut the join/explain handlers take. Doc-dependent
             // rules (UidSelf/Fields) keep the per-row filter.
-            if get_allows_all(&hot.policy, &auth, &pol) {
+            if get_allows_all(&hot.policy, &auth, &pol)
+                && hot.policy.allows_without_data(auth.as_ref(), &pol, Method::List, None)
+            {
                 rows
             } else {
                 rows.into_iter()
@@ -7510,7 +7617,8 @@ async fn hql_handler(
                             })
                             .unwrap_or_default();
                         let doc = Doc { id, data };
-                        hot.policy.allow(auth.as_ref(), &pol, Method::Get, Some(&doc))
+                        hot.policy.allow(auth.as_ref(), &pol, Method::List, Some(&doc))
+                            && hot.policy.allow(auth.as_ref(), &pol, Method::Get, Some(&doc))
                     })
                     .collect()
             }
@@ -7552,7 +7660,9 @@ async fn explain_handler(
         return forbidden();
     }
     let stored = stored(&collection);
-    if !get_allows_all(&hot.policy, &auth, &pol) {
+    if !get_allows_all(&hot.policy, &auth, &pol)
+        || !hot.policy.allows_without_data(auth.as_ref(), &pol, Method::List, None)
+    {
         return forbidden();
     }
     match dbh.engine_explain(&stored, &body.options).await {
@@ -7786,12 +7896,23 @@ async fn traverse_search(
     let opts = traverse_opts_from(&body.node_match, &body.edge_type, &body.edge_match, body.include_path, body.include_via);
     match dbh.traverse_search(&stored, &body.start_id, direction, body.edge.as_deref(), body.via.as_deref(), body.weight.as_deref(), max_depth, k, &opts).await {
         Ok(mut hits) => {
-            if !get_allows_all(&hot.policy, &auth, &pol) {
-                let mut fast_cache: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+            if !get_allows_all(&hot.policy, &auth, &pol)
+                || !hot.policy.allows_without_data(auth.as_ref(), &pol, Method::List, None)
+            {
+                let mut fast_cache: std::collections::HashMap<String, (bool, bool)> =
+                    std::collections::HashMap::new();
                 hits.retain(|h| {
                     let hpol = dotted(&dbname, &h.collection);
-                    let fast = *fast_cache.entry(h.collection.clone()).or_insert_with(|| get_allows_all(&hot.policy, &auth, &hpol));
-                    fast || hot.policy.allow(auth.as_ref(), &hpol, Method::Get, Some(&h.doc))
+                    let (get_fast, list_fast) = *fast_cache
+                        .entry(h.collection.clone())
+                        .or_insert_with(|| {
+                            (
+                                get_allows_all(&hot.policy, &auth, &hpol),
+                                hot.policy.allows_without_data(auth.as_ref(), &hpol, Method::List, None),
+                            )
+                        });
+                    (list_fast || hot.policy.allow(auth.as_ref(), &hpol, Method::List, Some(&h.doc)))
+                        && (get_fast || hot.policy.allow(auth.as_ref(), &hpol, Method::Get, Some(&h.doc)))
                 });
             }
             Json(serde_json::json!(hits)).into_response()
@@ -7849,12 +7970,23 @@ async fn simple_paths(
     let opts = traverse_opts_from(&body.node_match, &body.edge_type, &body.edge_match, body.include_path, body.include_via);
     match dbh.simple_paths(&stored, &body.start_id, direction, body.edge.as_deref(), body.via.as_deref(), body.weight.as_deref(), max_depth, k, &opts).await {
         Ok(mut hits) => {
-            if !get_allows_all(&hot.policy, &auth, &pol) {
-                let mut fast_cache: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+            if !get_allows_all(&hot.policy, &auth, &pol)
+                || !hot.policy.allows_without_data(auth.as_ref(), &pol, Method::List, None)
+            {
+                let mut fast_cache: std::collections::HashMap<String, (bool, bool)> =
+                    std::collections::HashMap::new();
                 hits.retain(|h| {
                     let hpol = dotted(&dbname, &h.collection);
-                    let fast = *fast_cache.entry(h.collection.clone()).or_insert_with(|| get_allows_all(&hot.policy, &auth, &hpol));
-                    fast || hot.policy.allow(auth.as_ref(), &hpol, Method::Get, Some(&h.doc))
+                    let (get_fast, list_fast) = *fast_cache
+                        .entry(h.collection.clone())
+                        .or_insert_with(|| {
+                            (
+                                get_allows_all(&hot.policy, &auth, &hpol),
+                                hot.policy.allows_without_data(auth.as_ref(), &hpol, Method::List, None),
+                            )
+                        });
+                    (list_fast || hot.policy.allow(auth.as_ref(), &hpol, Method::List, Some(&h.doc)))
+                        && (get_fast || hot.policy.allow(auth.as_ref(), &hpol, Method::Get, Some(&h.doc)))
                 });
             }
             Json(serde_json::json!(hits)).into_response()
@@ -7918,7 +8050,9 @@ async fn graph_analysis(
     }
     let stored = stored(&collection);
     let opts = traverse_opts_from(&body.node_match, &body.edge_type, &body.edge_match, false, false);
-    if !get_allows_all(&hot.policy, &auth, &pol) {
+    if !get_allows_all(&hot.policy, &auth, &pol)
+        || !hot.policy.allows_without_data(auth.as_ref(), &pol, Method::List, None)
+    {
         return forbidden();
     }
     match dbh.graph_analysis(&stored, &body.analysis, direction, body.edge.as_deref(), body.via.as_deref(), body.weight.as_deref(), &opts).await {
@@ -7994,8 +8128,13 @@ async fn hybrid_search(
     let result = dispatch_hybrid_search(&dbh, &stored, &body.text_field, &body.text_query, &body.vec_field, query, k, body.rrf_k.unwrap_or(0), body.filters).await;
     match result {
         Ok(mut hits) => {
-            if !get_allows_all(&hot.policy, &auth, &pol) {
-                hits.retain(|h| hot.policy.allow(auth.as_ref(), &pol, Method::Get, Some(&h.doc)));
+            let get_fast = get_allows_all(&hot.policy, &auth, &pol);
+            let list_fast = hot.policy.allows_without_data(auth.as_ref(), &pol, Method::List, None);
+            if !get_fast || !list_fast {
+                hits.retain(|h| {
+                    (list_fast || hot.policy.allow(auth.as_ref(), &pol, Method::List, Some(&h.doc)))
+                        && (get_fast || hot.policy.allow(auth.as_ref(), &pol, Method::Get, Some(&h.doc)))
+                });
             }
             Json(serde_json::json!(hits)).into_response()
         }
@@ -8089,8 +8228,13 @@ async fn hybrid_search_text(
     let stored = stored(&collection);
     match dispatch_hybrid_search(&dbh, &stored, &body.text_field, &body.text, &body.vec_field, query, k, body.rrf_k.unwrap_or(0), body.filters).await {
         Ok(mut hits) => {
-            if !get_allows_all(&hot.policy, &auth, &pol) {
-                hits.retain(|h| hot.policy.allow(auth.as_ref(), &pol, Method::Get, Some(&h.doc)));
+            let get_fast = get_allows_all(&hot.policy, &auth, &pol);
+            let list_fast = hot.policy.allows_without_data(auth.as_ref(), &pol, Method::List, None);
+            if !get_fast || !list_fast {
+                hits.retain(|h| {
+                    (list_fast || hot.policy.allow(auth.as_ref(), &pol, Method::List, Some(&h.doc)))
+                        && (get_fast || hot.policy.allow(auth.as_ref(), &pol, Method::Get, Some(&h.doc)))
+                });
             }
             Json(serde_json::json!(hits)).into_response()
         }
@@ -8157,7 +8301,9 @@ async fn graph_pagerank(
     }
     let stored = stored(&collection);
     let seeds = body.seeds.unwrap_or_default();
-    if !get_allows_all(&hot.policy, &auth, &pol) {
+    if !get_allows_all(&hot.policy, &auth, &pol)
+        || !hot.policy.allows_without_data(auth.as_ref(), &pol, Method::List, None)
+    {
         return forbidden();
     }
     match dbh.graph_pagerank(&stored, &seeds, direction, body.edge.as_deref(), body.via.as_deref(), body.damping.unwrap_or(0.0), body.top.unwrap_or(0)).await {
@@ -8234,7 +8380,9 @@ async fn subgraph(
     };
     match result {
         Ok(mut value) => {
-            if !get_allows_all(&hot.policy, &auth, &pol) {
+            if !get_allows_all(&hot.policy, &auth, &pol)
+                || !hot.policy.allows_without_data(auth.as_ref(), &pol, Method::List, None)
+            {
                 let mut surviving: std::collections::HashSet<String> = std::collections::HashSet::new();
                 if let Some(nodes) = value.get_mut("nodes").and_then(|n| n.as_array_mut()) {
                     nodes.retain(|n| {
@@ -8252,9 +8400,9 @@ async fn subgraph(
                                 .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
                                 .unwrap_or_default(),
                         };
-                        let ok = hot
-                            .policy
-                            .allow(auth.as_ref(), &dotted(&dbname, &ncol), Method::Get, Some(&doc));
+                        let npol = dotted(&dbname, &ncol);
+                        let ok = hot.policy.allow(auth.as_ref(), &npol, Method::List, Some(&doc))
+                            && hot.policy.allow(auth.as_ref(), &npol, Method::Get, Some(&doc));
                         if ok {
                             surviving.insert(format!("{ncol}/{nid}"));
                         }
@@ -13177,6 +13325,149 @@ mod tests {
         let r = write_doc(st.clone(), None, "docs/d3".into(),
             serde_json::json!({"unit": "ops", "score": 1}), false, false, "default").await;
         assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// Row-level read + composed update (#243): `fields:` read sees the
+    /// stored doc (owner subset list, staff sees all, single GET judged
+    /// per row); the OR update rule strips status/amount from owners
+    /// but not from staff. `auth.uid` binds create ownership (#242).
+    #[tokio::test]
+    async fn row_level_read_and_update_composition() {
+        use axum::response::IntoResponse;
+        let (st, db) = rbw_state(
+            "[collections.orders]\nread = \"fields:buyer_id=auth.uid | claim:role=staff\"\ncreate = \"fields:buyer_id=auth.uid\"\nupdate = \"claim:role=staff | fields:buyer_id=auth.uid !status !amount\"\ndelete = \"claim:role=staff | fields:buyer_id=auth.uid\"\n",
+            "rowlevel243",
+        )
+        .await;
+        let alice = || {
+            Some(AuthContext {
+                uid: "local:alice".into(),
+                extra: Default::default(),
+            })
+        };
+        let staff = || {
+            Some(AuthContext {
+                uid: "local:s".into(),
+                extra: [("role".to_string(), serde_json::json!("staff"))]
+                    .into_iter()
+                    .collect(),
+            })
+        };
+        let order = |id: &str, buyer: &str| Doc {
+            id: id.into(),
+            data: [
+                ("buyer_id".to_string(), serde_json::json!(buyer)),
+                ("status".to_string(), serde_json::json!("paid")),
+                ("amount".to_string(), serde_json::json!(10)),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        db.set("orders", "o1", order("o1", "local:alice"), false).await.unwrap();
+        db.set("orders", "o2", order("o2", "local:bob"), false).await.unwrap();
+        async fn get(
+            st: AppState,
+            auth: Option<AuthContext>,
+            path: &str,
+        ) -> (StatusCode, serde_json::Value) {
+            let resp = get_or_list(
+                State(st),
+                Extension(auth),
+                Path(path.to_string()),
+                Query(std::collections::HashMap::new()),
+                HeaderMap::new(),
+            )
+            .await
+            .into_response();
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+        }
+        fn ids(v: &serde_json::Value) -> Vec<String> {
+            let mut out: Vec<String> = v
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|d| d.get("id").and_then(|x| x.as_str()).map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            out.sort();
+            out
+        }
+        // Single GET: own row 200, other's 403, staff 200, anon 403.
+        let (s, v) = get(st.clone(), alice(), "orders/o1").await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["buyer_id"], serde_json::json!("local:alice"));
+        let (s, _) = get(st.clone(), alice(), "orders/o2").await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        let (s, _) = get(st.clone(), staff(), "orders/o2").await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, _) = get(st.clone(), None, "orders/o1").await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        // LIST: owner sees only their row, staff sees all, anon denied.
+        let (s, v) = get(st.clone(), alice(), "orders").await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(ids(&v), vec!["o1".to_string()]);
+        let (s, v) = get(st.clone(), staff(), "orders").await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(ids(&v), vec!["o1".to_string(), "o2".to_string()]);
+        let (s, _) = get(st.clone(), None, "orders").await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        // Owner PATCH: status/amount stripped, other fields land.
+        ok_put(
+            write_doc(
+                st.clone(),
+                alice(),
+                "orders/o1".into(),
+                serde_json::json!({"status": "shipped", "amount": 999, "note": "mine"}),
+                true,
+                false,
+                "default",
+            )
+            .await,
+        );
+        let d1 = db.get("orders", "o1").await.unwrap().unwrap();
+        assert_eq!(d1.data.get("status"), Some(&serde_json::json!("paid")));
+        assert_eq!(d1.data.get("amount"), Some(&serde_json::json!(10)));
+        assert_eq!(d1.data.get("note"), Some(&serde_json::json!("mine")));
+        // Owner PATCH on someone else's row: denied, untouched.
+        let r = write_doc(
+            st.clone(),
+            alice(),
+            "orders/o2".into(),
+            serde_json::json!({"note": "nope"}),
+            true,
+            false,
+            "default",
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        let d2 = db.get("orders", "o2").await.unwrap().unwrap();
+        assert!(d2.data.get("note").is_none());
+        // Staff PATCH: financial/status fields land (outright branch).
+        ok_put(
+            write_doc(
+                st.clone(),
+                staff(),
+                "orders/o1".into(),
+                serde_json::json!({"status": "shipped"}),
+                true,
+                false,
+                "default",
+            )
+            .await,
+        );
+        let d1 = db.get("orders", "o1").await.unwrap().unwrap();
+        assert_eq!(d1.data.get("status"), Some(&serde_json::json!("shipped")));
+        // Create ownership binds auth.uid on the live policy (#242).
+        let pol = st.policy.get().await;
+        let mine: std::collections::HashMap<String, serde_json::Value> =
+            [("buyer_id".to_string(), serde_json::json!("local:alice"))].into_iter().collect();
+        let theirs: std::collections::HashMap<String, serde_json::Value> =
+            [("buyer_id".to_string(), serde_json::json!("local:bob"))].into_iter().collect();
+        assert!(pol.allow_fields(alice().as_ref(), "orders", Method::Create, &mine));
+        assert!(!pol.allow_fields(alice().as_ref(), "orders", Method::Create, &theirs));
     }
 
     /// Raw fragments splice verbatim; all-small takes the Json fast path.

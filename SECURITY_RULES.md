@@ -52,14 +52,27 @@ no owner checks, no tenant claims anywhere in the stack.
 | Authenticated-only | `read/write = "auth"` | `profiles`, user notifications |
 | Claim-gated | `claim:role=editor`, `claim:uid=self !role` | self-edit, role writes |
 | Field-validated | `fields:unit=auth.unit,score=int:0..100` | scoped + typed writes |
+| Row-level read | `fields:buyer_id=auth.uid \| claim:role=staff` | per-user transactional docs (orders, applications) |
+| Composed update | `claim:role=staff \| fields:buyer_id=auth.uid !status !amount` | staff edits financials, owners edit their mutable fields |
 | Admin-only | `deny` + UID allowlist (`admin_uids`) | `ai_configs`, credentials |
 | Internal collections | `__` prefix **not exposed** over HTTP (unless explicit) | `__users` (refresh tokens), audit |
 
 Claim/fields cost contract: attribute match, id-match, strips, and field
-conditionals evaluate on in-hand data (token claims + incoming/merged doc)
+conditionals evaluate on in-hand data (token claims + incoming/merged doc
+on writes, the already-fetched stored doc on reads/deletes)
 — no DB read is ever added by a rule. Ownership of *existing* docs needs
 no read either (id-match); only true change-detection would, and strip
 replaces it. `wstats allow` row must stay ~1µs class.
+
+Composition (#243): atoms join with whitespace-delimited `&` (AND, binds
+tighter) and `|` (OR); `!strip` tokens attach to the preceding atom.
+Evaluation is tri-state — a `fields:` branch with no data in hand defers
+to the per-doc/final-data check, so `read = "fields:<f>=auth.uid | …"`
+filters rows server-side on every list-shaped surface while no-data
+surfaces (schema/index/enumeration) still deny fields-bearing slots.
+`auth.uid` resolves to the token uid (no user-doc mirroring needed).
+In an OR update rule, an outright branch (staff) writes everything;
+strips bind only the branches that admit the caller through data.
 Strip scope (#49): strips apply to the **incoming delta** only — the
 writer can neither set nor delete a stripped field, but stored values
 survive merge writes and are carried over on replace (which disables
