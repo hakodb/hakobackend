@@ -71,6 +71,9 @@ to the per-doc/final-data check, so `read = "fields:<f>=auth.uid | …"`
 filters rows server-side on every list-shaped surface while no-data
 surfaces (schema/index/enumeration) still deny fields-bearing slots.
 `auth.uid` resolves to the token uid (no user-doc mirroring needed).
+EqLit values may be double-quoted (`status="Menunggu Verifikasi"`) to
+carry whitespace, commas and operator characters; quoted literals are
+always strings, and malformed quoting fails loud at load.
 In an OR update rule, an outright branch (staff) writes everything;
 strips bind only the branches that admit the caller through data.
 Strip scope (#49): strips apply to the **incoming delta** only — the

@@ -12,7 +12,9 @@
 #   final data (incoming/merged); on read slots they judge the STORED doc
 #   (row-level read: rows are visible only when the conditions hold).
 #   f=auth.attr (caller-attr equality; auth.uid = token uid),
-#   f=int:min..max (range), f=literal (int/float/bool/string equality).
+#   f=int:min..max (range), f=literal (int/float/bool/string equality),
+#   f="quoted literal" (always a string; may contain spaces, commas and
+#   & | — e.g. status="Menunggu Verifikasi").
 # Trailing " !field" strips fields from the writer's delta
 # (anti-escalation): stored values survive merge/replace (#49).
 

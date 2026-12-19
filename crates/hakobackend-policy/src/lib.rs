@@ -98,16 +98,18 @@ impl Rule {
         Some(Rule::Claim { field: field.to_string(), values, strip })
     }
 
-    /// Parse one `fields:...` atom (single whitespace token): comma-
-    /// separated conditions (AND). `None` = malformed. Items:
-    /// `f=auth.a` (caller-attr equality), `f=int:min..max` (range),
-    /// `f=literal` (int→float→bool→string equality).
+    /// Parse one `fields:...` atom (single quote-aware token): comma-
+    /// separated conditions (AND; commas inside quotes are data).
+    /// `None` = malformed. Items: `f=auth.a` (caller-attr equality),
+    /// `f=int:min..max` (range), `f=literal` (int→float→bool→string
+    /// equality), `f="quoted literal"` (always a string; may carry
+    /// whitespace/commas/operators, `\"`/`\\` escapes — #245).
     fn parse_fields_head(body: &str, strip: Vec<String>) -> Option<Rule> {
         if body.is_empty() || strip.iter().any(|s| s.is_empty()) {
             return None;
         }
         let mut conds = Vec::new();
-        for item in body.split(',') {
+        for item in split_commas(body) {
             let (field, rhs) = item.split_once('=')?;
             if field.is_empty() {
                 return None;
@@ -124,6 +126,13 @@ impl Rule {
                     return None;
                 }
                 conds.push(FieldCond::IntRange { field: field.to_string(), min, max });
+            } else if rhs.starts_with('"') {
+                // Quoted literal (#245): always a string; malformed
+                // quoting rejects the whole atom (loud / fail-closed).
+                conds.push(FieldCond::EqLit {
+                    field: field.to_string(),
+                    value: serde_json::Value::String(unquote_lit(rhs)?),
+                });
             } else {
                 conds.push(FieldCond::EqLit { field: field.to_string(), value: parse_lit(rhs) });
             }
@@ -138,21 +147,23 @@ impl Rule {
 /// Strict rule-expression parser (#243): atoms `public|auth|deny`,
 /// `claim:...`, `fields:...` composed with whitespace-delimited `&`
 /// (AND, binds tighter) and `|` (OR); `!strip` tokens attach to the
-/// atom they follow. A lone unknown atom stays Deny (legacy typo =
+/// atom they follow. Tokenization is quote-aware (#245): whitespace
+/// inside a double-quoted literal does not split tokens. A lone
+/// unknown atom stays Deny (legacy typo =
 /// fail-closed, silent); malformed claim/fields atoms and any broken
 /// composition (dangling/duplicate operators, strips on
 /// public/auth/deny, unknown atoms inside a composition) are `Err` —
 /// loud at load via `Deserialize`, Deny via `From`.
 fn parse_rule_strict(s: &str) -> Result<Rule, String> {
-    let toks: Vec<&str> = s.split_whitespace().collect();
+    let toks = tokenize_rule(s);
     if toks.is_empty() {
         return Ok(Rule::Deny);
     }
-    let has_op = toks.iter().any(|t| *t == "&" || *t == "|");
+    let has_op = toks.iter().any(|t| t == "&" || t == "|");
     if !has_op {
         // Legacy shape: one atom plus optional `!strip` tail tokens.
         let (head, tail) = toks.split_at(1);
-        let head = head[0];
+        let head = head[0].as_str();
         if is_removed_atom(head) {
             return Err(removed_rule_msg(head));
         }
@@ -178,18 +189,18 @@ fn parse_rule_strict(s: &str) -> Result<Rule, String> {
             _ => Ok(Rule::Deny),
         };
     }
-    // Composition: recursive descent over whitespace tokens.
+    // Composition: recursive descent over quote-aware tokens.
     struct P<'a> {
-        toks: Vec<&'a str>,
+        toks: Vec<String>,
         i: usize,
         src: &'a str,
     }
     impl<'a> P<'a> {
-        fn peek(&self) -> Option<&'a str> {
-            self.toks.get(self.i).copied()
+        fn peek(&self) -> Option<&str> {
+            self.toks.get(self.i).map(|t| t.as_str())
         }
-        fn bump(&mut self) -> Option<&'a str> {
-            let t = self.peek();
+        fn bump(&mut self) -> Option<String> {
+            let t = self.toks.get(self.i).cloned();
             if t.is_some() {
                 self.i += 1;
             }
@@ -227,26 +238,28 @@ fn parse_rule_strict(s: &str) -> Result<Rule, String> {
             if tok == "&" || tok == "|" || tok.starts_with('!') {
                 return Err(self.malformed());
             }
-            if is_removed_atom(tok) {
-                return Err(removed_rule_msg(tok));
+            if is_removed_atom(&tok) {
+                return Err(removed_rule_msg(&tok));
             }
             let mut strip: Vec<String> = Vec::new();
-            while let Some(t) = self.peek() {
-                match t.strip_prefix('!') {
-                    Some(name) if !name.is_empty() => {
-                        strip.push(name.to_string());
-                        self.i += 1;
-                    }
-                    Some(_) => return Err(self.malformed()),
-                    None => break,
+            while let Some(name) = self
+                .toks
+                .get(self.i)
+                .and_then(|t| t.strip_prefix('!'))
+                .map(|n| n.to_string())
+            {
+                if name.is_empty() {
+                    return Err(self.malformed());
                 }
+                strip.push(name);
+                self.i += 1;
             }
-            match tok {
+            match tok.as_str() {
                 "public" | "auth" | "deny" => {
                     if !strip.is_empty() {
                         return Err(self.malformed());
                     }
-                    Ok(match tok {
+                    Ok(match tok.as_str() {
                         "public" => Rule::Public,
                         "auth" => Rule::Auth,
                         _ => Rule::Deny,
@@ -276,6 +289,83 @@ fn removed_rule_msg(tok: &str) -> String {
     format!(
         "rule '{tok}' removed: single-user backend has public|auth|deny|claim:|fields: (& | composition) only"
     )
+}
+
+/// Quote-aware rule tokenizer (#245): whitespace separates tokens only
+/// outside double quotes; `\"` and `\\` escape inside quotes. Quote
+/// characters stay in the token text (the fields parser interprets
+/// them); an unterminated quote runs to end-of-input and the resulting
+/// atom then fails its parser (loud at load, Deny via `From`).
+fn tokenize_rule(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote = false;
+    let mut escaped = false;
+    for c in s.chars() {
+        if c == '"' && !escaped {
+            in_quote = !in_quote;
+            cur.push(c);
+        } else if c.is_whitespace() && !in_quote {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(c);
+        }
+        escaped = c == '\\' && !escaped;
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Split a `fields:` body on commas outside double quotes (#245), so a
+/// quoted literal may carry commas (and operator characters) as data.
+fn split_commas(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote = false;
+    let mut escaped = false;
+    for c in body.chars() {
+        if c == '"' && !escaped {
+            in_quote = !in_quote;
+            cur.push(c);
+        } else if c == ',' && !in_quote {
+            out.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+        escaped = c == '\\' && !escaped;
+    }
+    out.push(cur);
+    out
+}
+
+/// Unquote a `"..."` EqLit literal (#245): inner text with `\"`/`\\`
+/// unescaped (other `\x` pairs keep both chars). `None` = malformed:
+/// missing surrounding quotes, an unescaped inner quote, or a dangling
+/// escape at the end.
+fn unquote_lit(rhs: &str) -> Option<String> {
+    let inner = rhs.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::new();
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return None,
+            '\\' => match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => return None,
+            },
+            _ => out.push(c),
+        }
+    }
+    Some(out)
 }
 
 /// Literal parser for field conditions: int → float → bool → string.
@@ -1612,6 +1702,7 @@ mod tests {
         let ob = buyer_doc("o2", "local:bob");
         assert!(p.allow(Some(&alice), "orders", Method::Get, Some(&oa)));
         assert!(!p.allow(Some(&alice), "orders", Method::Get, Some(&ob)));
+        assert!(p.allow(Some(&bob), "orders", Method::Get, Some(&ob)));
         assert!(p.allow(Some(&staff), "orders", Method::Get, Some(&oa)));
         assert!(p.allow(Some(&staff), "orders", Method::Get, Some(&ob)));
         assert!(!p.allow(None, "orders", Method::Get, Some(&oa)));
@@ -1762,5 +1853,69 @@ mod tests {
         one.extra.insert("role".into(), json!("editor"));
         assert!(!p.allow_hql(Some(&one), "default"));
         assert!(PolicyFile::load_str("[hql]\nexecute = \"claim:role=editor | fields:x=1\"\n").is_err());
+    }
+
+    /// Quoted EqLit literals (#245): values may carry whitespace, commas
+    /// and operator characters; quoted always means JSON string.
+    #[test]
+    fn fields_quoted_literals() {
+        let p = policy(
+            "[collections.orders]\ncreate = \"fields:buyer_id=auth.uid,status=\\\"Menunggu Verifikasi\\\"\"\n",
+        );
+        let alice = auth("local:alice");
+        let good = map(&[
+            ("buyer_id", json!("local:alice")),
+            ("status", json!("Menunggu Verifikasi")),
+        ]);
+        assert!(p.allow_fields(Some(&alice), "orders", Method::Create, &good));
+        let mut bad = good.clone();
+        bad.insert("status".into(), json!("Lunas"));
+        assert!(!p.allow_fields(Some(&alice), "orders", Method::Create, &bad));
+        // Commas and operator chars inside quotes are data, not syntax.
+        let p = policy("[collections.d]\ncreate = \"fields:note=\\\"a,b & c | d\\\",n=int:1..9\"\n");
+        let with = |note: &str| {
+            map(&[("note", json!(note)), ("n", json!(5))])
+        };
+        assert!(p.allow_fields(None, "d", Method::Create, &with("a,b & c | d")));
+        assert!(!p.allow_fields(None, "d", Method::Create, &with("a")));
+        // Escapes: \" and \\ inside quotes.
+        let p = policy("[collections.d]\ncreate = \"fields:note=\\\"say \\\\\\\"hi\\\\\\\" \\\\\\\\ ok\\\"\"\n");
+        let said = map(&[("note", json!("say \"hi\" \\ ok"))]);
+        assert!(p.allow_fields(None, "d", Method::Create, &said));
+        // Empty quoted literal matches only the empty string.
+        let p = policy("[collections.d]\ncreate = \"fields:note=\\\"\\\"\"\n");
+        assert!(p.allow_fields(None, "d", Method::Create, &map(&[("note", json!(""))])));
+        assert!(!p.allow_fields(None, "d", Method::Create, &map(&[("note", json!("x"))])));
+        // Quoted is a string even when it looks numeric.
+        let p = policy("[collections.d]\ncreate = \"fields:code=\\\"42\\\"\"\n");
+        assert!(p.allow_fields(None, "d", Method::Create, &map(&[("code", json!("42"))])));
+        assert!(!p.allow_fields(None, "d", Method::Create, &map(&[("code", json!(42))])));
+        // Quoted literal inside a composition stays one atom.
+        let p = policy(
+            "[collections.d]\nread = \"claim:role=staff | fields:status=\\\"In Progress\\\"\"\n",
+        );
+        let doc = Doc {
+            id: "d1".into(),
+            data: [("status".to_string(), json!("In Progress"))].into_iter().collect(),
+        };
+        assert!(p.allow(None, "d", Method::Get, Some(&doc)));
+    }
+
+    /// Malformed quoted literals fail loud at load / closed in From;
+    /// unquoted space-bearing values stay malformed (loud), as before.
+    #[test]
+    fn fields_quoted_malformed_loud() {
+        for bad in [
+            "fields:status=\"unterminated",
+            "fields:status=\"a\"b\"",
+            "fields:status=Menunggu Verifikasi",
+            "fields:status=\"a\\\"",
+        ] {
+            // TOML-escape the rule text for embedding in a basic string.
+            let esc = bad.replace('\\', "\\\\").replace('"', "\\\"");
+            let toml = format!("[collections.p]\ncreate = \"{esc}\"\n");
+            assert!(PolicyFile::load_str(&toml).is_err(), "{bad} must reject");
+            assert_eq!(Rule::from(bad.to_string()), Rule::Deny, "{bad} must fail closed");
+        }
     }
 }
