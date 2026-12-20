@@ -14,6 +14,8 @@
 //! - `auth.register` — self-service signup (ok=false when closed/failed)
 //! - `auth.logout` — session killed (body or cookie path noted)
 //! - `admin.reload` — config hot-reload (ok + changed surface summary)
+//! - `admin.user.attrs` — privileged identity-attr update (#249: actor,
+//!   target, field NAMES only, ok verdict — never values)
 //! - `policy.reload` — policy file auto-reload (ok/fail)
 //!
 //! Fields: `ts` (rfc3339 utc), `ev`, plus event-specific keys. Never
@@ -271,6 +273,24 @@ pub fn policy_reload(path: &str, ok: bool) {
         &[("path", path.into()), ("ok", ok.to_string())],
     );
 }
+/// Privileged user-attribute update (#249): actor, target, ip, the
+/// field NAMES touched (sorted by the caller's map order), and the
+/// verdict — never the values (attr values can be sensitive in some
+/// deployments, and the names alone reconstruct who promoted whom).
+pub fn admin_user_attrs(admin: &str, target: &str, ip: &str, fields: &[String], ok: bool, detail: &str) {
+    emit(
+        "admin.user.attrs",
+        &[
+            ("admin", admin.into()),
+            ("target", target.into()),
+            ("ip", ip.into()),
+            ("fields", fields.join(",")),
+            ("ok", ok.to_string()),
+            ("detail", detail.into()),
+        ],
+    );
+}
+
 /// `__backend` config section reads/writes/removals (admin API): the DB now
 /// carries server config, so every touch gets a trail — including reads
 /// (the docs hold secrets) and rejected attempts.

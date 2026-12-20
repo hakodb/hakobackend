@@ -64,6 +64,15 @@ Names that are not available (phases B/C) **fail fast at startup**, never bypass
      flushes the cache (new allowlist). Best-effort: a db hiccup never
      fails a verified request.
 
+   **Privileged promotion (#249):** registration strips attrs (accounts
+   are born claimless), so promotion is an admin act:
+   `PATCH /api/admin/users/{id}/attrs` (`admin_uids`-gated, audited as
+   `admin.user.attrs` with field names only) writes allowlisted
+   `[identity].attrs` fields onto the local user doc — `password_hash`
+   is never writable through it, empty values clear. Local tokens pick
+   the claims up at the next login/refresh (the existing minting read);
+   already-issued access tokens keep their claims until expiry.
+
 ## 4. Declarative mapping file (`--auth ./custom.toml`)
 
 ```toml

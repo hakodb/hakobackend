@@ -393,6 +393,50 @@ impl LocalAuth {
         self.db.insert(self.users(), Doc { id, data }).await.map_err(internal)
     }
 
+    /// Privileged attribute update (#249): set/clear allowlisted
+    /// `[identity].attrs` fields on an existing local user doc (the
+    /// admin-promotion path; registration stays claimless). `None`
+    /// clears the field so the next issuance mints no claim for it.
+    /// Only allowlisted fields are writable — `password_hash` is
+    /// rejected even if a deployment mislists it (a hash must never
+    /// ride a token). Other doc fields (hash, email, profile) are
+    /// preserved untouched. Errors: BadRequest (empty update,
+    /// non-writable field), NotFound (no such user).
+    pub async fn admin_set_attrs(
+        &self,
+        raw_id: &str,
+        updates: &[(String, Option<String>)],
+    ) -> Result<Doc, AppError> {
+        if updates.is_empty() {
+            return Err(AppError::BadRequest("no attrs to update".into()));
+        }
+        for (field, _) in updates {
+            if field == PASSWORD_FIELD || !self.identity.attrs.contains(field) {
+                return Err(AppError::BadRequest(format!(
+                    "field is not an updatable identity attr: {field}"
+                )));
+            }
+        }
+        let mut doc = self
+            .db
+            .get(self.users(), raw_id)
+            .await
+            .map_err(internal)?
+            .ok_or(AppError::NotFound)?;
+        for (field, value) in updates {
+            match value {
+                Some(v) => {
+                    doc.data.insert(field.clone(), serde_json::Value::String(v.clone()));
+                }
+                None => {
+                    doc.data.remove(field);
+                }
+            }
+        }
+        self.db.set(self.users(), raw_id, doc.clone(), false).await.map_err(internal)?;
+        Ok(doc)
+    }
+
     pub async fn login(
         &self,
         login: &str,
@@ -1273,6 +1317,62 @@ mod tests {
         let claims = a.verify(&tokens.access_jwt).await.unwrap();
         assert_eq!(claims.extra.get("role").and_then(|v| v.as_str()), Some("staf"));
         assert!(claims.extra.get("secret").is_none());
+    }
+
+    /// Privileged attr update (#249): allowlist-only writes, clear
+    /// semantics, password_hash hard-rejected even when mislisted.
+    #[tokio::test]
+    async fn admin_set_attrs_allowlist_clear_and_guards() {
+        let db: Arc<dyn Database> = Arc::new(FakeDb::new());
+        let a = {
+            let _g = ENV_LOCK.lock().unwrap();
+            std::env::set_var("UB_LOCAL_JWT_SECRET", "0123456789abcdef0123456789abcdef");
+            let cfg = LocalConfig::from_env().unwrap();
+            std::env::remove_var("UB_LOCAL_JWT_SECRET");
+            Arc::new(LocalAuth {
+                cfg,
+                db,
+                identity: Identity {
+                    users_collection: "users".into(),
+                    // password_hash deliberately mislisted: still unwritable.
+                    attrs: vec!["role".into(), "unit".into(), "password_hash".into()],
+                },
+                dpop_mode: std::sync::Mutex::new(DpopMode::Off),
+                dpop_replay: std::sync::Mutex::new(dpop::ReplayCache::default()),
+                webhook_last: std::sync::Mutex::new(std::collections::HashMap::new()),
+            })
+        };
+        a.register(Some("siti".into()), None, "rahasia123", HashMap::new()).await.unwrap();
+        // Set: stored, other fields (hash) preserved, next login mints it.
+        let doc = a
+            .admin_set_attrs("siti", &[("role".into(), Some("admin".into()))])
+            .await
+            .unwrap();
+        assert_eq!(doc.data.get("role").and_then(|v| v.as_str()), Some("admin"));
+        assert!(doc.data.contains_key("password_hash"), "hash untouched");
+        let (ctx, _) = a.login("siti", "rahasia123", None).await.unwrap();
+        assert_eq!(ctx.extra.get("role").and_then(|v| v.as_str()), Some("admin"));
+        // Clear: field gone from the doc, next login mints no claim.
+        a.admin_set_attrs("siti", &[("role".into(), None)]).await.unwrap();
+        let (ctx, _) = a.login("siti", "rahasia123", None).await.unwrap();
+        assert!(ctx.extra.get("role").is_none());
+        // Guards.
+        assert!(matches!(
+            a.admin_set_attrs("siti", &[("secret".into(), Some("x".into()))]).await,
+            Err(AppError::BadRequest(_))
+        ));
+        assert!(matches!(
+            a.admin_set_attrs("siti", &[("password_hash".into(), Some("x".into()))]).await,
+            Err(AppError::BadRequest(_))
+        ));
+        assert!(matches!(
+            a.admin_set_attrs("ghost", &[("role".into(), Some("admin".into()))]).await,
+            Err(AppError::NotFound)
+        ));
+        assert!(matches!(
+            a.admin_set_attrs("siti", &[]).await,
+            Err(AppError::BadRequest(_))
+        ));
     }
 
     #[test]
