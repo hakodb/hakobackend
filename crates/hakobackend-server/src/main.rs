@@ -1339,6 +1339,7 @@ fn build_router(state: AppState, allowed_hosts: Vec<String>, compress_cfg: bool)
         .route("/api/admin/cluster/health", get(admin_cluster_health))
         .route("/api/admin/cluster/promote", post(admin_cluster_promote))
         .route("/api/admin/audit", get(admin_audit_read))
+        .route("/api/admin/users/{id}/attrs", axum::routing::patch(admin_user_attrs))
         .route("/api/admin/engine/effective-config", get(admin_effective_config))
         .route("/api/admin/engine/indexes-ready", get(admin_indexes_ready))
         .route("/api/admin/collection-stats", get(admin_collection_stats))
@@ -3152,6 +3153,90 @@ async fn admin_audit_read(
         limit,
     );
     Json(rows.iter().map(|e| e.to_json()).collect::<Vec<_>>()).into_response()
+}
+
+/// Privileged user-attribute update (#249; Phase 3 of #186): set/clear
+/// allowlisted `[identity].attrs` fields on a local user doc so the
+/// next login/refresh mints the claims — promotion without an offline
+/// edit of the data directory. `admin_uids`-gated like every
+/// `/api/admin/*` route; EVERY call (incl. rejections) lands in the
+/// audit stream with field names only, never values. `{id}` is the
+/// raw local user id or the `local:`-prefixed uid. Writes go through
+/// the local issuer's own db handle (identity is single-issuer;
+/// `?db=` does not select here). Empty string / null clears a claim.
+async fn admin_user_attrs(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Extension(auth): Extension<Option<AuthContext>>,
+    Path(id): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    let ip = audit_ip(&headers, s.limits.trust_proxy);
+    let actor = auth.as_ref().map(|a| a.uid.clone()).unwrap_or_default();
+    let raw = id.strip_prefix("local:").unwrap_or(id.as_str()).to_string();
+    let target = format!("local:{raw}");
+    macro_rules! fail {
+        ($status:expr, $msg:expr, $detail:expr, $fields:expr) => {{
+            audit::admin_user_attrs(&actor, &target, &ip, $fields, false, $detail);
+            err($status, $msg)
+        }};
+    }
+    if !is_admin(auth.as_ref(), &s.admin_uids) {
+        return fail!(StatusCode::FORBIDDEN, "Permission denied by policy", "forbidden", &[]);
+    }
+    let local = match local_or_400(&s).await {
+        Ok(l) => l,
+        Err(r) => {
+            audit::admin_user_attrs(&actor, &target, &ip, &[], false, "local-off");
+            return r;
+        }
+    };
+    if !hakobackend_core::valid_doc_id(&raw) {
+        return fail!(StatusCode::BAD_REQUEST, "invalid user id", "bad-id", &[]);
+    }
+    let Some(obj) = body.as_object() else {
+        return fail!(StatusCode::BAD_REQUEST, "body requires an attrs object", "bad-body", &[]);
+    };
+    if obj.is_empty() {
+        return fail!(StatusCode::BAD_REQUEST, "no attrs to update", "empty", &[]);
+    }
+    let mut updates: Vec<(String, Option<String>)> = Vec::with_capacity(obj.len());
+    let mut names: Vec<String> = Vec::with_capacity(obj.len());
+    for (k, v) in obj {
+        names.push(k.clone());
+        match v {
+            serde_json::Value::String(s) if !s.is_empty() => {
+                updates.push((k.clone(), Some(s.clone())));
+            }
+            serde_json::Value::String(_) | serde_json::Value::Null => {
+                updates.push((k.clone(), None));
+            }
+            _ => {
+                return fail!(
+                    StatusCode::BAD_REQUEST,
+                    format!("attr {k} must be a string or null"),
+                    "bad-value",
+                    &names
+                );
+            }
+        }
+    }
+    match local.admin_set_attrs(&raw, &updates).await {
+        Ok(_) => {
+            audit::admin_user_attrs(&actor, &target, &ip, &names, true, "applied");
+            let mut attrs = serde_json::Map::new();
+            for (k, v) in &updates {
+                attrs.insert(k.clone(), serde_json::Value::String(v.clone().unwrap_or_default()));
+            }
+            Json(serde_json::json!({ "uid": target, "attrs": attrs })).into_response()
+        }
+        Err(e) => fail!(
+            StatusCode::from_u16(e.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            e.to_string(),
+            "rejected",
+            &names
+        ),
+    }
 }
 
 async fn admin_effective_config(
@@ -13382,6 +13467,118 @@ mod tests {
         assert_eq!(r.status(), StatusCode::FORBIDDEN);
         let d1 = db.get("orders", "o1").await.unwrap().unwrap();
         assert_eq!(d1.data.get("status"), Some(&serde_json::json!("Menunggu Verifikasi")));
+    }
+
+    /// Privileged attr promotion end to end (#249): admin promotes alice
+    /// via PATCH /api/admin/users/{id}/attrs; her next login mints the
+    /// claim. Non-admins 403, non-allowlisted fields 400 (doc untouched),
+    /// empty string clears, audit carries field names only, never values.
+    #[tokio::test]
+    async fn admin_user_attrs_promotion_end_to_end() {
+        use tower::ServiceExt;
+        let (mut st, raw) = rbw_state("[defaults]\nread = \"public\"\nwrite = \"public\"\n", "attrs249").await;
+        let local = hakobackend_auth_local::LocalAuth::build_for_test(
+            raw.clone(),
+            Identity {
+                users_collection: "users".into(),
+                attrs: vec!["role".into()],
+            },
+        );
+        let chain = hakobackend_auth_core::AuthChain {
+            providers: vec![local.clone() as Arc<dyn hakobackend_core::AuthProvider>],
+            mapping: Default::default(),
+            provider_mappings: std::collections::HashMap::new(),
+        };
+        *st.auth.write().await = Arc::new(chain);
+        *st.local.write().await = Some(local);
+        st.local_token_response = true;
+        st.admin_uids = Arc::new(vec!["local:boss".into()]);
+        st.limits = Arc::new(LimitLayers {
+            global: Arc::new(hakobackend_ratelimit::Limiter::new(hakobackend_ratelimit::Quota::per_minute(100_000, 100_000))),
+            auth: Arc::new(hakobackend_ratelimit::Limiter::new(hakobackend_ratelimit::Quota::per_minute(100_000, 100_000))),
+            trust_proxy: false,
+        });
+        st.hot_cache.invalidate().await;
+        let app = build_router(st.clone(), vec![], false);
+        async fn call(app: Router, method: &str, uri: &str, bearer: Option<&str>, body: Option<serde_json::Value>) -> (StatusCode, serde_json::Value) {
+            let mut b = Request::builder().method(method).uri(uri);
+            if let Some(t) = bearer {
+                b = b.header("authorization", format!("Bearer {t}"));
+            }
+            let req = match body {
+                Some(v) => b.header("content-type", "application/json").body(axum::body::Body::from(v.to_string())).unwrap(),
+                None => b.body(axum::body::Body::empty()).unwrap(),
+            };
+            let res = app.oneshot(req).await.unwrap();
+            let status = res.status();
+            let bytes = axum::body::to_bytes(res.into_body(), 65536).await.unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+        }
+        let login_token = |app: Router, id: &'static str| {
+            let app = app.clone();
+            async move {
+                let (s, v) = call(app, "POST", "/api/auth/login", None, Some(serde_json::json!({"login": id, "password": "password123"}))).await;
+                assert_eq!(s, StatusCode::OK, "login {id}");
+                v["access_token"].as_str().unwrap().to_string()
+            }
+        };
+        for id in ["boss", "alice"] {
+            let (s, _) = call(app.clone(), "POST", "/api/auth/register", None, Some(serde_json::json!({"id": id, "password": "password123"}))).await;
+            assert!(s == StatusCode::OK || s == StatusCode::CREATED, "register {id}: {s}");
+        }
+        let tok_boss = login_token(app.clone(), "boss").await;
+        let tok_a1 = login_token(app.clone(), "alice").await;
+        // Born claimless.
+        let (s, v) = call(app.clone(), "GET", "/api/auth/me", Some(&tok_a1), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(v["extra"].get("role").is_none(), "claimless at birth: {v}");
+        // Non-admin cannot promote (even herself).
+        let (s, _) = call(app.clone(), "PATCH", "/api/admin/users/alice/attrs", Some(&tok_a1), Some(serde_json::json!({"role": "admin"}))).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        // Anonymous neither.
+        let (s, _) = call(app.clone(), "PATCH", "/api/admin/users/alice/attrs", None, Some(serde_json::json!({"role": "admin"}))).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        // Non-allowlisted fields and bad value types reject, doc untouched.
+        for bad in [
+            serde_json::json!({"password_hash": "x"}),
+            serde_json::json!({"email_verified": "true"}),
+            serde_json::json!({"role": 42}),
+            serde_json::json!({}),
+        ] {
+            let (s, _) = call(app.clone(), "PATCH", "/api/admin/users/alice/attrs", Some(&tok_boss), Some(bad)).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "bad attrs body must reject");
+        }
+        // Missing target 404s.
+        let (s, _) = call(app.clone(), "PATCH", "/api/admin/users/ghost/attrs", Some(&tok_boss), Some(serde_json::json!({"role": "admin"}))).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        // Promote: response echoes applied attrs immediately.
+        let (s, v) = call(app.clone(), "PATCH", "/api/admin/users/alice/attrs", Some(&tok_boss), Some(serde_json::json!({"role": "admin"}))).await;
+        assert_eq!(s, StatusCode::OK, "promote: {v}");
+        assert_eq!(v["uid"], serde_json::json!("local:alice"));
+        assert_eq!(v["attrs"]["role"], serde_json::json!("admin"));
+        // Next login mints the claim; the pre-promotion token does not.
+        let (s, v) = call(app.clone(), "GET", "/api/auth/me", Some(&tok_a1), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(v["extra"].get("role").is_none(), "old token unchanged: {v}");
+        let tok_a2 = login_token(app.clone(), "alice").await;
+        let (s, v) = call(app.clone(), "GET", "/api/auth/me", Some(&tok_a2), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["extra"]["role"], serde_json::json!("admin"));
+        // Audit ring: names only, never the value.
+        let (s, v) = call(app.clone(), "GET", "/api/admin/audit?ev=admin.user.attrs&limit=20", Some(&tok_boss), None).await;
+        assert_eq!(s, StatusCode::OK);
+        let rows = v.as_array().expect("audit rows");
+        assert!(rows.iter().any(|r| r["admin"] == "local:boss" && r["target"] == "local:alice" && r["ok"] == "true" && r["fields"].as_str().is_some_and(|f| f.contains("role"))), "promotion audited: {v}");
+        assert!(rows.iter().any(|r| r["ok"] == "false"), "rejections audited too: {v}");
+        assert!(!v.to_string().contains("\":\"admin\""), "attr values never audited: {v}");
+        // Clear via uid-form id + empty string; next login is claimless again.
+        let (s, v) = call(app.clone(), "PATCH", "/api/admin/users/local:alice/attrs", Some(&tok_boss), Some(serde_json::json!({"role": ""}))).await;
+        assert_eq!(s, StatusCode::OK, "clear: {v}");
+        assert_eq!(v["attrs"]["role"], serde_json::json!(""));
+        let tok_a3 = login_token(app.clone(), "alice").await;
+        let (s, v) = call(app.clone(), "GET", "/api/auth/me", Some(&tok_a3), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(v["extra"].get("role").is_none(), "cleared: {v}");
     }
 
     /// Row-level read + composed update (#243): `fields:` read sees the

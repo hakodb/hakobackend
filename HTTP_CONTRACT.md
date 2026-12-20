@@ -342,6 +342,16 @@ whose documents are still pending in memory is listed too.
 `Authorization: Bearer …` else `__Host-ub_at` cookie → `Extension<Option<AuthContext>>`.
 No token / failed verification = anonymous (policy speaks; 401 vs 403 see AUTH_CONTRACT).
 `/api/admin/reload` is locked behind `admin_uids` (UID allowlist).
+User administration (#249, Phase 3 of #186; same gate, local provider only):
+`PATCH /api/admin/users/{id}/attrs {"<identity.attrs field>": "<string>"}` —
+sets/clears allowlisted attrs on a local user doc (`{id}` raw local id or
+`local:`-prefixed uid; empty string/null clears; values must be strings).
+Non-allowlisted fields (incl. `password_hash`, always), empty bodies and
+non-string values 400; missing user 404; non-admin 403. The response echoes
+the applied attrs; every call audits `admin.user.attrs` (actor, target,
+field NAMES only — never values). Claims land at the target's next
+login/refresh. Registration stays claimless; the offline direct-DB edit
+remains the break-glass path.
 Engine admin (#100, same gate, `?db=` supported): `GET /api/admin/engine/stats`,
 `GET /api/admin/engine/effective-config`, `GET /api/admin/engine/indexes-ready`,
 `GET /api/admin/collection-stats?collection=`,
