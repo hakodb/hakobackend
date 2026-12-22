@@ -1776,20 +1776,23 @@ impl Database for HakoDb {
                 joined(p)
             }
         }
-        let mut out: Vec<HqlStmtInfo> = Vec::new();
-        let mut push = |kind: HqlStmtKind, collection: String, doc_id: Option<String>, out: &mut Vec<HqlStmtInfo>| {
-            out.push(HqlStmtInfo { kind, collection, doc_id });
-        };
-        for s in &stmts {
+        fn literal_id(expr: &Option<hakodb::hql::Expr>) -> Option<String> {
+            match expr {
+                Some(hakodb::hql::Expr::Literal(hakodb::document::value::Value::String(text))) => {
+                    Some(text.clone())
+                }
+                _ => None,
+            }
+        }
+        fn classify_stmt(s: &Stmt, out: &mut Vec<HqlStmtInfo>) {
             match s {
                 Stmt::Select(sel) => {
                     let point = !sel.collection.quoted && sel.collection.segments.len() == 2;
-                    push(
-                        if point { HqlStmtKind::PointRead } else { HqlStmtKind::Select },
-                        if point { sel.collection.segments[0].clone() } else { joined(&sel.collection) },
-                        if point { Some(sel.collection.segments[1].clone()) } else { None },
-                        &mut out,
-                    );
+                    out.push(HqlStmtInfo {
+                        kind: if point { HqlStmtKind::PointRead } else { HqlStmtKind::Select },
+                        collection: if point { sel.collection.segments[0].clone() } else { joined(&sel.collection) },
+                        doc_id: if point { Some(sel.collection.segments[1].clone()) } else { None },
+                    });
                 }
                 Stmt::Join(j) => {
                     // A join reads TWO collections: the outer side (the
@@ -1802,47 +1805,60 @@ impl Database for HakoDb {
                     // a collection (the engine refuses `c/id` as a join
                     // side), so the path is never a point read and the
                     // whole nested path is the one the engine reads.
-                    push(HqlStmtKind::Join, joined(&j.outer), None, &mut out);
-                    push(HqlStmtKind::Join, joined(&j.inner), None, &mut out);
+                    out.push(HqlStmtInfo { kind: HqlStmtKind::Join, collection: joined(&j.outer), doc_id: None });
+                    out.push(HqlStmtInfo { kind: HqlStmtKind::Join, collection: joined(&j.inner), doc_id: None });
                 }
                 Stmt::Insert(ins) => {
-                    let literal_id = match &ins.doc_id {
-                        hakodb::hql::Expr::Literal(hakodb::document::value::Value::String(text)) => {
-                            Some(text.clone())
-                        }
-                        _ => None,
-                    };
-                    push(HqlStmtKind::Insert, joined(&ins.collection), literal_id, &mut out);
+                    // Multi-row form (0.26.8, #252): one info per row so
+                    // the gateway gates every row on the Create slot.
+                    for row in &ins.rows {
+                        out.push(HqlStmtInfo {
+                            kind: HqlStmtKind::Insert,
+                            collection: joined(&ins.collection),
+                            doc_id: literal_id(&row.doc_id),
+                        });
+                    }
                 }
-                Stmt::Update(u) => push(HqlStmtKind::Update, joined(&u.collection), None, &mut out),
-                Stmt::Delete(d) => push(HqlStmtKind::Delete, joined(&d.collection), None, &mut out),
+                Stmt::Update(u) => out.push(HqlStmtInfo { kind: HqlStmtKind::Update, collection: joined(&u.collection), doc_id: None }),
+                Stmt::Delete(d) => out.push(HqlStmtInfo { kind: HqlStmtKind::Delete, collection: joined(&d.collection), doc_id: None }),
                 Stmt::Upsert(u) => {
-                    let literal_id = match &u.doc_id {
-                        hakodb::hql::Expr::Literal(hakodb::document::value::Value::String(text)) => {
-                            Some(text.clone())
-                        }
-                        _ => None,
-                    };
-                    push(HqlStmtKind::Upsert, joined(&u.collection), literal_id, &mut out);
+                    for row in &u.rows {
+                        out.push(HqlStmtInfo {
+                            kind: HqlStmtKind::Upsert,
+                            collection: joined(&u.collection),
+                            doc_id: literal_id(&row.doc_id),
+                        });
+                    }
+                }
+                Stmt::Batch(b) => {
+                    // The write batch (0.26.8, #252): recurse so every
+                    // inner statement is gated on its own slot.
+                    for inner in &b.statements {
+                        classify_stmt(inner, out);
+                    }
                 }
                 Stmt::Traverse(tr) => {
-                    push(HqlStmtKind::Traverse, anchor_coll(&tr.anchor), None, &mut out);
+                    out.push(HqlStmtInfo { kind: HqlStmtKind::Traverse, collection: anchor_coll(&tr.anchor), doc_id: None });
                     if let Some(via) = &tr.via {
-                        push(HqlStmtKind::Traverse, via.clone(), None, &mut out);
+                        out.push(HqlStmtInfo { kind: HqlStmtKind::Traverse, collection: via.clone(), doc_id: None });
                     }
                 }
                 Stmt::Match(m) => {
-                    push(HqlStmtKind::Match, anchor_coll(&m.anchor), None, &mut out);
+                    out.push(HqlStmtInfo { kind: HqlStmtKind::Match, collection: anchor_coll(&m.anchor), doc_id: None });
                     if let Some(via) = &m.via {
-                        push(HqlStmtKind::Match, via.clone(), None, &mut out);
+                        out.push(HqlStmtInfo { kind: HqlStmtKind::Match, collection: via.clone(), doc_id: None });
                     }
                 }
-                Stmt::Near(n) => push(HqlStmtKind::Near, n.collection.clone(), None, &mut out),
-                Stmt::Hybrid(h) => push(HqlStmtKind::Hybrid, h.collection.clone(), None, &mut out),
-                Stmt::Begin => push(HqlStmtKind::Begin, String::new(), None, &mut out),
-                Stmt::Commit => push(HqlStmtKind::Commit, String::new(), None, &mut out),
-                Stmt::Rollback => push(HqlStmtKind::Rollback, String::new(), None, &mut out),
+                Stmt::Near(n) => out.push(HqlStmtInfo { kind: HqlStmtKind::Near, collection: n.collection.clone(), doc_id: None }),
+                Stmt::Hybrid(h) => out.push(HqlStmtInfo { kind: HqlStmtKind::Hybrid, collection: h.collection.clone(), doc_id: None }),
+                Stmt::Begin => out.push(HqlStmtInfo { kind: HqlStmtKind::Begin, collection: String::new(), doc_id: None }),
+                Stmt::Commit => out.push(HqlStmtInfo { kind: HqlStmtKind::Commit, collection: String::new(), doc_id: None }),
+                Stmt::Rollback => out.push(HqlStmtInfo { kind: HqlStmtKind::Rollback, collection: String::new(), doc_id: None }),
             }
+        }
+        let mut out: Vec<HqlStmtInfo> = Vec::new();
+        for s in &stmts {
+            classify_stmt(s, &mut out);
         }
         Ok(out)
     }
@@ -1862,7 +1878,21 @@ impl Database for HakoDb {
                 }
                 other => AppError::BadRequest(other.to_string()),
             })?;
+            fn flatten<'x>(s: &'x Stmt, out: &mut Vec<&'x Stmt>) {
+                match s {
+                    Stmt::Batch(b) => {
+                        for inner in &b.statements {
+                            flatten(inner, out);
+                        }
+                    }
+                    _ => out.push(s),
+                }
+            }
+            let mut flat: Vec<&Stmt> = Vec::new();
             for s in &stmts {
+                flatten(s, &mut flat);
+            }
+            for s in flat {
                 let (coll, is_mutation) = match s {
                     Stmt::Insert(ins) => (ins.collection.segments.join("/"), true),
                     Stmt::Update(u) => (u.collection.segments.join("/"), true),
@@ -1883,33 +1913,35 @@ impl Database for HakoDb {
                 // ids were already gated at classify; resolve param-bound
                 // ids here against the JSON params (unbound/non-string
                 // params fall through to the engine's own errors).
-                let doc_id_expr = match s {
-                    Stmt::Insert(ins) => Some(&ins.doc_id),
-                    Stmt::Upsert(u) => Some(&u.doc_id),
-                    _ => None,
+                let rows: &[hakodb::hql::WriteRow] = match s {
+                    Stmt::Insert(ins) => &ins.rows,
+                    Stmt::Upsert(u) => &u.rows,
+                    _ => &[],
                 };
-                if let Some(expr) = doc_id_expr {
-                    use hakodb::document::value::Value as HV;
-                    let resolved = match expr {
-                        hakodb::hql::Expr::Literal(HV::String(text)) => Some(text.clone()),
-                        hakodb::hql::Expr::Param(name) => match &params {
-                            serde_json::Value::Object(map) => {
-                                map.get(name).and_then(|v| v.as_str()).map(str::to_string)
-                            }
-                            serde_json::Value::Array(items) => name
-                                .parse::<usize>()
-                                .ok()
-                                .and_then(|n| n.checked_sub(1))
-                                .and_then(|idx| items.get(idx))
-                                .and_then(|v| v.as_str())
-                                .map(str::to_string),
+                for row in rows {
+                    if let Some(expr) = &row.doc_id {
+                        use hakodb::document::value::Value as HV;
+                        let resolved = match expr {
+                            hakodb::hql::Expr::Literal(HV::String(text)) => Some(text.clone()),
+                            hakodb::hql::Expr::Param(name) => match &params {
+                                serde_json::Value::Object(map) => {
+                                    map.get(name.as_str()).and_then(|v| v.as_str()).map(str::to_string)
+                                }
+                                serde_json::Value::Array(items) => name
+                                    .parse::<usize>()
+                                    .ok()
+                                    .and_then(|n| n.checked_sub(1))
+                                    .and_then(|idx| items.get(idx))
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string),
+                                _ => None,
+                            },
                             _ => None,
-                        },
-                        _ => None,
-                    };
-                    if let Some(id) = resolved {
-                        if !id.is_empty() && !hakobackend_core::valid_doc_id(&id) {
-                            return Err(AppError::BadRequest("invalid document id".into()));
+                        };
+                        if let Some(id) = resolved {
+                            if !id.is_empty() && !hakobackend_core::valid_doc_id(&id) {
+                                return Err(AppError::BadRequest("invalid document id".into()));
+                            }
                         }
                     }
                 }
@@ -3629,6 +3661,82 @@ mod tests {
         assert!(
             err.to_string().contains("invalid document id"),
             "the doc-id gate must cover the upsert: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Engine 0.26.8 adoption (#252): multi-row INSERT/UPSERT classify
+    /// one info per row, BATCH blocks flatten (every inner statement
+    /// gated), and both pre-flight guards cover batch rows.
+    #[tokio::test]
+    async fn hql_multirow_and_batch_classify_and_guards() {
+        use hakobackend_core::{Database as _, HqlStmtKind};
+        let dir = std::env::temp_dir().join(format!("hakobackend_hqlbatch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = HakoDb::open(dir.to_string_lossy().as_ref()).unwrap();
+        // Multi-row INSERT: one classify info per row, literal ids ride along.
+        let infos = db
+            .hql_classify("INSERT INTO users VALUES {ID: 'u1', name: 'a'}, {ID: 'u2', name: 'b'}")
+            .await
+            .unwrap();
+        assert_eq!(infos.len(), 2, "one info per row: {infos:?}");
+        assert!(infos.iter().all(|i| i.kind == HqlStmtKind::Insert && i.collection == "users"));
+        assert_eq!(infos[0].doc_id.as_deref(), Some("u1"));
+        assert_eq!(infos[1].doc_id.as_deref(), Some("u2"));
+        // BATCH block: flattened — inner statements classified on their
+        // own slots, no Batch info of its own.
+        let infos = db
+            .hql_classify("BATCH; INSERT INTO users ID 'u3' VALUES {name: 'c'}; DELETE FROM people WHERE name = 'x'; END;")
+            .await
+            .unwrap();
+        let kinds: Vec<HqlStmtKind> = infos.iter().map(|i| i.kind).collect();
+        assert_eq!(kinds, vec![HqlStmtKind::Insert, HqlStmtKind::Delete], "batch flattens: {infos:?}");
+        assert_eq!(infos[0].doc_id.as_deref(), Some("u3"));
+        // Multi-row execute smoke: both rows land.
+        db.hql_execute(
+            "INSERT INTO users VALUES {ID: 'u1', name: 'a'}, {ID: 'u2', name: 'b'}",
+            serde_json::Value::Null,
+        )
+        .await
+        .unwrap();
+        assert!(db.get("users", "u1").await.unwrap().is_some());
+        assert!(db.get("users", "u2").await.unwrap().is_some());
+        // Unique guard covers mutations inside a BATCH block.
+        db.create_index(
+            "users",
+            &hakobackend_core::IndexSpec {
+                name: None,
+                fields: vec!["email".to_string()],
+                unique: true,
+                sparse: false,
+                kind: hakobackend_core::IndexKind::Simple,
+            },
+        )
+        .await
+        .unwrap();
+        let err = db
+            .hql_execute(
+                "BATCH; INSERT INTO users ID 'u3' VALUES {email: 'x@y'}; END;",
+                serde_json::Value::Null,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("bypass unique enforcement"),
+            "the unique guard must cover batch rows: {err}"
+        );
+        // Doc-id gate covers every row of a multi-row insert (collection
+        // without a unique index so the charset gate is the refusal).
+        let err = db
+            .hql_execute(
+                "INSERT INTO people VALUES {ID: 'ok1', name: 'a'}, {ID: 'bad/id', name: 'b'}",
+                serde_json::Value::Null,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("invalid document id"),
+            "the doc-id gate must cover multi-row ids: {err}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
