@@ -1904,6 +1904,18 @@ impl Database for HakoDb {
                 Stmt::Begin => out.push(HqlStmtInfo { kind: HqlStmtKind::Begin, collection: String::new(), doc_id: None }),
                 Stmt::Commit => out.push(HqlStmtInfo { kind: HqlStmtKind::Commit, collection: String::new(), doc_id: None }),
                 Stmt::Rollback => out.push(HqlStmtInfo { kind: HqlStmtKind::Rollback, collection: String::new(), doc_id: None }),
+                // 0.26.11 (#754/#755): DDL/SHOW statements have no engine ACL —
+                // the gateway gates them on the admin surface (kind carries the
+                // intent; `collection` is informational for SHOW, the target for
+                // SET/CLEAR/CREATE/DROP). `EXPLAIN` recurses so the inner
+                // statement is gated exactly as if it were executed.
+                Stmt::SetSchema(decl) => out.push(HqlStmtInfo { kind: HqlStmtKind::SchemaAdmin, collection: decl.collection.clone(), doc_id: None }),
+                Stmt::ClearSchema(coll) => out.push(HqlStmtInfo { kind: HqlStmtKind::SchemaAdmin, collection: coll.clone(), doc_id: None }),
+                Stmt::ShowSchema(coll) => out.push(HqlStmtInfo { kind: HqlStmtKind::SchemaAdmin, collection: coll.clone(), doc_id: None }),
+                Stmt::CreateIndex(decl) => out.push(HqlStmtInfo { kind: HqlStmtKind::IndexAdmin, collection: decl.collection.clone(), doc_id: None }),
+                Stmt::DropIndex(decl) => out.push(HqlStmtInfo { kind: HqlStmtKind::IndexAdmin, collection: decl.collection.clone(), doc_id: None }),
+                Stmt::ShowIndexes(coll) => out.push(HqlStmtInfo { kind: HqlStmtKind::IndexAdmin, collection: coll.clone(), doc_id: None }),
+                Stmt::Explain(inner) => classify_stmt(inner, out),
             }
         }
         let mut out: Vec<HqlStmtInfo> = Vec::new();
@@ -3641,6 +3653,55 @@ mod tests {
         let db = HakoDb::open(dir.to_string_lossy().as_ref()).unwrap();
         let listed = db.list_indexes("items").await.unwrap();
         assert!(listed.iter().any(|i| i.sparse && i.fields == vec!["opt".to_string()]), "sparse flag survives reopen: {listed:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 0.26.11 (#260): DDL/SHOW statements carry admin-only kinds and
+    /// EXPLAIN recurses into its inner statement so gating never gets
+    /// looser. Also proves the new expression grammar parses end to end.
+    #[tokio::test]
+    async fn hql_classify_ddl_explain_and_expressions() {
+        use hakobackend_core::{Database as _, HqlStmtKind};
+        let dir = std::env::temp_dir().join(format!("hakobackend_hqlddl_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = HakoDb::open(dir.to_string_lossy().as_ref()).unwrap();
+        let cases = [
+            ("SET SCHEMA users FIELDS {name: string REQUIRED, age: int}", HqlStmtKind::SchemaAdmin, "users"),
+            ("CLEAR SCHEMA users", HqlStmtKind::SchemaAdmin, "users"),
+            ("SHOW SCHEMA users", HqlStmtKind::SchemaAdmin, "users"),
+            ("CREATE INDEX users.email", HqlStmtKind::IndexAdmin, "users"),
+            ("CREATE COMPOSITE INDEX users (cat ASC, age DESC)", HqlStmtKind::IndexAdmin, "users"),
+            ("DROP FTS INDEX docs.title", HqlStmtKind::IndexAdmin, "docs"),
+            ("SHOW INDEXES users", HqlStmtKind::IndexAdmin, "users"),
+        ];
+        for (script, kind, coll) in cases {
+            let infos = db.hql_classify(script).await.unwrap_or_else(|e| panic!("{script}: {e:?}"));
+            assert_eq!(infos.len(), 1, "{script}");
+            assert_eq!(infos[0].kind, kind, "{script}");
+            assert_eq!(infos[0].collection, coll, "{script}");
+        }
+        // EXPLAIN of a read classifies exactly as the read itself.
+        let plain = db.hql_classify("SELECT name FROM users WHERE age > 20").await.unwrap();
+        let explained = db.hql_classify("EXPLAIN SELECT name FROM users WHERE age > 20").await.unwrap();
+        assert_eq!(plain.len(), 1);
+        assert_eq!(explained.len(), plain.len());
+        assert_eq!(explained[0].kind, plain[0].kind);
+        assert_eq!(explained[0].collection, plain[0].collection);
+        // An EXPLAIN over a JOIN keeps both collection gates.
+        let join = db.hql_classify("EXPLAIN JOIN users orders ON userId = _id").await.unwrap();
+        assert_eq!(join.len(), 2);
+        assert!(join.iter().all(|i| i.kind == HqlStmtKind::Join));
+        // New expression/aggregate grammar parses inside a SELECT (no new kind).
+        for script in [
+            "SELECT COUNT(DISTINCT email) AS n FROM users",
+            "SELECT name FROM users USE INDEX email",
+            "SELECT name FROM users REQUIRE INDEX cat,age",
+            "SELECT COALESCE(nick, 'anon') AS label FROM users",
+            "SELECT CASE WHEN age > 18 THEN 'adult' ELSE 'minor' END AS bucket FROM users",
+        ] {
+            let infos = db.hql_classify(script).await.unwrap_or_else(|e| panic!("{script}: {e:?}"));
+            assert_eq!(infos[0].kind, HqlStmtKind::Select, "{script}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
