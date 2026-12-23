@@ -43,7 +43,7 @@ literally (`akademik.posts/*/revisions` is a valid pattern).
 | `POST /api/transaction {operations[]}` | per-op (see §8) | one `run_transaction` (atomic) | 200 / 400 / mapped `{error, code}` |
 | `GET /api/collectionGroup/:name?options=` | List + per-doc Get | fan-out over matching collections | 200 / 400 |
 | `POST /api/join/{collection} {options?, join:{collection, on_outer, on_inner?, mode?: keyed\|hash\|reference, fields?[]}}` | List (outer) + per-doc Get (both sides) | native engine lanes on hako/cluster (keyed needs an inner-field index; hash/reference need none), capped gateway reduce elsewhere; rows `[{outer:{id,…}, inner:{id,…}}]` (unmatched outer rows excluded; `limit`/`offset` slice joined rows; cursor options rejected) | 200 `[{outer, inner}]` / 400 / 403 |
-| `POST /api/aggregate/{collection} {options?, group_by?, aggregations[]}` | List | native count/sum/avg/min/max where supported; `group_by` → rows `[{key, <agg>: value}]` (docs absent the group field are excluded; present `null` groups under `null`; the hako/cluster drivers serve grouped requests on the engine's general native lane (all ops + filters, hakodb ≥0.25.8; >1M groups is a loud 400); the TTL decorator deliberately gateway-reduces for expiry exactness) | 200 / 400 |
+| `POST /api/aggregate/{collection} {options?, group_by?, aggregations[]}` | List | native count/sum/avg/min/max + `count_distinct` (engine ≥0.26.10) where supported; `group_by` → rows `[{key, <agg>: value}]` (docs absent the group field are excluded; present `null` groups under `null`; the hako/cluster drivers serve grouped requests on the engine's general native lane (all ops + filters, hakodb ≥0.25.8; >1M groups is a loud 400); the TTL decorator deliberately gateway-reduces for expiry exactness) | 200 / 400 |
 | Any method `/api/alias/...` (see §14) | TARGET's slot | redispatch to target, same driver call | target's statuses / 404 (no match) |
 | Error | — | `AppError::status_code` (403/404/400/500) + `code()` | body `{error}` (`{error, code}` on writes) |
 
@@ -206,7 +206,11 @@ negation over OR-combined groups),
 matches all sub-filters; `""` sub-field = the element itself), `fields[]`,
 `orderBy[]`, `limit`, `offset` (new, HakoDB-style),
 `startAt/startAfter/endAt/endBefore` (array bounds = composite tuple
-cursors over multi-field `orderBy`, lexicographic). Wire operators = legacy symbolic
+cursors over multi-field `orderBy`, lexicographic),
+`use_index`/`require_index` (engine ≥0.26.10 planner hints by index
+name; honored on the hako/cluster drivers, `require_index` fails
+closed where unsupported, `use_index` is a preference there).
+Wire operators = legacy symbolic
 (`== != > < >= <= array-contains array-contains-any in`) — word forms
 (`eq gt …`) also accepted. Cursors = bound values on `orderBy[0]` (or `id`);
 sort direction ignored (legacy parity); missing field + cursor = dropped.

@@ -759,6 +759,13 @@ impl Database for PgDb {
     }
 
     async fn list(&self, collection: &str, q: &QueryOptions) -> Result<Vec<Doc>, AppError> {
+        // Index hints (#257): SQL planners have no named-index hints;
+        // require_index fails closed instead of silently ignoring.
+        if q.require_index.is_some() {
+            return Err(AppError::Unsupported(
+                "require_index hints are not supported on this driver".into(),
+            ));
+        }
         // Complex shape (#104): or/not/elemMatch + composite cursors ride
         // conformance filtering (SQL bounds are single-field only).
         // match/match-prefix (#120): dialect FTS tokenization differs from

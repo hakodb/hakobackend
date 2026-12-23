@@ -329,6 +329,15 @@ impl hakobackend_core::Database for ClusterDb {
         self.writer().max(collection, field, q).await
     }
 
+    async fn count_distinct(
+        &self,
+        collection: &str,
+        field: &str,
+        q: &QueryOptions,
+    ) -> Result<f64, AppError> {
+        self.writer().count_distinct(collection, field, q).await
+    }
+
     async fn delete_force(&self, collection: &str, id: &str) -> Result<Option<Doc>, AppError> {
         self.writer().delete_force(collection, id).await
     }
