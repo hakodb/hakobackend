@@ -6660,7 +6660,7 @@ async fn aggregate(
                 let t = agg.agg_type.to_ascii_lowercase();
                 let op = match t.as_str() {
                     "count" => AggOp::Count,
-                    "sum" | "avg" | "min" | "max" => {
+                    "sum" | "avg" | "min" | "max" | "count_distinct" => {
                         let f = match agg.field.as_deref().filter(|f| !f.is_empty()) {
                             Some(f) => f.to_string(),
                             None => return err(StatusCode::BAD_REQUEST, format!("{t} needs a field")),
@@ -6669,6 +6669,7 @@ async fn aggregate(
                             "sum" => AggOp::Sum(f),
                             "avg" => AggOp::Avg(f),
                             "min" => AggOp::Min(f),
+                            "count_distinct" => AggOp::CountDistinct(f),
                             _ => AggOp::Max(f),
                         }
                     }
@@ -6700,27 +6701,33 @@ async fn aggregate(
             });
             let value = match t.as_str() {
                 "count" => serde_json::json!(visible.len()),
-                "sum" | "avg" | "min" | "max" => {
+                "sum" | "avg" | "min" | "max" | "count_distinct" => {
                     let field = match agg.field.as_deref().filter(|f| !f.is_empty()) {
                         Some(f) => f,
                         None => return err(StatusCode::BAD_REQUEST, format!("{t} needs a field")),
                     };
-                    let nums: Vec<f64> = visible
-                        .iter()
-                        .filter_map(|d| d.data.get(field).and_then(hakobackend_core::agg_number))
-                        .collect();
-                    serde_json::json!(match t.as_str() {
-                        "sum" => nums.iter().sum::<f64>(),
-                        "avg" => {
-                            if nums.is_empty() {
-                                0.0
-                            } else {
-                                nums.iter().sum::<f64>() / nums.len() as f64
+                    if t == "count_distinct" {
+                        serde_json::json!(hakobackend_core::distinct_count(
+                            visible.iter().filter_map(|d| d.data.get(field))
+                        ))
+                    } else {
+                        let nums: Vec<f64> = visible
+                            .iter()
+                            .filter_map(|d| d.data.get(field).and_then(hakobackend_core::agg_number))
+                            .collect();
+                        serde_json::json!(match t.as_str() {
+                            "sum" => nums.iter().sum::<f64>(),
+                            "avg" => {
+                                if nums.is_empty() {
+                                    0.0
+                                } else {
+                                    nums.iter().sum::<f64>() / nums.len() as f64
+                                }
                             }
-                        }
-                        "min" => nums.iter().copied().fold(f64::INFINITY, f64::min),
-                        _ => nums.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-                    })
+                            "min" => nums.iter().copied().fold(f64::INFINITY, f64::min),
+                            _ => nums.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                        })
+                    }
                 }
                 _ => return err(StatusCode::BAD_REQUEST, format!("unknown aggregation: {}", agg.agg_type)),
             };
@@ -6742,7 +6749,7 @@ async fn aggregate(
             let t = agg.agg_type.to_ascii_lowercase();
             let op = match t.as_str() {
                 "count" => AggOp::Count,
-                "sum" | "avg" | "min" | "max" => {
+                "sum" | "avg" | "min" | "max" | "count_distinct" => {
                     let f = match agg.field.as_deref().filter(|f| !f.is_empty()) {
                         Some(f) => f.to_string(),
                         None => return err(StatusCode::BAD_REQUEST, format!("{t} needs a field")),
@@ -6751,6 +6758,7 @@ async fn aggregate(
                         "sum" => AggOp::Sum(f),
                         "avg" => AggOp::Avg(f),
                         "min" => AggOp::Min(f),
+                        "count_distinct" => AggOp::CountDistinct(f),
                         _ => AggOp::Max(f),
                     }
                 }
@@ -6796,7 +6804,7 @@ async fn aggregate(
                 Ok(n) => serde_json::json!(n),
                 Err(e) => return err(StatusCode::from_u16(e.status_code()).unwrap(), e.to_string()),
             },
-            "sum" | "avg" | "min" | "max" => {
+            "sum" | "avg" | "min" | "max" | "count_distinct" => {
                 let field = match agg.field.as_deref().filter(|f| !f.is_empty()) {
                     Some(f) => f,
                     None => return err(StatusCode::BAD_REQUEST, format!("{t} needs a field")),
@@ -6821,6 +6829,7 @@ async fn aggregate(
                     "sum" => dbh.sum(&stored, field, &opts).await,
                     "avg" => dbh.avg(&stored, field, &opts).await,
                     "min" => dbh.min(&stored, field, &opts).await,
+                    "count_distinct" => dbh.count_distinct(&stored, field, &opts).await,
                     _ => dbh.max(&stored, field, &opts).await,
                 };
                 match r {
@@ -11018,18 +11027,21 @@ mod tests {
                 {"type": "min", "field": "age"},
                 {"type": "max", "field": "age"},
                 {"type": "count"},
+                {"type": "count_distinct", "field": "age"},
             ]}))).await;
         assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
         let flat: serde_json::Value = serde_json::from_slice(&b).unwrap();
         assert_eq!(flat["min_age"], serde_json::json!(5.0));
         assert_eq!(flat["max_age"], serde_json::json!(30.0));
         assert_eq!(flat["count_count"], serde_json::json!(3));
+        assert_eq!(flat["count_distinct_age"], serde_json::json!(3.0), "COUNT(DISTINCT age) #257: {flat}");
         // Grouped rows: y counts only the live doc.
         let (s, b) = call(app.clone(), "POST", "/api/aggregate/items",
             Some(serde_json::json!({"group_by": "cat", "aggregations": [
                 {"type": "count"},
                 {"type": "sum", "field": "age"},
                 {"type": "min", "field": "age"},
+                {"type": "count_distinct", "field": "age"},
             ]}))).await;
         assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
         let rows: serde_json::Value = serde_json::from_slice(&b).unwrap();
@@ -11039,6 +11051,8 @@ mod tests {
         assert_eq!(by("x")["sum_age"], serde_json::json!(40.0));
         assert_eq!(by("y")["count"], serde_json::json!(1.0));
         assert_eq!(by("y")["min_age"], serde_json::json!(5.0));
+        assert_eq!(by("x")["count_distinct_age"], serde_json::json!(2.0));
+        assert_eq!(by("y")["count_distinct_age"], serde_json::json!(1.0));
         // Unknown type still loud 400.
         let (s, _) = call(app.clone(), "POST", "/api/aggregate/items",
             Some(serde_json::json!({"aggregations": [{"type": "median", "field": "age"}]}))).await;

@@ -52,6 +52,20 @@ pub fn agg_number(v: &serde_json::Value) -> Option<f64> {
     }
 }
 
+/// Distinct count over present values (#257), keyed by JSON rendering
+/// (type-sensitive: `1` vs `"1"` vs `1.0` stay apart, like the engine's
+/// encoded distinct keys).
+pub fn distinct_count<'a>(values: impl Iterator<Item = &'a serde_json::Value>) -> usize {
+    let mut seen: Vec<String> = Vec::new();
+    for v in values {
+        let k = v.to_string();
+        if !seen.contains(&k) {
+            seen.push(k);
+        }
+    }
+    seen.len()
+}
+
 /// One aggregation operation for grouped aggregation (#86). Mirrors the
 /// engine's `AggregateOp` shape; `Count` ignores the field.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +75,8 @@ pub enum AggOp {
     Avg(String),
     Min(String),
     Max(String),
+    /// Distinct-value count of a field (engine 0.26.10, #257).
+    CountDistinct(String),
 }
 
 impl AggOp {
@@ -73,6 +89,7 @@ impl AggOp {
             AggOp::Avg(f) => format!("avg_{f}"),
             AggOp::Min(f) => format!("min_{f}"),
             AggOp::Max(f) => format!("max_{f}"),
+            AggOp::CountDistinct(f) => format!("count_distinct_{f}"),
         }
     }
 }
@@ -372,6 +389,14 @@ pub struct QueryOptions {
     pub end_at: Option<serde_json::Value>,
     #[serde(default, alias = "endBefore")]
     pub end_before: Option<serde_json::Value>,
+    /// Index hint (#257, engine 0.26.10): prefer this index name.
+    /// Drivers without planner hints ignore it.
+    #[serde(default)]
+    pub use_index: Option<String>,
+    /// Index hint (#257): require this index; drivers that cannot honor
+    /// it fail closed instead of silently ignoring.
+    #[serde(default)]
+    pub require_index: Option<String>,
 }
 
 impl QueryOptions {
@@ -774,6 +799,18 @@ pub trait Database: Send + Sync {
         } else {
             nums.iter().copied().fold(f64::NEG_INFINITY, f64::max)
         })
+    }
+    /// Distinct count of present values of `field` (0.26.10, #257).
+    /// Missing fields never contribute; present null does (engine
+    /// semantics). Default lists + reduces; hako overrides natively.
+    async fn count_distinct(
+        &self,
+        collection: &str,
+        field: &str,
+        q: &QueryOptions,
+    ) -> Result<f64, AppError> {
+        let docs = self.list(collection, q).await?;
+        Ok(distinct_count(docs.iter().filter_map(|d| d.data.get(field))) as f64)
     }
     /// Grouped aggregation (#86): one row per distinct value at
     /// `group_field`, ordered by group key ascending. Default is a
@@ -2717,6 +2754,9 @@ pub mod conformance {
             for (vi, op) in ops.iter().enumerate() {
                 row.values[vi] = match op {
                     AggOp::Count => idxs.len() as f64,
+                    AggOp::CountDistinct(f) => {
+                        distinct_count(idxs.iter().filter_map(|&i| docs[i].data.get(f))) as f64
+                    }
                     AggOp::Sum(f) | AggOp::Avg(f) | AggOp::Min(f) | AggOp::Max(f) => {
                         let nums: Vec<f64> = idxs
                             .iter()

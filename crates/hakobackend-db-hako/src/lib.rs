@@ -536,6 +536,12 @@ impl HakoDb {
     ) -> Result<f64, AppError> {
         // Complex filter present (#104): list-reduce (list() serves
         // those semantics), same values as native.
+        if kind == "count_distinct" {
+            let docs = self.list(collection, q).await?;
+            return Ok(hakobackend_core::distinct_count(
+                docs.iter().filter_map(|d| d.data.get(field)),
+            ) as f64);
+        }
         if q.has_complex() {
             let nums: Vec<f64> = self
                 .list(collection, q)
@@ -570,6 +576,7 @@ impl HakoDb {
         }
         use hakodb::query::query::AggregateOp;
         let mut query = hakodb::query::query::Query::new(collection);
+        query = apply_hints(query, q);
         for f in &q.filters {
             let hf = map_filter(f)?;
             query = query.where_filter(&hf.field, hf.op, hf.value);
@@ -578,6 +585,10 @@ impl HakoDb {
             "avg" => (AggregateOp::Avg(field.to_string()), format!("avg_{field}")),
             "min" => (AggregateOp::Min(field.to_string()), format!("min_{field}")),
             "max" => (AggregateOp::Max(field.to_string()), format!("max_{field}")),
+            "count_distinct" => (
+                AggregateOp::CountDistinct(field.to_string()),
+                format!("count_distinct_{field}"),
+            ),
             _ => (AggregateOp::Sum(field.to_string()), format!("sum_{field}")),
         };
         query = query.aggregate(op);
@@ -710,6 +721,22 @@ fn json_to_value(v: &serde_json::Value) -> hakodb::document::value::Value {    u
             HV::Map(map)
         }
     }
+}
+
+/// Planner index hints (#257): apply use/require index to an engine
+/// query. Builder methods are by-value; absent hints are a no-op.
+fn apply_hints(
+    query: hakodb::query::query::Query,
+    q: &hakobackend_core::QueryOptions,
+) -> hakodb::query::query::Query {
+    let mut query = query;
+    if let Some(i) = &q.use_index {
+        query = query.use_index(i);
+    }
+    if let Some(i) = &q.require_index {
+        query = query.require_index(i);
+    }
+    query
 }
 
 fn map_filter(f: &hakobackend_core::Filter) -> Result<hakodb::query::filter::Filter, AppError> {
@@ -922,6 +949,7 @@ impl Database for HakoDb {
             || q.elem_match.iter().any(|em| em.filters.is_empty())
         {
             let mut query = hakodb::query::query::Query::new(collection);
+            query = apply_hints(query, q);
             for f in &q.filters {
                 let hf = map_filter(f)?;
                 query = query.where_filter(&hf.field, hf.op, hf.value);
@@ -941,6 +969,7 @@ impl Database for HakoDb {
             return Ok(hakobackend_core::conformance::sort_and_limit(docs, q));
         }
         let mut query = hakodb::query::query::Query::new(collection);
+        query = apply_hints(query, q);
         for f in &q.filters {
             let hf = map_filter(f)?;
             query = query.where_filter(&hf.field, hf.op, hf.value);
@@ -1230,6 +1259,23 @@ impl Database for HakoDb {
         self.aggregate_one(collection, field, q, false).await
     }
 
+    /// COUNT(DISTINCT) (#257): native engine lane; cursor shapes fall
+    /// back to list-reduce like the numeric ops.
+    async fn count_distinct(
+        &self,
+        collection: &str,
+        field: &str,
+        q: &QueryOptions,
+    ) -> Result<f64, AppError> {
+        if has_cursor(q) {
+            let docs = self.list(collection, q).await?;
+            return Ok(hakobackend_core::distinct_count(
+                docs.iter().filter_map(|d| d.data.get(field)),
+            ) as f64);
+        }
+        self.aggregate_op(collection, field, q, "count_distinct").await
+    }
+
     async fn avg(&self, collection: &str, field: &str, q: &QueryOptions) -> Result<f64, AppError> {
         if has_cursor(q) {
             let nums: Vec<f64> = self
@@ -1311,6 +1357,7 @@ impl Database for HakoDb {
         if native_ok {
             // Same native translation as `list` (filters/or/not/elem).
             let mut query = hakodb::query::query::Query::new(collection);
+            query = apply_hints(query, q);
             for f in &q.filters {
                 let hf = map_filter(f)?;
                 query = query.where_filter(&hf.field, hf.op, hf.value);
@@ -1350,6 +1397,9 @@ impl Database for HakoDb {
                     AggOp::Avg(f) => hakodb::query::query::AggregateOp::Avg(f.clone()),
                     AggOp::Min(f) => hakodb::query::query::AggregateOp::Min(f.clone()),
                     AggOp::Max(f) => hakodb::query::query::AggregateOp::Max(f.clone()),
+                    AggOp::CountDistinct(f) => {
+                        hakodb::query::query::AggregateOp::CountDistinct(f.clone())
+                    }
                 });
             }
             let db = self.inner.clone();
@@ -3966,6 +4016,10 @@ mod tests {
         assert_eq!(db.min("items", "age", &q).await.unwrap(), 5.0);
         assert_eq!(db.max("items", "age", &q).await.unwrap(), 30.0);
         assert_eq!(db.min("items", "absent", &q).await.unwrap(), 0.0);
+        // COUNT(DISTINCT) (#257): native engine lane + grouped per-group.
+        assert_eq!(db.count_distinct("items", "age", &q).await.unwrap(), 3.0);
+        assert_eq!(db.count_distinct("items", "cat", &q).await.unwrap(), 2.0);
+        assert_eq!(db.count_distinct("items", "absent", &q).await.unwrap(), 0.0);
         let rows = db
             .group_aggregation("items", "cat", &[AggOp::Count, AggOp::Max("age".into())], &q)
             .await
@@ -3973,6 +4027,13 @@ mod tests {
         let by = |k: &str| rows.iter().find(|r| r.key == serde_json::json!(k)).unwrap().values.clone();
         assert_eq!(by("x"), vec![2.0, 30.0]);
         assert_eq!(by("y"), vec![1.0, 5.0]);
+        let rows = db
+            .group_aggregation("items", "cat", &[AggOp::CountDistinct("age".into())], &q)
+            .await
+            .unwrap();
+        let by_d = |k: &str| rows.iter().find(|r| r.key == serde_json::json!(k)).unwrap().values.clone();
+        assert_eq!(by_d("x"), vec![2.0]);
+        assert_eq!(by_d("y"), vec![1.0]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
