@@ -1168,7 +1168,7 @@ version = "0.1.0"
 
 [[package]]
 name = "hakobackend-server"
-version = "0.13.21"
+version = "0.13.22"
 dependencies = [
  "async-trait",
  "axum",
