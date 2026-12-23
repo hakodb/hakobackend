@@ -1766,6 +1766,15 @@ pub enum HqlStmtKind {
     Begin,
     Commit,
     Rollback,
+    /// `SET/CLEAR/SHOW SCHEMA` (0.26.11, #754) — engine schema ops have
+    /// no ACL of their own, so the gateway gates them as admin-only.
+    SchemaAdmin,
+    /// `CREATE/DROP/SHOW INDEXES` (0.26.11, #755) — same admin gate.
+    IndexAdmin,
+    /// `EXPLAIN <read>` (0.26.11, #757): classification recurses into the
+    /// inner statement, so an EXPLAIN never gates more loosely than the
+    /// statement it describes. Kept as a kind for audit/introspection.
+    Explain,
 }
 
 #[derive(Debug, Clone)]

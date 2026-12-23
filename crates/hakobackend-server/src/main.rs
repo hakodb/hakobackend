@@ -7532,6 +7532,10 @@ async fn hql_handler(
         matches!(
             i.kind,
             HqlStmtKind::Insert | HqlStmtKind::Update | HqlStmtKind::Delete | HqlStmtKind::Upsert
+                // 0.26.11: DDL mutates engine state (schema/index
+                // definitions) outside the document write slots — maintenance
+                // mode must refuse it just like a document write (#260).
+                | HqlStmtKind::SchemaAdmin | HqlStmtKind::IndexAdmin
         )
     });
     if has_mutation {
@@ -7643,6 +7647,19 @@ async fn hql_handler(
                 }
             }
             HqlStmtKind::Begin | HqlStmtKind::Commit | HqlStmtKind::Rollback => {}
+            // 0.26.11 DDL (#754/#755): the engine has no ACL for schema/index
+            // operations, so this gateway is the only policy boundary. Admin-only,
+            // independent of the target collection's document slots; SHOW is
+            // metadata disclosure, SET/CLEAR/CREATE/DROP mutate engine state.
+            HqlStmtKind::SchemaAdmin | HqlStmtKind::IndexAdmin => {
+                if !is_admin(auth.as_ref(), &s.admin_uids) {
+                    audit::hql_exec(&audit_uid, &caller_ip, stmts.len(), 0, false);
+                    return forbidden();
+                }
+            }
+            // EXPLAIN recursed into the inner read at classify time, so that
+            // read already took its List/Get gates above; nothing extra here.
+            HqlStmtKind::Explain => {}
         }
     }
     // Per-row Get filtering needs one read collection to filter against.
@@ -14134,6 +14151,71 @@ mod tests {
         assert_eq!(call("INSERT INTO secret ID 's1' VALUES {v: 1}").await.status(), StatusCode::FORBIDDEN);
         // Parse errors are 400.
         assert_eq!(call("SELECT FROM WHERE").await.status(), StatusCode::BAD_REQUEST);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 0.26.11 (#260): DDL/SHOW are admin-only at the gateway (the engine
+    /// has no ACL), and EXPLAIN gates its inner read exactly as execution
+    /// would — no read-oracle escape through a plan report.
+    #[tokio::test]
+    async fn hql_handler_ddl_admin_and_explain_gate() {
+        use axum::response::IntoResponse as _;
+        use hakobackend_core::AuthContext;
+        let dir = std::env::temp_dir().join(format!("hakobackend_hqlddlgw_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pol = dir.join("policy.toml");
+        std::fs::write(
+            &pol,
+            "[defaults]\nread = \"public\"\nwrite = \"public\"\n\n[collections.secret]\nread = \"deny\"\nwrite = \"deny\"\n",
+        )
+        .unwrap();
+        let raw: Arc<dyn Database> =
+            Arc::new(HakoDb::open(dir.join("h.ub").to_string_lossy().as_ref()).unwrap());
+        let mut st = finish_state(
+            raw.clone(),
+            HashMap::from([("default".to_string(), raw.clone())]),
+            Arc::new(PolicyHot::new(Some(pol.to_string_lossy().into_owned()))),
+            Arc::new(open_chain(&AuthSpec::Off, None, None).expect("off chain builds")),
+            dir.clone(),
+        )
+        .await;
+        st.admin_uids = Arc::new(vec!["local:boss".to_string()]);
+        let call = |script: &'static str, admin: bool| {
+            let st2 = st.clone();
+            async move {
+                let auth = admin.then(|| AuthContext { uid: "local:boss".into(), ..Default::default() });
+                hql_handler(
+                    State(st2),
+                    Extension(auth),
+                    axum::http::HeaderMap::new(),
+                    Query(HashMap::new()),
+                    Json(HqlBody { script: script.to_string(), params: None }),
+                )
+                .await
+                .into_response()
+            }
+        };
+        for script in ["SHOW SCHEMA users", "SHOW INDEXES users", "SET SCHEMA users FIELDS {name: string}", "CREATE INDEX users.email", "DROP INDEX users.email"] {
+            assert_eq!(call(script, false).await.status(), StatusCode::FORBIDDEN, "{script}");
+            assert_eq!(call(script, true).await.status(), StatusCode::OK, "{script}");
+        }
+        // An EXPLAIN of a denied read is still denied; of an allowed read, OK.
+        assert_eq!(call("EXPLAIN SELECT * FROM secret", true).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(call("EXPLAIN SELECT * FROM users", false).await.status(), StatusCode::OK);
+        // DDL also refuses in read-only maintenance mode, even for admin.
+        let mut ro = st.clone();
+        ro.read_only.store(true, std::sync::atomic::Ordering::Relaxed);
+        let denied = hql_handler(
+            State(ro),
+            Extension(Some(AuthContext { uid: "local:boss".into(), ..Default::default() })),
+            axum::http::HeaderMap::new(),
+            Query(HashMap::new()),
+            Json(HqlBody { script: "CREATE INDEX users.email".to_string(), params: None }),
+        )
+        .await
+        .into_response();
+        assert_eq!(denied.status(), StatusCode::SERVICE_UNAVAILABLE);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
