@@ -1168,7 +1168,7 @@ version = "0.1.0"
 
 [[package]]
 name = "hakobackend-server"
-version = "0.13.23"
+version = "0.13.24"
 dependencies = [
  "async-trait",
  "axum",
@@ -1218,9 +1218,9 @@ dependencies = [
 
 [[package]]
 name = "hakodb"
-version = "0.26.11"
+version = "0.26.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84587ec984a78243331df36d9a72fce4b98ac4a1d3f8e6ab1b47ec20c8ce4ed8"
+checksum = "4626c857b2ff57b4b497275462e233bf22f5d72e7e34a4189b0386860fe12867"
 dependencies = [
  "bincode",
  "chacha20poly1305",
